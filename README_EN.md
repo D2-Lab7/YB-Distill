@@ -4,12 +4,14 @@
   <p><strong><a href="./README.md">简体中文</a> | English</strong></p>
   <p><strong>Turn hours of Douyin &amp; YouTube videos into crisp, citation-backed Markdown knowledge packs—for fast human reading and AI Agents.</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.0.0--rc-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.0.1-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-Local--First%20·%20Zero%20Telemetry-177A48?style=flat-square" />
   </p>
   <p>
+    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>Download Latest Portable Zip</strong></a>
+    &nbsp;·&nbsp;
     <a href="docs/ARCHITECTURE.md">Architecture</a>
     &nbsp;·&nbsp;
     <a href="docs/UI_DESIGN_SYSTEM.md">UI Design System</a>
@@ -73,7 +75,7 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 ## 4-Step Quick Start
 
 ### Step 1: Launch &amp; Platform Connections
-- **Portable zip**: extract completely to a regular folder (do **not** double-click inside the archive preview window) and run `YB-Distill.exe`.
+- **Portable zip**: grab the latest archive from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), extract completely to a regular folder (do **not** double-click inside the archive preview window), and run `YB-Distill.exe`.
 - **Source hot-test**: double-click `本地热测启动.bat` at the repo root. It resolves your local Python environment, mounts `app\bin` onto the process `PATH`, smoothly restarts any old dev server on port `18765`, keeps your existing `user_data/`, and opens `http://127.0.0.1:18765`.
 - Two status capsules sit on the top right:
   - **Douyin capsule** (`Signed in` / `Guest`): single videos usually work logged-out; use the modal to open an isolated browser for QR login when batch-harvesting channels or hitting frequent captchas.

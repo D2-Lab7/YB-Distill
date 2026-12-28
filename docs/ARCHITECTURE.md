@@ -1,4 +1,4 @@
-# YB-Distill 系统架构与扩展契约（v1.0.0 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.0.1 · D² Lab）
 
 本文档定义 YB-Distill 的三层物理隔离拓扑、四大核心扩展接口契约、四轨自适应媒体转译规则、11 个内置初始专题规则以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 

@@ -24,7 +24,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($ZipPath)) {
-    $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v1.0.0-win64-portable.zip"
+    $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v1.0.1-win64-portable.zip"
 }
 if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
     throw "未找到便携压缩包：$ZipPath"

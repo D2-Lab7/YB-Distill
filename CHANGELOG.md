@@ -2,6 +2,15 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.0.1] - 2026-12-28
+
+### 修复与体验防复发加固
+- **根治首次欢迎弹窗（Onboarding Modal）排版错位与遮挡**：将中英语言切换键 `中文 / EN` 拆至弹窗顶部独立右对齐轻量栏（`width: auto; flex: 0 0 auto; white-space: nowrap;`），彻底与下方标题物理隔离；锁死下方 `200px × 200px` 元宝主图与右侧文字区双栏网格（窄屏 `<= 680px` 自动切为单列上下排布），弹窗限定 `width: min(92vw, 780px); max-height: 90vh;`，消除标题遮挡与正文窄列竖折。
+- **全弹窗与抽屉样式加固**：为所有 `.modal-card` / `.modal-card.wide` / `.drawer-body` 补齐 `overflow-x: hidden` 与视口自适应宽度，为弹窗与工具行内联按钮锁定 `flex: 0 0 auto; white-space: nowrap;`，并修复陈旧派生提示 `.stale-badge` / `.stale-banner` 的设计令牌引用。
+- **防旧版静态资源缓存残留**：为 `index.html` 中引用的 `tokens.css` / `styles.css` / `i18n.js` / `app.js` 附加 `?v=1.0.1` 查询串，并在后端为 `/` 与 `/static/*` 响应头统一设置 `Cache-Control: no-cache`，确保从 `v1.0.0` 覆盖 `app/` 升级的用户刷新即生效。
+- **Playwright 双语几何防复发门禁**：新增 `1280×800` 与 `1920×1080` 双视口、中英双语欢迎弹窗几何断言（语言按钮宽度 `<= 120px` 且与标题零重叠、标题 `h2` 与简介 `p` 宽度 `>= 320px`、全页面与所有弹窗零横向滚动条溢出）。
+- **文档下载链接对齐**：双语 README 版本徽章更新为 `v1.0.1`，便携包下载入口统一指向 `releases/latest`。
+
 ## [1.0.0] - 2026-12-28
 
 ### 双盲终版收口与 P0 数据/蒸馏可靠性修复

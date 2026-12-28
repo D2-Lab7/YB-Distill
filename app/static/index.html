@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.0.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.1" />
 </head>
 <body>
   <header class="topbar">
@@ -806,16 +806,16 @@
 
   <!-- 弹窗：首次启动 4 步欢迎引导 -->
   <div id="onboardingModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle">
-    <div class="modal-card wide">
-      <div class="onboarding-hero" style="justify-content: space-between; align-items: flex-start;">
-        <div style="display: flex; gap: 16px; align-items: center;">
-          <img class="onboarding-hero-img" src="/static/assets/yb_hero.jpg" alt="YB-Distill" />
-          <div>
-            <h3 id="onboardingTitle" data-i18n="onboard.title">欢迎来到 YB-Distill（元宝视频知识蒸馏工坊）</h3>
-            <p class="muted" style="font-size: 13px; margin: 0;" data-i18n="onboard.desc">把动辄几小时的长视频和博主主页，榨成干爽好读的方法论笔记——既能自己几分钟速读，也能一键导出 Markdown 知识包喂给你的 AI Agent 补齐专业盲区。</p>
-          </div>
+    <div class="modal-card wide onboarding-modal-card">
+      <div class="onboarding-topbar">
+        <button class="btn btn-secondary btn-sm onboarding-lang-btn" id="btnOnboardLangToggle" type="button">EN</button>
+      </div>
+      <div class="onboarding-hero">
+        <img class="onboarding-hero-img" src="/static/assets/yb_hero.jpg" alt="YB-Distill" />
+        <div class="onboarding-hero-text">
+          <h2 id="onboardingTitle" class="onboarding-title" data-i18n="onboard.title">欢迎来到 YB-Distill（元宝视频知识蒸馏工坊）</h2>
+          <p id="onboardingDesc" class="onboarding-desc" data-i18n="onboard.desc">把动辄几小时的长视频和博主主页，榨成干爽好读的方法论笔记——既能自己几分钟速读，也能一键导出 Markdown 知识包喂给你的 AI Agent 补齐专业盲区。</p>
         </div>
-        <button class="btn btn-secondary btn-sm" id="btnOnboardLangToggle" type="button" style="flex-shrink: 0;">EN</button>
       </div>
       <div class="onboarding-steps four">
         <div class="onboarding-step">
@@ -903,7 +903,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="/static/i18n.js?v=1.0.1"></script>
+  <script src="/static/app.js?v=1.0.1"></script>
 </body>
 </html>

@@ -150,16 +150,84 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
 
             page.goto(base_url, wait_until="networkidle")
 
-            # 0. First-run onboarding modal auto-opens with yb_hero.jpg + embedded language switcher
+            # 0. First-run onboarding modal auto-opens with yb_hero.jpg + embedded language switcher + strict geometry
             page.wait_for_selector("#onboardingModal:not(.hidden)")
+            # Verify Cache-Control: no-cache on root & versioned static stylesheet
+            root_resp = page.goto(base_url, wait_until="networkidle")
+            assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
+            css_cc = page.evaluate(
+                """async () => {
+                    const r = await fetch('/static/styles.css?v=1.0.1', { cache: 'reload' });
+                    return r.headers.get('cache-control') || '';
+                }"""
+            )
+            assert "no-cache" in css_cc.lower(), f"Expected no-cache on static CSS, got {css_cc!r}"
+
+            def _assert_onboarding_geometry(label: str) -> None:
+                g = page.evaluate(
+                    """() => {
+                        const card = document.querySelector('#onboardingModal .onboarding-modal-card');
+                        const btn = document.getElementById('btnOnboardLangToggle');
+                        const img = document.querySelector('#onboardingModal img.onboarding-hero-img');
+                        const h2 = document.getElementById('onboardingTitle');
+                        const desc = document.getElementById('onboardingDesc');
+                        const br = btn.getBoundingClientRect();
+                        const ir = img.getBoundingClientRect();
+                        const hr = h2.getBoundingClientRect();
+                        const pr = desc.getBoundingClientRect();
+                        const cr = card.getBoundingClientRect();
+                        const overlaps = (a, b) => !(a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1);
+                        return {
+                            btnW: br.width,
+                            btnH: br.height,
+                            imgW: ir.width,
+                            imgH: ir.height,
+                            h2W: hr.width,
+                            h2H: hr.height,
+                            pW: pr.width,
+                            pH: pr.height,
+                            btnOverlapsH2: overlaps(br, hr),
+                            imgOverlapsH2: overlaps(ir, hr),
+                            imgOverlapsP: overlaps(ir, pr),
+                            cardScrollW: card.scrollWidth,
+                            cardClientW: card.clientWidth,
+                            docScrollW: document.documentElement.scrollWidth,
+                            docClientW: document.documentElement.clientWidth,
+                            cardH: cr.height,
+                        };
+                    }"""
+                )
+                assert g["btnW"] <= 120, f"[{label}] lang btn too wide: {g}"
+                assert not g["btnOverlapsH2"], f"[{label}] lang btn overlaps h2: {g}"
+                assert not g["imgOverlapsH2"] and not g["imgOverlapsP"], f"[{label}] hero img overlaps text: {g}"
+                assert g["h2W"] >= 320, f"[{label}] h2 squeezed: {g}"
+                assert g["pW"] >= 320, f"[{label}] desc squeezed: {g}"
+                assert g["h2H"] <= 120, f"[{label}] h2 abnormally tall: {g}"
+                assert g["pH"] <= 150, f"[{label}] desc abnormally tall: {g}"
+                assert 196 <= g["imgW"] <= 204 and 196 <= g["imgH"] <= 204, f"[{label}] hero img size drift: {g}"
+                assert g["cardScrollW"] <= g["cardClientW"] + 1, f"[{label}] onboarding card horiz overflow: {g}"
+                assert g["docScrollW"] <= g["docClientW"] + 1, f"[{label}] page horiz overflow: {g}"
+
+            for vp in ({"width": 1280, "height": 800}, {"width": 1920, "height": 1080}):
+                page.set_viewport_size(vp)
+                page.wait_for_timeout(120)
+                if page.evaluate("() => document.documentElement.lang") != "zh-CN":
+                    page.click("#btnOnboardLangToggle")
+                    page.wait_for_timeout(120)
+                assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+                assert page.locator("#onboardOutputLang").input_value() == "zh-CN"
+                _assert_onboarding_geometry(f"zh-{vp['width']}x{vp['height']}")
+
+                page.click("#btnOnboardLangToggle")
+                page.wait_for_timeout(120)
+                assert page.evaluate("() => document.documentElement.lang") == "en"
+                assert page.locator("#onboardOutputLang").input_value() == "en"
+                _assert_onboarding_geometry(f"en-{vp['width']}x{vp['height']}")
+
+            # Restore zh-CN before continuing
             page.click("#btnOnboardLangToggle")
             page.wait_for_timeout(120)
-            assert page.evaluate("() => document.documentElement.lang") == "en"
-            assert page.locator("#onboardOutputLang").input_value() == "en"
-            page.click("#btnOnboardLangToggle")
-            page.wait_for_timeout(120)
-            assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
-            assert page.locator("#onboardOutputLang").input_value() == "zh-CN"
+            page.set_viewport_size({"width": 1440, "height": 900})
             hero_ok = page.evaluate(
                 """() => {
                     const img = document.querySelector('img.onboarding-hero-img');
@@ -232,10 +300,27 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert abs(rects["brand"] - rects["card"]) <= 2.0, f"Alignment drift brand vs card: {rects}"
             assert page.locator("#btnStopTask").is_hidden(), "Stop button must stay hidden when idle"
 
+            def _assert_no_horiz_overflow(sel: str, label: str) -> None:
+                st = page.evaluate(
+                    """(s) => {
+                        const el = document.querySelector(s);
+                        return {
+                            elSW: el ? el.scrollWidth : 0,
+                            elCW: el ? el.clientWidth : 0,
+                            docSW: document.documentElement.scrollWidth,
+                            docCW: document.documentElement.clientWidth,
+                        };
+                    }""",
+                    sel,
+                )
+                assert st["elSW"] <= st["elCW"] + 1, f"[{label}] modal/drawer horiz overflow: {st}"
+                assert st["docSW"] <= st["docCW"] + 1, f"[{label}] page horiz overflow: {st}"
+
             # 2. Slide-out offline manual drawer (5 Q&A items)
             page.click("#btnOpenManual")
             page.wait_for_selector("#manualDrawer:not(.hidden)")
             assert page.locator("#manualDrawer .qa-item").count() == 5
+            _assert_no_horiz_overflow("#manualDrawer .drawer-body", "manualDrawer")
             page.click("#btnCloseManual")
             page.wait_for_selector("#manualDrawer", state="hidden")
 
@@ -245,12 +330,14 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.click("#btnDouyinCapsule")
             page.wait_for_selector("#douyinModal:not(.hidden)")
             assert page.locator("#btnDouyinLogin").is_visible()
+            _assert_no_horiz_overflow("#douyinModal .modal-card", "douyinModal")
             page.click("#btnCloseDouyinModal")
 
             assert page.locator("#btnYoutubeCapsule").is_visible()
             assert "免登直连" in page.inner_text("#youtubeCapsuleText")
             page.click("#btnYoutubeCapsule")
             page.wait_for_selector("#youtubeModal:not(.hidden)")
+            _assert_no_horiz_overflow("#youtubeModal .modal-card", "youtubeModal")
             cookie_file = tmp_path / "yt_test_cookies.txt"
             cookie_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tUI_TEST_COOKIE\n", encoding="utf-8")
             page.set_input_files("#ytCookiesFileInput", str(cookie_file))
@@ -341,6 +428,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             # Open Topic Manager, pin & delete custom empty topic
             page.click("#btnOpenTopicManager")
             page.wait_for_selector("#topicManagerModal:not(.hidden)")
+            _assert_no_horiz_overflow("#topicManagerModal .modal-card", "topicManagerModal")
             page.click('button[data-tm-pin="auto_lab"]')
             page.wait_for_timeout(250)
             page.click('button[data-tm-delete="auto_lab"]')
@@ -350,6 +438,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
 
             page.click("#btnOpenRuleModal")
             page.wait_for_selector("#ruleModal:not(.hidden)")
+            _assert_no_horiz_overflow("#ruleModal .modal-card", "ruleModal")
             page.fill("#customRuleIntent", "提炼操作步骤与参数阈值")
             page.click("#btnGenerateRuleFromIntent")
             page.wait_for_timeout(300)

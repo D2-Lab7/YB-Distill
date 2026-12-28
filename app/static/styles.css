@@ -814,6 +814,14 @@ textarea:focus {
   min-width: 140px;
 }
 
+.topic-manager-controls .btn,
+.drawer-head .btn,
+.input-with-btn .btn {
+  width: auto;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .topic-manager-controls {
   display: flex;
   flex-wrap: nowrap;
@@ -1354,15 +1362,25 @@ textarea:focus {
   border: 1px solid var(--cf-border-subtle);
   border-radius: var(--cf-radius-lg);
   padding: var(--cf-space-6);
-  width: 520px;
-  max-width: 100%;
+  width: min(92vw, 520px);
+  max-width: 520px;
   max-height: 90vh;
   overflow-y: auto;
+  overflow-x: hidden;
   box-shadow: var(--cf-shadow-modal);
 }
 
 .modal-card.wide {
-  width: 680px;
+  width: min(92vw, 720px);
+  max-width: 720px;
+}
+
+.modal-card.onboarding-modal-card {
+  width: min(92vw, 780px);
+  max-width: 780px;
+  max-height: 90vh;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .modal-card h3 {
@@ -1380,21 +1398,56 @@ textarea:focus {
   margin-bottom: var(--cf-space-4);
 }
 
-/* Onboarding Hero */
+/* Onboarding Topbar & Hero */
+.onboarding-topbar {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-bottom: var(--cf-space-3);
+}
+
+.onboarding-lang-btn {
+  width: auto;
+  min-width: 0;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  position: static;
+}
+
 .onboarding-hero {
   display: grid;
   grid-template-columns: 200px minmax(0, 1fr);
-  gap: var(--cf-space-4);
+  gap: var(--cf-space-6);
   align-items: center;
   margin-bottom: var(--cf-space-4);
 }
 
 .onboarding-hero-img {
+  display: block;
   width: 200px;
   height: 200px;
   object-fit: cover;
   border-radius: var(--cf-radius-lg);
   border: 1px solid var(--cf-border-subtle);
+}
+
+.onboarding-hero-text {
+  min-width: 0;
+  width: 100%;
+}
+
+.onboarding-title {
+  margin: 0 0 var(--cf-space-2);
+  font-size: var(--cf-text-xl);
+  line-height: 1.35;
+  color: var(--cf-text-primary);
+}
+
+.onboarding-desc {
+  margin: 0;
+  font-size: var(--cf-text-sm);
+  line-height: 1.65;
+  color: var(--cf-text-secondary);
 }
 
 .onboarding-steps {
@@ -1420,15 +1473,20 @@ textarea:focus {
 }
 
 @media (max-width: 720px) {
-  .onboarding-hero,
   .onboarding-steps,
   .onboarding-steps.four {
     grid-template-columns: 1fr;
   }
+}
+
+@media (max-width: 680px) {
+  .onboarding-hero {
+    grid-template-columns: 1fr;
+  }
   .onboarding-hero-img {
-    width: 100%;
-    height: auto;
-    max-height: 240px;
+    width: 160px;
+    height: 160px;
+    margin: 0 auto;
   }
 }
 
@@ -1469,6 +1527,7 @@ textarea:focus {
 .drawer-body {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: var(--cf-space-6);
 }
 
@@ -1594,17 +1653,17 @@ textarea:focus {
   padding: 1px 6px;
   font-size: var(--cf-text-xs);
   border-radius: var(--cf-radius-sm);
-  background: var(--cf-status-warn-soft);
-  color: var(--cf-status-warn-ink);
-  border: 1px solid var(--cf-border-subtle);
+  background: var(--cf-status-warn-bg);
+  color: var(--cf-status-warn);
+  border: 1px solid var(--cf-status-warn-border);
 }
 
 .stale-banner {
   margin-bottom: var(--cf-space-3);
   padding: var(--cf-space-2) var(--cf-space-3);
   border-radius: var(--cf-radius-sm);
-  background: var(--cf-status-warn-soft);
-  color: var(--cf-status-warn-ink);
-  border: 1px solid var(--cf-border-subtle);
+  background: var(--cf-status-warn-bg);
+  color: var(--cf-status-warn);
+  border: 1px solid var(--cf-status-warn-border);
   font-size: var(--cf-text-xs);
 }

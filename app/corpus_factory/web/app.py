@@ -421,7 +421,10 @@ def create_app(
             )
         except OriginBlockedError as exc:
             return JSONResponse(status_code=403, content={"error": str(exc)})
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

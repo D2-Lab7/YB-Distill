@@ -4,12 +4,14 @@
   <p><strong>简体中文 | <a href="./README_EN.md">English</a></strong></p>
   <p><strong>把冗长的抖音、YouTube 视频和博主主页，榨成干爽好读、能直接喂给 AI Agent 的 Markdown 知识包</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.0.0--rc-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.0.1-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-本地运行%20·%20零遥测-177A48?style=flat-square" />
   </p>
   <p>
+    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>下载最新 Windows 便携版</strong></a>
+    &nbsp;·&nbsp;
     <a href="docs/ARCHITECTURE.md">技术架构说明</a>
     &nbsp;·&nbsp;
     <a href="docs/UI_DESIGN_SYSTEM.md">界面设计规范</a>
@@ -73,7 +75,7 @@
 ## 4 步快速上手
 
 ### 第 1 步：启动与双平台连接
-- **便携版用户**：下载 `.zip` 后右键「全部解压缩」到普通文件夹（支持中文与空格路径，**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe`。
+- **便携版用户**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `.zip` 后右键「全部解压缩」到普通文件夹（支持中文与空格路径，**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe`。
 - **源码本地热测**：直接双击仓库根目录的 `本地热测启动.bat`，会自动寻址本地 Python 环境、挂载 `app\bin` 到进程 `PATH`、平滑重启旧的 `18765` 开发进程，并唤醒浏览器 `http://127.0.0.1:18765`（完整保留 `user_data/` 登录态和测试数据）。
 - 顶栏右侧内置两个状态胶囊，点开即可管理：
   - **抖音胶囊**（`已登录` / `免登模式`）：单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时，点「打开隔离浏览器扫码登录」并刷新状态。
