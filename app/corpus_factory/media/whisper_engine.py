@@ -1,0 +1,425 @@
+"""Multi-language Whisper engine with zh anti-hallucination locks and VAD speech-ratio guard."""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import wave
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+
+from corpus_factory.hardware import probe_compute_environment
+from corpus_factory.media.base import TranscriptionResult
+from corpus_factory.models import SubtitleSegment
+
+LOW_VAD_SPEECH_RATIO_THRESHOLD = 0.08
+LOW_TEXT_CHAR_THRESHOLD = 15
+
+ZH_ANTI_HALLUCINATION_PARAMS: dict[str, Any] = {
+    "language": "zh",
+    "condition_on_previous_text": False,
+    "repetition_penalty": 1.1,
+    "no_speech_threshold": 0.6,
+    "beam_size": 5,
+    "initial_prompt": "以下是一段简体中文视频的清晰口播内容，请保留标点与专业术语。",
+}
+
+MIRROR_ENDPOINTS: dict[str, str] = {
+    "hf-mirror": "https://hf-mirror.com",
+    "modelscope": "https://www.modelscope.cn",
+    "official": "https://huggingface.co",
+}
+
+_WHISPER_REPOS: dict[str, str] = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "tiny.en": "Systran/faster-whisper-tiny.en",
+    "base": "Systran/faster-whisper-base",
+    "base.en": "Systran/faster-whisper-base.en",
+    "small": "Systran/faster-whisper-small",
+    "small.en": "Systran/faster-whisper-small.en",
+    "medium": "Systran/faster-whisper-medium",
+    "medium.en": "Systran/faster-whisper-medium.en",
+    "large-v1": "Systran/faster-whisper-large-v1",
+    "large-v2": "Systran/faster-whisper-large-v2",
+    "large-v3": "Systran/faster-whisper-large-v3",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+}
+
+_HF_ENDPOINT_LOCK = threading.Lock()
+
+
+def apply_hf_mirror_endpoint(model_mirror: str) -> str:
+    """Apply HF mirror endpoint cleanly before/after huggingface_hub initialization."""
+    endpoint = MIRROR_ENDPOINTS.get((model_mirror or "").strip(), MIRROR_ENDPOINTS["hf-mirror"])
+    with _HF_ENDPOINT_LOCK:
+        os.environ["HF_ENDPOINT"] = endpoint
+        try:
+            import huggingface_hub.constants as hf_const  # type: ignore
+
+            hf_const.ENDPOINT = endpoint
+            if hasattr(hf_const, "HUGGINGFACE_CO_URL_TEMPLATE"):
+                hf_const.HUGGINGFACE_CO_URL_TEMPLATE = f"{endpoint}/{{repo_id}}/resolve/{{revision}}/{{filename}}"
+        except Exception:
+            pass
+    return endpoint
+
+
+def build_whisper_transcribe_kwargs(asr_language: str = "auto") -> dict[str, Any]:
+    """Build Whisper kwargs; auto-enable anti-hallucination locks when language == 'zh'."""
+    lang = (asr_language or "auto").strip().lower()
+    kwargs: dict[str, Any] = {
+        "vad_filter": True,
+        "vad_parameters": {
+            "min_silence_duration_ms": 500,
+            "min_speech_duration_ms": 250,
+            "threshold": 0.4,
+        },
+        "beam_size": 5,
+        "condition_on_previous_text": False,
+    }
+    if lang == "zh":
+        kwargs.update(ZH_ANTI_HALLUCINATION_PARAMS)
+    elif lang in ("en", "ja"):
+        kwargs["language"] = lang
+    return kwargs
+
+
+def read_wav_pcm16_float32(wav_path: Path) -> tuple[np.ndarray, int]:
+    with wave.open(str(wav_path), "rb") as wf:
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        sr = wf.getframerate()
+        frames = wf.getnframes()
+        if ch != 1 or sw != 2:
+            raise ValueError(f"WAV 需为单声道 PCM16（实际 ch={ch}, sw={sw}）")
+        if frames <= 0:
+            return np.zeros(0, dtype=np.float32), sr
+        raw = wf.readframes(frames)
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0, sr
+
+
+def estimate_energy_vad_ratio(
+    audio_f32: np.ndarray,
+    sample_rate: int,
+    *,
+    frame_ms: int = 30,
+    rms_threshold: float = 0.015,
+) -> float:
+    """Lightweight deterministic energy-based VAD speech ratio (works even without Whisper weights)."""
+    if audio_f32.size == 0 or sample_rate <= 0:
+        return 0.0
+    frame_len = max(1, int(sample_rate * frame_ms / 1000))
+    usable = (audio_f32.size // frame_len) * frame_len
+    if usable <= 0:
+        return 0.0
+    frames = audio_f32[:usable].reshape(-1, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    # Require non-trivial energy AND slight amplitude variance (reject steady sine/BGM hum)
+    active = rms >= rms_threshold
+    if not np.any(active):
+        return 0.0
+    # Steady drone/pure-tone suppression: keep 440Hz drones low without crushing compressed/BGM narration
+    flatness = float(np.std(rms[active]) / (np.mean(rms[active]) + 1e-6))
+    if flatness < 0.06:
+        return round(float(np.mean(active)) * 0.02, 4)
+    return round(float(np.mean(active)), 4)
+
+
+def compute_combined_vad_ratio(
+    energy_ratio: float,
+    segments: list[SubtitleSegment],
+    duration_sec: float,
+) -> float:
+    if duration_sec <= 0:
+        return round(max(0.0, min(1.0, energy_ratio)), 4)
+    seg_dur = sum(max(0.0, s.end_sec - s.start_sec) for s in segments)
+    seg_ratio = min(1.0, seg_dur / duration_sec)
+    if segments:
+        return round(max(energy_ratio * 0.4 + seg_ratio * 0.6, seg_ratio), 4)
+    return round(energy_ratio, 4)
+
+
+_HALLUCINATION_PHRASES = (
+    "谢谢观看",
+    "感谢观看",
+    "感谢订阅",
+    "字幕由",
+    "amara.org",
+    "thanks for watching",
+    "please subscribe",
+)
+
+
+def _looks_like_hallucination(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    if any(p in low for p in _HALLUCINATION_PHRASES) and len(low) <= 40:
+        return True
+    # Detect high-repetition loop phrases like "啦啦啦啦" or repeated identical lines
+    lines = [ln.strip() for ln in low.splitlines() if ln.strip()]
+    if len(lines) >= 3 and len(set(lines)) == 1:
+        return True
+    return False
+
+
+def _count_effective_speech_chars(text: str) -> int:
+    """Count meaningful spoken characters excluding whitespace and punctuation."""
+    return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", text or ""))
+
+
+def should_route_visual_only(
+    *,
+    has_direct_subtitles: bool,
+    has_audio_track: bool,
+    vad_speech_ratio: float,
+    transcript_text: str,
+) -> bool:
+    """Detect silent/BGM-only screen recordings to discard ASR hallucinations and protect from filtering."""
+    if has_direct_subtitles:
+        return False
+    if not has_audio_track:
+        return True
+    effective_chars = _count_effective_speech_chars(transcript_text)
+    if effective_chars == 0:
+        # Dynamic BGM or noise floor with zero recognized speech must still route to visual_only
+        return True
+    if effective_chars >= LOW_TEXT_CHAR_THRESHOLD and not _looks_like_hallucination(transcript_text):
+        # Real narration (even with BGM or frequent demo pauses) must never be dropped as visual_only
+        return False
+    if vad_speech_ratio < LOW_VAD_SPEECH_RATIO_THRESHOLD and (
+        effective_chars < LOW_TEXT_CHAR_THRESHOLD or _looks_like_hallucination(transcript_text)
+    ):
+        return True
+    return False
+
+
+def _resolve_whisper_repo_id(model_id: str) -> str:
+    clean_id = (model_id or "").strip()
+    if "/" in clean_id:
+        return clean_id
+    try:
+        from faster_whisper.utils import _MODELS  # type: ignore
+
+        mapped = _MODELS.get(clean_id)
+        if mapped:
+            return str(mapped)
+    except Exception:
+        pass
+    return _WHISPER_REPOS.get(clean_id, "")
+
+
+def _has_complete_model_dir(directory: Path) -> bool:
+    return (
+        (directory / "model.bin").is_file()
+        and (directory / "config.json").is_file()
+        and (directory / "tokenizer.json").is_file()
+    )
+
+
+def is_whisper_model_cached(model_id: str, model_cache_dir: Path | None = None) -> bool:
+    """Check exact HuggingFace repo folder, valid refs/main revision, and model.bin/config.json/tokenizer.json."""
+    clean_id = (model_id or "").strip()
+    if not clean_id:
+        return False
+    direct = Path(clean_id)
+    if direct.is_dir() and _has_complete_model_dir(direct):
+        return True
+
+    repo_id = _resolve_whisper_repo_id(clean_id)
+    if not repo_id:
+        return False
+    exact_folder_name = f"models--{repo_id.replace('/', '--')}".lower()
+
+    search_roots: list[Path] = []
+    if model_cache_dir is not None:
+        search_roots.append(Path(model_cache_dir))
+    for env_key in ("HUGGINGFACE_HUB_CACHE", "HF_HOME"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            search_roots.append(Path(val))
+
+    seen: set[Path] = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        resolved = root.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        candidates = [resolved / exact_folder_name, resolved / "hub" / exact_folder_name]
+        for cand in candidates:
+            if not cand.is_dir() or cand.name.lower() != exact_folder_name:
+                continue
+            snaps_dir = cand / "snapshots"
+            refs_main = cand / "refs" / "main"
+            if not snaps_dir.is_dir() or not refs_main.is_file():
+                continue
+            try:
+                rev = refs_main.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                continue
+            if rev and re.fullmatch(r"[A-Za-z0-9._-]+", rev):
+                ref_snap = snaps_dir / rev
+                if ref_snap.is_dir() and _has_complete_model_dir(ref_snap):
+                    return True
+    return False
+
+
+def _emit_progress(
+    progress_cb: Callable[[str, dict[str, Any]], None] | None,
+    stage: str,
+    payload: dict[str, Any],
+) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(stage, payload)
+    except Exception:
+        pass
+
+
+def transcribe_wav_with_vad(
+    wav_path: Path,
+    *,
+    asr_language: str = "auto",
+    model_id: str = "large-v3-turbo",
+    device_mode: str = "auto",
+    model_cache_dir: Path | None = None,
+    model_mirror: str = "hf-mirror",
+    whisper_runner: Any = None,
+    progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
+) -> TranscriptionResult:
+    """Transcribe wav with VAD speech ratio guard; discards BGM hallucination on visual_only."""
+    audio_f32, sr = read_wav_pcm16_float32(wav_path)
+    duration_sec = round(float(audio_f32.size) / float(sr), 3) if sr > 0 else 0.0
+    energy_ratio = estimate_energy_vad_ratio(audio_f32, sr)
+    raw_peak = float(np.max(np.abs(audio_f32))) if audio_f32.size else 0.0
+
+    # Fast pre-check: near-digital silence skips model load completely
+    if raw_peak < 0.005:
+        return TranscriptionResult(
+            text="",
+            segments=[],
+            language=asr_language,
+            duration_sec=duration_sec,
+            vad_speech_ratio=energy_ratio,
+            is_visual_only=True,
+            discarded_hallucination=False,
+            model_id=model_id,
+            device_used="vad_skip",
+        )
+
+    kwargs = build_whisper_transcribe_kwargs(asr_language)
+
+    if whisper_runner is not None:
+        try:
+            segments, detected_lang = whisper_runner(audio_f32, kwargs)
+        except Exception as exc:
+            raise RuntimeError(f"语音转写执行失败（模型 {model_id}）：{exc}") from exc
+        combined_vad = compute_combined_vad_ratio(energy_ratio, segments, duration_sec)
+        raw_text = "\n".join(s.text for s in segments if s.text.strip()).strip()
+        is_vo = should_route_visual_only(
+            has_direct_subtitles=False,
+            has_audio_track=True,
+            vad_speech_ratio=combined_vad,
+            transcript_text=raw_text,
+        )
+        return TranscriptionResult(
+            text="" if is_vo else raw_text,
+            segments=[] if is_vo else segments,
+            language=detected_lang or asr_language,
+            duration_sec=duration_sec,
+            vad_speech_ratio=combined_vad,
+            is_visual_only=is_vo,
+            discarded_hallucination=bool(is_vo and raw_text),
+            model_id=model_id,
+            device_used="custom_runner",
+        )
+
+    # Real faster-whisper execution with explicit Fail-Loud diagnostics (never downgrade to visual_only)
+    hw = probe_compute_environment(device_mode)
+    eff_device = hw["effective_device"]
+    if device_mode == "cuda" and not hw["cuda_ready"]:
+        raise RuntimeError(hw["warning"] or "CUDA 不可用，请切换为 CPU 或 auto 模式。")
+
+    compute_type = "float16" if eff_device == "cuda" else "int8"
+    dl_root = str(model_cache_dir) if model_cache_dir else None
+    if not (os.environ.get("HF_ENDPOINT") or "").strip():
+        apply_hf_mirror_endpoint(model_mirror)
+
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+    except Exception as exc:
+        raise RuntimeError(
+            f"语音识别组件 faster-whisper 导入失败，无法转写音频（请确认运行环境依赖完整）：{exc}"
+        ) from exc
+
+    if not is_whisper_model_cached(model_id, model_cache_dir):
+        _emit_progress(
+            progress_cb,
+            "whisper_downloading",
+            {
+                "model_id": model_id,
+                "mirror": model_mirror,
+                "message": f"首次使用正在下载语音识别模型（{model_id}，仅需一次，可在设置开启国内镜像加速）...",
+            },
+        )
+    else:
+        _emit_progress(
+            progress_cb,
+            "whisper_loading",
+            {
+                "model_id": model_id,
+                "message": f"正在加载本地语音模型（{model_id}）...",
+            },
+        )
+    try:
+        model = WhisperModel(model_id, device=eff_device, compute_type=compute_type, download_root=dl_root)
+    except Exception as exc:
+        raise RuntimeError(
+            f"语音识别模型加载失败（model={model_id}，device={eff_device}，mirror={model_mirror}）。"
+            f"请检查模型缓存目录、网络/镜像源或显卡驱动：{exc}"
+        ) from exc
+
+    _emit_progress(
+        progress_cb,
+        "whisper_transcribing",
+        {
+            "model_id": model_id,
+            "message": f"正在执行本地语音转写（{model_id}）...",
+        },
+    )
+    try:
+        seg_iter, info = model.transcribe(audio_f32, **kwargs)
+        segments = [
+            SubtitleSegment(start_sec=float(s.start), end_sec=float(s.end), text=(s.text or "").strip())
+            for s in seg_iter
+            if (s.text or "").strip()
+        ]
+    except Exception as exc:
+        raise RuntimeError(
+            f"语音转写过程中发生异常（model={model_id}，device={eff_device}）：{exc}"
+        ) from exc
+    combined_vad = compute_combined_vad_ratio(energy_ratio, segments, duration_sec)
+    raw_text = "\n".join(s.text for s in segments).strip()
+    is_vo = should_route_visual_only(
+        has_direct_subtitles=False,
+        has_audio_track=True,
+        vad_speech_ratio=combined_vad,
+        transcript_text=raw_text,
+    )
+    return TranscriptionResult(
+        text="" if is_vo else raw_text,
+        segments=[] if is_vo else segments,
+        language=str(getattr(info, "language", asr_language) or asr_language),
+        duration_sec=duration_sec,
+        vad_speech_ratio=combined_vad,
+        is_visual_only=is_vo,
+        discarded_hallucination=bool(is_vo and raw_text),
+        model_id=model_id,
+        device_used=eff_device,
+    )

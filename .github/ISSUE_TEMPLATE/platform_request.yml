@@ -1,0 +1,34 @@
+name: 新平台支持建议（Platform Request）
+description: 提议或投票支持新的视频/图文内容平台（当前 v1.0 已支持抖音与 YouTube）
+title: "[Platform] "
+labels: ["enhancement", "platform-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        YB-Distill 底层已经留好了平台扩展接口，目前 v1.0 专注把 **抖音** 和 **YouTube** 做稳。欢迎写下你最常用、希望后续加进来的平台！
+  - type: input
+    id: platform_name
+    attributes:
+      label: 希望新增的平台名称
+      placeholder: 例如：Bilibili / 小红书 / X / 小宇宙播客 / TikTok
+    validations:
+      required: true
+  - type: dropdown
+    id: priority_feature
+    attributes:
+      label: 你最常用来做什么
+      options:
+        - 单条长视频 3 分钟快速精读
+        - 批量收同行博主，合成 Agent 知识包
+        - 多图图文笔记识别与整理
+        - 长播客/访谈分段提炼
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 补充说明（可选）
+      placeholder: 可以聊聊这个平台平时抓素材最麻烦的地方，或者附一条公开示例链接形态（别贴私人账号）。
+    validations:
+      required: false

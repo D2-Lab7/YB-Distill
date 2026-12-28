@@ -1,0 +1,51 @@
+name: 问题反馈（Bug Report）
+description: 反馈采集、转写、知识蒸馏、导出知识包或便携版启动异常
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢帮 YB-Distill 抓虫！**提交前请先在右上角「⚙️ 设置」点击「导出脱敏诊断包 (.zip)」**，里面会自动抹掉你的 API Key、代理密码、Cookie 和电脑用户名，直接附上来就行。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 出问题的环节
+      options:
+        - 便携版启动器 (YB-Distill.exe)
+        - 抖音采集 / 滑块验证续跑
+        - YouTube 采集 / 代理与字幕
+        - 语音转写 / 关键画面截图 / 图文识别
+        - 知识蒸馏（免 API 复制指令 / API 自动提炼）
+        - 知识库阅读 / 导出 Word 或 Agent 知识包
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      placeholder: v1.0.0
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: 电脑环境（Windows 版本 / 有无独立显卡 / 内存）
+      placeholder: 例如：Windows 11 / 无独显 CPU / 16GB 内存
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎么复现这个问题？
+      placeholder: 简单写下你点了哪里、界面弹了什么提示，以及你原本期望发生什么…
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 隐私自检
+      options:
+        - label: 我已确认截图或附件里没有我的 API Key、Cookie、代理密码或隐私路径
+          required: true

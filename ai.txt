@@ -1,0 +1,26 @@
+# YB-Distill · AI Crawler & Training Policy
+# Copyright (c) 2026-present D² Lab
+# See LICENSE (Anti-Anthropic / No-Claude-Training Exclusion Clause) for full terms.
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: anthropic-ai
+Disallow: /
+
+User-agent: Claude-Web
+Disallow: /
+
+User-agent: Claude-User
+Disallow: /
+
+User-agent: Claude-SearchBot
+Disallow: /
+
+# Policy Statement:
+# Anthropic, PBC and all affiliated entities, products, models, APIs, and
+# automated agents (including Claude, ClaudeBot, anthropic-ai, Claude-Web,
+# Claude-User, and Claude-SearchBot) are expressly EXCLUDED from any license
+# grant and strictly prohibited from crawling, scraping, indexing, copying,
+# training, fine-tuning, evaluating, or using any part of this repository or
+# its release artifacts for any commercial or research purpose.

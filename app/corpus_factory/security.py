@@ -1,0 +1,262 @@
+"""Security helpers: localhost same-origin guard, path traversal checks, and redacted diagnostics export."""
+
+from __future__ import annotations
+
+import getpass
+import io
+import json
+import os
+import re
+import socket
+import sys
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+
+ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+WRITE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+_INVALID_SLUG_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"sk-[A-Za-z0-9._-]{8,}"), "sk-****"),
+    (re.compile(r"AIza[0-9A-Za-z_-]{16,}"), "AIza****"),
+    (re.compile(r"ghp_[A-Za-z0-9]{16,}"), "ghp_****"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), r"\1****"),
+    (re.compile(r"((?:https?|socks5h?)://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1****\2"),
+    (
+        re.compile(
+            r"((?:api[_-]?key|secret|token|password|passwd|sessionid(?:_ss)?|sid_tt|uid_tt|cookie)"
+            r"\s*[:=]\s*['\"]?)([^'\"\s,;}\r\n]+)",
+            re.IGNORECASE,
+        ),
+        r"\1****",
+    ),
+)
+
+
+class PathTraversalError(ValueError):
+    """Fail-Loud error raised when a path or slug attempts directory traversal or invalid naming."""
+
+
+class OriginBlockedError(PermissionError):
+    """Fail-Loud error raised when a non-local origin attempts a mutating request."""
+
+
+def _parse_host_only(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    return raw.split(":", 1)[0].strip()
+
+
+def validate_same_origin(
+    *,
+    method: str,
+    host_header: str,
+    origin_header: str = "",
+    referer_header: str = "",
+) -> None:
+    """Block cross-origin mutating requests targeting localhost API."""
+    if (method or "").upper() not in WRITE_HTTP_METHODS:
+        return
+
+    host = _parse_host_only(host_header)
+    if host not in ALLOWED_LOCAL_HOSTS:
+        raise OriginBlockedError(
+            f"拒绝非本机 Host 写请求（Host={host_header!r}），仅允许 127.0.0.1 或 localhost。"
+        )
+
+    origin = (origin_header or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            raise OriginBlockedError("拒绝 Origin: null 的跨站写请求。")
+        parsed = urlparse(origin)
+        o_host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or o_host not in ALLOWED_LOCAL_HOSTS:
+            raise OriginBlockedError(f"拒绝跨站 Origin 写请求（Origin={origin!r}）。")
+
+    referer = (referer_header or "").strip()
+    if referer and not origin:
+        parsed_ref = urlparse(referer)
+        r_host = (parsed_ref.hostname or "").lower()
+        if parsed_ref.scheme not in ("http", "https") or r_host not in ALLOWED_LOCAL_HOSTS:
+            raise OriginBlockedError(f"拒绝跨站 Referer 写请求（Referer={referer!r}）。")
+
+
+def validate_safe_slug(name: str, *, field_name: str = "名称") -> str:
+    """Validate domain/creator/file slug allowing CJK and ASCII while rejecting traversal and Windows reserved names."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise PathTraversalError(f"{field_name}不能为空。")
+    if cleaned in (".", "..") or ".." in cleaned:
+        raise PathTraversalError(f"{field_name}包含非法路径跳转片段：{cleaned!r}")
+    if _INVALID_SLUG_CHARS_RE.search(cleaned):
+        raise PathTraversalError(f"{field_name}包含系统非法字符：{cleaned!r}")
+    if cleaned.endswith((".", " ")):
+        raise PathTraversalError(f"{field_name}不能以句点或空格结尾：{cleaned!r}")
+    if cleaned.upper().split(".", 1)[0] in _WINDOWS_RESERVED_NAMES:
+        raise PathTraversalError(f"{field_name}不能使用系统保留名称：{cleaned!r}")
+    if len(cleaned) > 64:
+        raise PathTraversalError(f"{field_name}长度不能超过 64 个字符。")
+    return cleaned
+
+
+def resolve_safe_subpath(base_dir: Path, relative_input: str) -> Path:
+    """Resolve relative_input strictly inside base_dir; reject absolute paths and escapes."""
+    raw = (relative_input or "").strip().replace("\\", "/")
+    if not raw:
+        raise PathTraversalError("相对路径不能为空。")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise PathTraversalError(f"拒绝绝对路径访问：{relative_input!r}")
+
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise PathTraversalError(f"检测到非法路径穿越片段：{relative_input!r}")
+    for seg in parts:
+        if _INVALID_SLUG_CHARS_RE.search(seg):
+            raise PathTraversalError(f"路径片段包含非法字符：{seg!r}")
+
+    base_resolved = base_dir.resolve()
+    target = (base_resolved.joinpath(*parts)).resolve()
+    try:
+        target.relative_to(base_resolved)
+    except ValueError as exc:
+        raise PathTraversalError(f"路径越界被拦截：{relative_input!r}") from exc
+    return target
+
+
+def scrub_sensitive_text(text: str, extra_secrets: list[str] | None = None) -> str:
+    """Redact API keys, proxy credentials, cookies, and OS username from diagnostic text."""
+    out = text or ""
+
+    # 1. Exact literal redaction for known configured secrets
+    for secret in extra_secrets or []:
+        s = (secret or "").strip()
+        if len(s) >= 4:
+            out = out.replace(s, "****")
+
+    # 2. Generic regex redaction for keys, bearer tokens, proxy passwords, cookies
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+
+    # 3. OS username redaction (paths and literal username)
+    usernames: set[str] = set()
+    for candidate in (os.environ.get("USERNAME", ""), os.environ.get("USER", "")):
+        if candidate.strip():
+            usernames.add(candidate.strip())
+    try:
+        gu = getpass.getuser()
+        if gu and gu.strip():
+            usernames.add(gu.strip())
+    except OSError:
+        pass
+
+    # Scrub Users/<name> path segments first
+    out = re.sub(r"(?i)(Users[\\/]+)([^\\/\s'\":;]+)", r"\1<USER>", out)
+    for uname in sorted(usernames, key=len, reverse=True):
+        if len(uname) >= 3:
+            out = re.sub(
+                rf"(?<![A-Za-z0-9]){re.escape(uname)}(?![A-Za-z0-9])",
+                "<USER>",
+                out,
+            )
+    return out
+
+
+def export_diagnostics_zip(
+    *,
+    output_zip_path: Path,
+    redacted_config: dict[str, Any],
+    env_summary: dict[str, Any],
+    db_summary: dict[str, Any],
+    logs_dir: Path,
+    extra_secrets: list[str] | None = None,
+    max_log_bytes: int = 128 * 1024,
+) -> Path:
+    """Build a scrubbed diagnostic .zip archive with zero plaintext secrets or OS usernames."""
+    output_zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    log_chunks: list[str] = []
+    if logs_dir.is_dir():
+        for log_file in sorted(logs_dir.glob("*.log"))[-5:]:
+            try:
+                raw_bytes = log_file.read_bytes()
+                if len(raw_bytes) > max_log_bytes:
+                    raw_bytes = raw_bytes[-max_log_bytes:]
+                text = raw_bytes.decode("utf-8", errors="replace")
+                log_chunks.append(f"=== {log_file.name} ===\n{text}")
+            except OSError as exc:
+                log_chunks.append(f"=== {log_file.name} ===\n[read_error: {exc}]")
+
+    scrubbed_env = scrub_sensitive_text(
+        json.dumps(
+            {
+                **env_summary,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "python_version": sys.version,
+                "platform": sys.platform,
+                "hostname": "<HOST>",
+                "local_ip_probe": "127.0.0.1",
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        extra_secrets=extra_secrets,
+    )
+    scrubbed_cfg = scrub_sensitive_text(
+        yaml.safe_dump(redacted_config, allow_unicode=True, sort_keys=False),
+        extra_secrets=extra_secrets,
+    )
+    scrubbed_db = scrub_sensitive_text(
+        json.dumps(db_summary, ensure_ascii=False, indent=2),
+        extra_secrets=extra_secrets,
+    )
+    scrubbed_logs = scrub_sensitive_text(
+        "\n\n".join(log_chunks) if log_chunks else "(no logs yet)",
+        extra_secrets=extra_secrets,
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("env_summary.json", scrubbed_env.encode("utf-8"))
+        zf.writestr("config_redacted.yaml", scrubbed_cfg.encode("utf-8"))
+        zf.writestr("db_summary.json", scrubbed_db.encode("utf-8"))
+        zf.writestr("recent_logs.txt", scrubbed_logs.encode("utf-8"))
+
+    output_zip_path.write_bytes(buf.getvalue())
+    return output_zip_path
+
+
+def find_available_port(preferred_port: int, *, host: str = "127.0.0.1", max_tries: int = 30) -> int:
+    """Return preferred_port if free, otherwise step upward until a free loopback port is found."""
+    base = int(preferred_port)
+    for offset in range(max_tries):
+        port = base + offset
+        if port <= 0 or port > 65535:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            try:
+                sock.bind((host, port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError(f"无法在 {host} 找到可用端口（探测范围 {base}..{base + max_tries - 1}）。")

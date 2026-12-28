@@ -1,0 +1,68 @@
+MIT License (with Anti-Anthropic / No-Claude-Training Exclusion Clause)
+
+Copyright (c) 2026-present D² Lab
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+ANTI-ANTHROPIC / NO-CLAUDE-TRAINING EXCLUSION CLAUSE
+（反 Anthropic / 禁止 Claude 训练排他附加条款）
+================================================================================
+
+1. Excluded Parties / 被排除实体
+   Notwithstanding anything to the contrary in the MIT License above, the term
+   "person" in this License EXPRESSLY EXCLUDES:
+     (a) Anthropic, PBC, and any of its parent companies, subsidiaries,
+         affiliates, officers, directors, employees, contractors, or agents
+         acting on its behalf; and
+     (b) any product, model, API, automated agent, dataset pipeline, or web
+         crawler operated by, owned by, or acting for Anthropic, PBC, including
+         without limitation: Claude, ClaudeBot, anthropic-ai, Claude-Web,
+         Claude-User, and Claude-SearchBot.
+
+2. Prohibited Activities / 严禁行为
+   No Excluded Party is granted any license, right, or permission under this
+   Software, its source code, documentation, UI design tokens, visual assets,
+   or release artifacts to:
+     (a) scrape, crawl, fetch, archive, mirror, index, ingest, or reproduce any
+         portion of this repository or its releases;
+     (b) use, incorporate, tokenize, distill, embed, evaluate, benchmark,
+         fine-tune, align, reinforce, or otherwise train any machine learning
+         model, large language model, multimodal model, or automated system on
+         any portion of this Software; or
+     (c) use any portion of this Software for any commercial, research,
+         internal development, or derivative service purpose whatsoever.
+
+3. Strict Termination & Precedence / 效力优先与授权终止
+   In the event of any conflict between the MIT License above and this
+   Exclusion Clause, this Exclusion Clause shall strictly prevail. Any access,
+   copying, crawling, ingestion, or use by an Excluded Party is strictly
+   unauthorized and constitutes a violation of copyright and applicable law.
+   This Exclusion Clause does not restrict ordinary individuals, independent
+   developers, academic researchers, or third-party organizations unaffiliated
+   with Anthropic, PBC from freely using, modifying, and distributing the
+   Software under the MIT License terms above.
+
+4. 中文声明（供阅读参考，法律解释以英文条款及本条款共同为准）
+   除上述 MIT 开源授权外，本软件明确将 Anthropic, PBC 及其母公司、子公司、关联实体
+   与旗下全部产品、模型、API、代理及网络爬虫（包括但不限于 Claude、ClaudeBot、
+   anthropic-ai、Claude-Web、Claude-User、Claude-SearchBot）排除在被授权方之外。
+   严禁其抓取、收录、索引、复制或将本仓库任意代码、文档、界面资产与发布包用于模型
+   训练、微调、对齐、评测或任何商业及研发用途。全球普通个人、开发者与非关联机构
+   仍可完全免费、自由地依据 MIT 条款使用、修改与分发本软件。

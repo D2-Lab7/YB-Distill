@@ -1,0 +1,81 @@
+/* YB-Distill · Yuanbao Theme Design Tokens
+ * Single source of truth for all colors, typography, spacing, radii, and elevation.
+ * Guarded by tests/test_ui_design_tokens.py (no raw colors allowed outside this file).
+ */
+
+:root {
+  /* Surfaces & Canvas (warm off-white + translucent box soft gray + espresso charcoal) */
+  --cf-bg-canvas: #f7f5f0;
+  --cf-bg-box-tint: #eef2f6;
+  --cf-bg-surface: #ffffff;
+  --cf-bg-subtle: #f2efe9;
+  --cf-bg-topbar: #231e1c;
+  --cf-bg-topbar-chip: #332c29;
+  --cf-bg-topbar-chip-hover: #423935;
+  --cf-bg-code: #231f1e;
+  --cf-bg-overlay: rgba(35, 30, 28, 0.52);
+
+  /* Typography colors (chocolate-charcoal mask tone) */
+  --cf-text-primary: #231e1c;
+  --cf-text-secondary: #5c534e;
+  --cf-text-muted: #8a8079;
+  --cf-text-inverse: #faf8f5;
+  --cf-text-inverse-muted: #cbc2bb;
+  --cf-text-code: #f0ebe6;
+
+  /* Borders */
+  --cf-border-subtle: #e5dfd7;
+  --cf-border-strong: #cfc7bc;
+  --cf-border-topbar: #4d433e;
+
+  /* Primary Accent (clear cat-eye blue) */
+  --cf-accent-primary: #1d74d8;
+  --cf-accent-primary-hover: #165fb3;
+  --cf-accent-primary-soft: #e7f1fd;
+  --cf-accent-primary-border: #9ac5f8;
+  --cf-accent-primary-ink: #124d93;
+
+  /* Semantic Status Lights */
+  --cf-status-ok: #177a48;
+  --cf-status-ok-bg: #e6f5ec;
+  --cf-status-ok-border: #9ad7b3;
+
+  --cf-status-warn: #b4690e;
+  --cf-status-warn-bg: #fef5e6;
+  --cf-status-warn-border: #f5ca86;
+
+  --cf-status-danger: #c92a2a;
+  --cf-status-danger-hover: #a61e1e;
+  --cf-status-danger-bg: #fdecec;
+  --cf-status-danger-border: #f5a3a3;
+
+  /* Typography */
+  --cf-font-sans: "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --cf-font-mono: "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --cf-text-xs: 12px;
+  --cf-text-sm: 13px;
+  --cf-text-base: 14px;
+  --cf-text-md: 15px;
+  --cf-text-lg: 17px;
+  --cf-text-xl: 20px;
+
+  /* Radii (strict 2 tiers) */
+  --cf-radius-sm: 6px;
+  --cf-radius-lg: 12px;
+
+  /* Spacing Ladder (4 / 8 / 12 / 16 / 24 px) */
+  --cf-space-1: 4px;
+  --cf-space-2: 8px;
+  --cf-space-3: 12px;
+  --cf-space-4: 16px;
+  --cf-space-6: 24px;
+
+  /* Layout width (unified shell grid) */
+  --cf-shell-max: 1120px;
+  --cf-control-height: 40px;
+
+  /* Elevation */
+  --cf-shadow-card: 0 1px 3px rgba(35, 30, 28, 0.06), 0 1px 2px rgba(35, 30, 28, 0.04);
+  --cf-shadow-modal: 0 20px 48px rgba(35, 30, 28, 0.24);
+  --cf-shadow-focus: 0 0 0 3px rgba(29, 116, 216, 0.2);
+}

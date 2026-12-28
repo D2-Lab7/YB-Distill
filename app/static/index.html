@@ -1,0 +1,909 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
+  <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
+  <link rel="stylesheet" href="/static/tokens.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell-inner topbar-inner">
+      <div class="brand" id="brandHome" role="button" tabindex="0" data-i18n-title="brand.home_title" title="回到采集素材">
+        <span class="brand-mascot-wrap">
+          <img class="brand-mascot" src="/static/assets/mascot.png" alt="YB-Distill" />
+        </span>
+        <div>
+          <h1>YB-Distill</h1>
+          <p class="subtitle" data-i18n="brand.subtitle">知识蒸馏工坊</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="chip" id="chipGpu" data-i18n="topbar.gpu_probing">探测中...</span>
+        <button class="topbar-capsule" id="btnDouyinCapsule" type="button">
+          <span class="status-dot dot-warn" id="douyinCapsuleDot"></span>
+          <span id="douyinCapsuleText" data-i18n="topbar.douyin_guest">抖音: 免登模式</span>
+        </button>
+        <button class="topbar-capsule" id="btnYoutubeCapsule" type="button">
+          <span class="status-dot dot-info" id="youtubeCapsuleDot"></span>
+          <span id="youtubeCapsuleText" data-i18n="topbar.youtube_direct">YouTube: 免登直连</span>
+        </button>
+        <button class="topbar-stop-btn hidden" id="btnStopTask" type="button">
+          <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+          <span data-i18n="topbar.stop_running">停止任务</span>
+        </button>
+        <button class="topbar-btn" id="btnOpenManual" type="button">
+          <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+          <span data-i18n="topbar.manual">使用手册</span>
+        </button>
+        <button class="topbar-btn" id="btnOpenSettings" type="button">
+          <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span data-i18n="topbar.settings">设置</span>
+        </button>
+        <button class="topbar-btn" id="btnLangToggle" type="button" aria-label="Switch language">
+          <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>
+          <span id="langToggleText" data-i18n="topbar.lang_toggle">EN</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Main Navigation">
+    <div class="shell-inner tabs-inner">
+      <button class="tab active" data-tab="capture" type="button" role="tab" data-i18n="tab.capture">1. 采集素材</button>
+      <button class="tab" data-tab="distill" type="button" role="tab" data-i18n="tab.distill">2. 知识蒸馏</button>
+      <button class="tab" data-tab="library" type="button" role="tab" data-i18n="tab.library">3. 知识库与投喂导出</button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- 页签一：采集素材 -->
+    <section id="tab-capture" class="panel active">
+      <div class="card">
+        <div class="topic-bar">
+          <label class="field">
+            <span data-i18n="capture.topic_label">所属专题</span>
+            <select id="activeDomainSelect"></select>
+          </label>
+          <button class="btn btn-secondary" id="btnOpenTopicManager" type="button">
+            <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span data-i18n="capture.manage_topics">专题管理</span>
+          </button>
+          <button class="btn btn-secondary" id="btnOpenDomainModal" type="button">
+            <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span data-i18n="capture.new_topic">新建专题</span>
+          </button>
+          <button class="btn btn-secondary" id="btnOpenRuleModal" type="button">
+            <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span data-i18n="capture.edit_rule">编辑提炼规则</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div id="suspendedBanner" class="banner-warn hidden" role="alert">
+          <span id="suspendedBannerText" data-i18n="capture.banner_verify">需要完成平台验证 -> 点击打开验证窗口，完成后点此继续</span>
+          <div class="actions-row compact">
+            <button class="btn btn-secondary btn-sm" id="btnBannerVerify" type="button" data-i18n="capture.banner_open_verify">打开验证窗口</button>
+            <button class="btn btn-primary btn-sm" id="btnBannerResume" type="button" data-i18n="capture.banner_resume">完成后点此继续</button>
+          </div>
+        </div>
+
+        <div class="segmented full" role="tablist" aria-label="Capture Mode">
+          <button class="seg-btn active" id="segCaptureSingle" data-capture-pane="single" type="button">
+            <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+            <span data-i18n="capture.seg_single">单条视频 / 图文精拆</span>
+          </button>
+          <button class="seg-btn" id="segCaptureCreator" data-capture-pane="creator" type="button">
+            <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span data-i18n="capture.seg_creator">博主主页批量采集</span>
+          </button>
+        </div>
+
+        <!-- 切换项 A：单条视频 / 图文精拆 -->
+        <div id="capturePaneSingle" class="sub-pane active">
+          <div class="grid-capture-single">
+            <label class="field">
+              <span data-i18n="capture.url_label">视频或图文链接</span>
+              <input id="singleUrlInput" type="text" data-i18n-placeholder="capture.url_placeholder" placeholder="粘贴抖音或 YouTube 视频 / 图文链接（自动识别平台）" />
+            </label>
+            <label class="field">
+              <span data-i18n="capture.perspective_label">拆解重点</span>
+              <select id="singlePerspectiveSelect"></select>
+            </label>
+          </div>
+          <div class="checks-row">
+            <label class="check"><input id="chkVisualDemo" type="checkbox" /> <span data-i18n="capture.chk_visual_demo">截取关键画面配在文字旁（适合软件演示 / 图表录屏）</span></label>
+            <label class="check"><input id="chkRetainRaw" type="checkbox" /> <span data-i18n="capture.chk_retain_raw">保存原视频到本地</span></label>
+          </div>
+          <label class="field">
+            <span id="singleNoteLabel" data-i18n="capture.note_label">补充备注（选填）</span>
+            <textarea id="singleNoteInput" rows="1" data-i18n-placeholder="capture.note_placeholder" placeholder="有额外想关注的细节？选填..."></textarea>
+          </label>
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btnCaptureSingle" type="button" data-i18n="capture.btn_start_single">开始提取</button>
+            <button class="btn btn-secondary" id="btnResumeTask" type="button" data-i18n="capture.btn_resume">继续上次任务</button>
+            <span class="muted" id="captureStatusText" data-i18n="capture.status_idle">状态：就绪</span>
+          </div>
+          <div id="singleProgressBox" class="progress-box hidden">
+            <div class="card-head" style="margin-bottom: 4px;">
+              <strong id="singleProgressTitle" data-i18n="capture.progress_single_title">单条提取进度</strong>
+              <span class="muted" id="singleProgressStats">0 / 4</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="singleProgressFill"></div>
+            </div>
+            <div id="singleProgressDetail" class="muted"></div>
+            <div id="singleWhisperDlAlert" class="whisper-dl-alert hidden" data-i18n="capture.whisper_dl_notice">首次使用正在下载语音识别模型（仅需一次，可在设置开启国内镜像加速）...</div>
+          </div>
+          <div id="singleResultActions" class="quick-handoff-bar hidden">
+            <span class="muted" id="singleResultLabel"></span>
+            <div class="actions-row compact">
+              <button class="btn btn-secondary btn-sm" id="btnQuickViewDraft" type="button" data-i18n="capture.quick_view_draft">查看初稿</button>
+              <button class="btn btn-secondary btn-sm" id="btnQuickCopyPrompt" type="button" data-i18n="capture.quick_copy_prompt">复制本条蒸馏指令</button>
+              <button class="btn btn-primary btn-sm" id="btnQuickApiDistill" type="button" data-i18n="capture.quick_api_distill">立即 API 精拆</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 切换项 B：博主主页批量采集 -->
+        <div id="capturePaneCreator" class="sub-pane">
+          <div class="grid-creator-top">
+            <label class="field">
+              <span data-i18n="capture.creator_url_label">博主主页链接</span>
+              <input id="creatorUrlInput" type="text" data-i18n-placeholder="capture.creator_url_placeholder" placeholder="粘贴抖音或 YouTube 博主主页链接（自动识别平台）" />
+            </label>
+            <label class="field">
+              <span data-i18n="capture.creator_name_label">博主显示名（留空自动识别）</span>
+              <input id="creatorNameInput" type="text" data-i18n-placeholder="capture.creator_name_placeholder" placeholder="例如：小王聊设计（留空自动生成）" />
+            </label>
+          </div>
+          <div class="optional-box">
+            <div class="optional-box-title" data-i18n="capture.creator_opts_title">采集范围与画面设置（可选，默认只追新作品）</div>
+            <div class="grid-2">
+              <label class="field">
+                <span data-i18n="capture.since_date">最早发布日期</span>
+                <input id="creatorSinceDate" type="date" />
+              </label>
+              <label class="field">
+                <span data-i18n="capture.max_items">采集条数上限</span>
+                <input id="creatorMaxItems" type="number" min="1" max="500" data-i18n-placeholder="capture.max_items_placeholder" placeholder="例如：20（留空按默认规则）" />
+              </label>
+            </div>
+            <div class="checks-row" style="margin-bottom: 0; margin-top: 12px;">
+              <label class="check"><input id="chkCreatorForceRescan" type="checkbox" /> <span data-i18n="capture.chk_force_rescan">补抓早期历史作品</span></label>
+              <label class="check"><input id="chkCreatorVisualDemo" type="checkbox" /> <span data-i18n="capture.chk_creator_visual">开启关键画面截图</span></label>
+            </div>
+          </div>
+          <div class="actions-row">
+            <button class="btn btn-primary" id="btnHarvestCreator" type="button" data-i18n="capture.btn_harvest">开始采集主页</button>
+            <span class="muted" id="creatorHarvestStatus" data-i18n="capture.harvest_idle">就绪（遇滑块或登录验证会暂停并提示一键继续）</span>
+          </div>
+          <div id="creatorProgressBox" class="progress-box hidden">
+            <div class="card-head" style="margin-bottom: 4px;">
+              <strong id="creatorProgressTitle" data-i18n="capture.progress_creator_title">批量采集进度</strong>
+              <span class="muted" id="creatorProgressStats">0 / 0</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="creatorProgressFill"></div>
+            </div>
+            <div id="creatorProgressDetail" class="muted"></div>
+            <div id="creatorWhisperDlAlert" class="whisper-dl-alert hidden" data-i18n="capture.whisper_dl_notice">首次使用正在下载语音识别模型（仅需一次，可在设置开启国内镜像加速）...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="capture.recent_title">最近采集记录</h2>
+          <button class="btn btn-secondary btn-sm" id="btnRefreshItems" type="button">
+            <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+            <span data-i18n="capture.btn_refresh">刷新列表</span>
+          </button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th data-i18n="capture.col_title">标题</th>
+                <th data-i18n="capture.col_topic">专题</th>
+                <th data-i18n="capture.col_platform">平台</th>
+                <th data-i18n="capture.col_type">内容类型</th>
+                <th data-i18n="capture.col_media">本地原片</th>
+                <th data-i18n="capture.col_actions">操作</th>
+              </tr>
+            </thead>
+            <tbody id="itemsTableBody">
+              <tr><td colspan="6" class="empty-row" data-i18n="capture.empty_items">还没有采集记录。先在上面粘贴一条抖音或 YouTube 链接试试吧。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 页签二：知识蒸馏 -->
+    <section id="tab-distill" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="distill.overview_title">当前专题待处理状态</h2>
+          <div class="actions-row compact">
+            <select id="distillDomainMirror" class="agent-pack-select" aria-label="Active Topic"></select>
+            <button class="btn btn-secondary btn-sm" id="btnRefreshOverview" type="button" data-i18n="distill.btn_refresh">刷新状态</button>
+          </div>
+        </div>
+        <div class="summary-strip">
+          <div class="summary-tile">
+            <div class="summary-tile-label" data-i18n="distill.stat_pending">待提炼新作品</div>
+            <div class="summary-tile-num" id="statPendingWorks">0</div>
+          </div>
+          <div class="summary-tile">
+            <div class="summary-tile-label" data-i18n="distill.stat_to_fuse">有新增待汇总博主</div>
+            <div class="summary-tile-num" id="statCreatorsToFuse">0</div>
+          </div>
+          <div class="summary-tile">
+            <div class="summary-tile-label" data-i18n="distill.stat_total_creators">已入库博主总数</div>
+            <div class="summary-tile-num" id="statCreatorsTotal">0</div>
+          </div>
+        </div>
+
+        <div class="segmented full" role="tablist" aria-label="Distillation Mode">
+          <button class="seg-btn active" id="segDistillCopy" data-distill-pane="copy_prompt" type="button">
+            <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+            <span data-i18n="distill.seg_copy">免 API · 复制指令给常用 AI（零接口费）</span>
+          </button>
+          <button class="seg-btn" id="segDistillApi" data-distill-pane="api_auto" type="button">
+            <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span data-i18n="distill.seg_api">API 自动蒸馏（软件内一键出稿）</span>
+          </button>
+        </div>
+
+        <!-- 方式一：免 API 复制指令 -->
+        <div id="distillPaneCopy" class="sub-pane active">
+          <div id="copyModeCallout" class="callout-neutral">
+            <strong data-i18n="distill.callout_title">本模式生成的指令包含本地文件夹路径，需粘贴给支持读写本地文件的 AI Agent 使用</strong>
+            <p data-i18n="distill.callout_tools">常见兼容工具：Antigravity、Codex、Cursor / Trae、Gemini 桌面端 / CLI、豆包电脑版工作模式、通义千问桌面 Agent 等。</p>
+            <p class="callout-sub" data-i18n="distill.callout_fallback">退路提示：若只用普通网页版聊天（如网页版豆包 / ChatGPT），请去「3. 知识库与投喂导出」复制初稿文本直接发给 AI，或切换到右侧「API 自动蒸馏」。</p>
+          </div>
+          <div class="radio-task-grid" id="copyTaskGrid">
+            <label class="radio-card selected">
+              <input type="radio" name="copyTaskAction" value="distill_incremental" checked />
+              <div>
+                <div class="radio-card-title" data-i18n="distill.copy_t1_title">1. 提炼新采集的博主作品</div>
+                <div class="radio-card-desc" data-i18n="distill.copy_t1_desc">只处理新博主或刚追更的作品，生成方法论卡片</div>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="copyTaskAction" value="fuse_incremental" />
+              <div>
+                <div class="radio-card-title" data-i18n="distill.copy_t2_title">2. 把多位博主新观点汇总进专题总库</div>
+                <div class="radio-card-desc" data-i18n="distill.copy_t2_desc">整理共识规则、分歧观点与适用边界</div>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="copyTaskAction" value="single_breakdown" />
+              <div>
+                <div class="radio-card-title" data-i18n="distill.copy_t3_title">3. 深度拆解刚抓的单条作品</div>
+                <div class="radio-card-desc" data-i18n="distill.copy_t3_desc">按当前拆解重点提纯刚抓好的视频或图文</div>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="copyTaskAction" value="fuse_full" />
+              <div>
+                <div class="radio-card-title" data-i18n="distill.copy_t4_title">4. 全量重编专题总库</div>
+                <div class="radio-card-desc" data-i18n="distill.copy_t4_desc">通读全部已提炼卡片，重新整理成完整总库</div>
+              </div>
+            </label>
+          </div>
+
+          <div id="copySingleTargetRow" class="sub-section hidden" style="margin-bottom: 12px; padding: 12px;">
+            <div class="grid-2" style="margin-bottom: 8px;">
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="distill.select_work">选择已采集作品</span>
+                <select id="copySingleWorkSelect">
+                  <option value="" data-i18n="distill.no_singles">（当前专题暂无已采集单条）</option>
+                </select>
+              </label>
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="capture.perspective_label">拆解重点</span>
+                <select id="copySinglePerspectiveSelect"></select>
+              </label>
+            </div>
+            <input id="copySingleNoteInput" type="text" data-i18n-placeholder="distill.copy_single_note_ph" placeholder="补充备注（选填，将写入蒸馏指令）" />
+          </div>
+
+          <div class="actions-row" style="margin-bottom: 12px;">
+            <button class="btn btn-primary" id="btnGenCopyPrompt" type="button" data-i18n="distill.btn_copy_prompt">一键复制蒸馏指令</button>
+            <button class="btn btn-secondary" id="btnScanSyncStatus" type="button" data-i18n="distill.btn_scan_status">刷新知识库状态</button>
+            <button class="btn btn-secondary" id="btnOpenMediaDir" type="button" data-i18n="distill.btn_open_media">打开本地原片文件夹</button>
+          </div>
+          <textarea id="copyPromptOutput" rows="8" readonly data-i18n-placeholder="distill.prompt_placeholder" placeholder="点击「一键复制蒸馏指令」后，直接粘贴到支持本地读写的 AI Agent 执行即可。无口播录屏可打开原片文件夹直接拖进去看画面。"></textarea>
+          <div id="syncStatusBox" class="sync-box"></div>
+        </div>
+
+        <!-- 方式二：API 自动蒸馏 -->
+        <div id="distillPaneApi" class="sub-pane">
+          <div id="apiConnStatusBar" class="api-status-bar warn">
+            <div class="auth-status-left">
+              <span class="status-dot dot-warn" id="apiConnDot"></span>
+              <span id="apiConnText" data-i18n="distill.api_disconnected">未连接 API，当前无法自动蒸馏</span>
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btnGoConfigApi" type="button" data-i18n="distill.btn_go_config_api">去设置配置 API</button>
+          </div>
+          <div id="incompleteJobBanner" class="banner-info hidden">
+            <span id="incompleteJobText"></span>
+            <button class="btn btn-primary btn-sm" id="btnResumeBatchJob" type="button" data-i18n="distill.btn_resume_batch">继续上次未完成任务</button>
+          </div>
+
+          <div class="sub-section">
+            <div class="card-head" style="margin-bottom: 12px;">
+              <h3 data-i18n="distill.batch_title">1. 批量生成博主方法论卡片</h3>
+              <span class="badge ok" id="batchJobStateBadge" data-i18n="distill.badge_idle">待命</span>
+            </div>
+            <div class="grid-3">
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="distill.mode_label">提炼范围</span>
+                <select id="batchDistillMode">
+                  <option value="incremental" data-i18n="distill.mode_inc">只提炼新增作品</option>
+                  <option value="new_creators" data-i18n="distill.mode_new">只提炼新博主</option>
+                  <option value="specific_creator" data-i18n="distill.mode_specific">重提指定博主</option>
+                </select>
+              </label>
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="distill.target_creator">目标博主（重提时选择）</span>
+                <select id="batchCreatorSelect">
+                  <option value="" data-i18n="distill.auto_select">（自动筛选）</option>
+                </select>
+              </label>
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="distill.batch_size">每批处理条数</span>
+                <input id="batchSizeInput" type="number" min="1" max="10" value="2" />
+              </label>
+            </div>
+            <div class="actions-row" style="margin-top: 16px;">
+              <button class="btn btn-primary" id="btnPlanBatchedDistill" type="button" data-i18n="distill.btn_plan_batch">预估费用并开始提炼</button>
+              <button class="btn btn-secondary" id="btnRunFusionInc" type="button" data-i18n="distill.btn_fuse_inc">汇总新观点到总库</button>
+              <button class="btn btn-secondary" id="btnRunFusionFull" type="button" data-i18n="distill.btn_fuse_full">全量重编专题总库</button>
+            </div>
+            <div id="batchProgressBox" class="progress-box hidden">
+              <div class="card-head" style="margin-bottom: 4px;">
+                <strong id="batchProgressTitle" data-i18n="distill.progress_title">提炼进度</strong>
+                <span class="muted" id="batchProgressStats">0 / 0</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="batchProgressFill"></div>
+              </div>
+              <div id="batchProgressDetail" class="muted" data-i18n="distill.progress_waiting">等待执行...</div>
+            </div>
+          </div>
+
+          <div class="sub-section" style="margin-bottom: 0;">
+            <h3 data-i18n="distill.single_title">2. 单条已采集作品一键精拆</h3>
+            <p class="card-sub" data-i18n="distill.single_sub">直接从库内选择刚采集的作品，软件会自动读取转写底稿与对应画面，不需要手动粘贴原文。</p>
+            <div class="grid-2">
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="distill.select_work">选择已采集作品</span>
+                <select id="distillWorkSelect">
+                  <option value="" data-i18n="distill.no_singles">（当前专题暂无已采集单条）</option>
+                </select>
+              </label>
+              <label class="field" style="margin-bottom: 0;">
+                <span data-i18n="capture.perspective_label">拆解重点</span>
+                <select id="distillPerspectiveSelect"></select>
+              </label>
+            </div>
+            <div id="singleVlmWarn" class="banner-warn hidden" style="margin-top: 12px; margin-bottom: 0;">
+              <span data-i18n="distill.vlm_warn">这条作品是无口播纯画面录屏，当前还没配置视觉模型。请先到右上角「设置」填写视觉模型，或直接打开本地原片文件夹拖给常用 AI 查看画面。</span>
+              <button class="btn btn-secondary btn-sm" id="btnOpenMediaDirFromWarn" type="button" data-i18n="library.btn_open_media">打开原片文件夹</button>
+            </div>
+            <div class="actions-row" style="margin-top: 16px;">
+              <button class="btn btn-primary" id="btnEstimateDistill" type="button" data-i18n="distill.btn_estimate_single">预估费用并生成精拆笔记</button>
+              <span class="muted" id="distillSingleHint" data-i18n="distill.single_hint">结果会自动保存到当前专题的「单条精拆笔记」目录。</span>
+            </div>
+            <pre id="distillOutput" class="code-box hidden"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 页签三：知识库与投喂导出 -->
+    <section id="tab-library" class="panel">
+      <div class="reader-layout">
+        <aside class="reader-sidebar card">
+          <label class="field" style="margin-bottom: 12px;">
+            <span data-i18n="library.topic_label">当前专题</span>
+            <select id="libraryDomainSelect" aria-label="Library Topic"></select>
+          </label>
+          <input id="libSearchInput" type="search" data-i18n-placeholder="library.search_placeholder" placeholder="搜索笔记标题或关键词..." />
+          <div id="libraryTree" class="tree-box"></div>
+        </aside>
+        <section class="reader-main card">
+          <div class="reader-toolbar">
+            <h2 id="readerTitle" style="margin: 0;" data-i18n="library.default_title">知识库与投喂导出</h2>
+            <div class="reader-toolbar-group">
+              <span id="agentPackStats" class="agent-pack-stats muted"></span>
+              <select id="agentPackScope" class="agent-pack-select" aria-label="Pack Scope">
+                <option value="topic:full" data-i18n="library.scope_full">完整资料包（总库 + 博主卡 + 来源索引）</option>
+                <option value="topic:compact" data-i18n="library.scope_compact">精简规则包（System Prompt 核心红线）</option>
+                <option value="doc" data-i18n="library.scope_doc">导出：当前这篇笔记</option>
+              </select>
+              <button class="btn btn-primary btn-sm" id="btnExportAgentPack" type="button">
+                <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+                <span data-i18n="library.btn_export_pack">导出 Agent 投喂知识包 (.md)</span>
+              </button>
+            </div>
+          </div>
+          <div class="actions-row compact" style="margin-bottom: 16px;">
+            <button class="btn btn-secondary btn-sm" id="btnCopyRich" type="button" disabled data-i18n="library.btn_copy_rich">复制排版内容（粘微信/飞书）</button>
+            <button class="btn btn-secondary btn-sm" id="btnExportDocx" type="button" disabled data-i18n="library.btn_export_docx">导出带图 Word (.docx)</button>
+            <button class="btn btn-secondary btn-sm" id="btnReaderRedownload" type="button" disabled data-i18n="library.btn_redownload">补下原视频</button>
+            <button class="btn btn-secondary btn-sm" id="btnReaderReextract" type="button" disabled data-i18n="library.btn_reextract">重提画面分镜</button>
+            <button class="btn btn-secondary btn-sm" id="btnReaderMove" type="button" disabled>
+              <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><polyline points="12 11 16 14 12 17"/><line x1="8" y1="14" x2="16" y2="14"/></svg>
+              <span data-i18n="library.btn_move">移动到专题...</span>
+            </button>
+            <button class="btn btn-link-danger btn-sm" id="btnReaderDelete" type="button" disabled>
+              <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+              <span data-i18n="library.btn_delete">删除</span>
+            </button>
+          </div>
+          <article id="readerContent" class="md-body">
+            <div class="reader-empty">
+              <h3 data-i18n="library.empty_heading">从左侧挑一篇笔记开始阅读</h3>
+              <p data-i18n="library.empty_body">这里会按专题整理你的「汇总总库」「博主方法论卡」「单条精拆笔记」和「原始图文底稿」。想给项目里的 AI Agent 补盲，直接点右上角「导出 Agent 投喂知识包 (.md)」。</p>
+            </div>
+          </article>
+        </section>
+      </div>
+    </section>
+
+    <!-- 设置视图 -->
+    <section id="tab-settings" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2 data-i18n="settings.title">系统设置</h2>
+          <div class="actions-row compact">
+            <button class="btn btn-secondary btn-sm" id="btnBackFromSettings" type="button" data-i18n="settings.btn_back">返回工作台</button>
+            <button class="btn btn-secondary btn-sm" id="btnReplayOnboarding" type="button" data-i18n="settings.btn_replay_onboarding">重看新手引导</button>
+            <button class="btn btn-secondary btn-sm" id="btnExportDiag" type="button" data-i18n="settings.btn_export_diag">导出脱敏诊断包 (.zip)</button>
+          </div>
+        </div>
+        <p class="card-sub" data-i18n="settings.sub">所有配置与 API 密钥只保存在你的电脑本地，绝不上传。密钥在界面上始终掩码保护。</p>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.c1_title">1. 存储路径</h2>
+        <div class="grid-3">
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.corpus_dir">知识库目录（可指向云盘）</span>
+            <input id="setCorpusDir" type="text" />
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.archive_dir">原视频归档目录</span>
+            <input id="setArchiveDir" type="text" />
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.cache_dir">语音与识别模型缓存目录</span>
+            <input id="setCacheDir" type="text" />
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.c2_title">2. 网络代理与 YouTube 凭证</h2>
+        <p class="card-sub" data-i18n="settings.c2_sub">代理仅用于 YouTube 采集与外网 AI 接口，抖音默认走本地直连，不受代理设置影响。</p>
+        <div class="grid-2-proxy">
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.yt_proxy">YouTube 代理地址（选填）</span>
+            <div class="input-with-btn">
+              <input id="setYtProxy" type="text" placeholder="http://127.0.0.1:7897" />
+              <button class="btn btn-secondary" id="btnDetectProxySettings" type="button" data-i18n="settings.btn_detect_proxy">一键读取本机代理</button>
+            </div>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.llm_proxy">外网 AI 接口代理（选填）</span>
+            <input id="setLlmProxy" type="text" placeholder="http://127.0.0.1:7897" />
+          </label>
+        </div>
+        <div class="actions-row" style="margin-top: 16px;">
+          <label class="field" style="margin-bottom: 0; min-width: 240px;">
+            <span data-i18n="settings.model_mirror">模型下载镜像源</span>
+            <select id="setModelMirror">
+              <option value="hf-mirror">hf-mirror</option>
+              <option value="modelscope">ModelScope</option>
+              <option value="official">HuggingFace Official</option>
+            </select>
+          </label>
+          <button class="btn btn-secondary" id="btnOpenYtModalFromSettings" type="button" style="align-self: end;" data-i18n="settings.btn_open_yt_modal">管理 YouTube 凭证</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="settings.c3_title">3. 语音识别与显卡加速</h2>
+        <div class="grid-4">
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.whisper_model">语音识别模型</span>
+            <select id="setWhisperModel">
+              <option value="small">small</option>
+              <option value="medium">medium</option>
+              <option value="large-v3-turbo">large-v3-turbo</option>
+            </select>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.device_mode">运行设备</span>
+            <select id="setDeviceMode">
+              <option value="auto">auto</option>
+              <option value="cuda">CUDA</option>
+              <option value="cpu">CPU</option>
+            </select>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.asr_lang">识别语言</span>
+            <select id="setAsrLang">
+              <option value="auto">auto</option>
+              <option value="zh">zh</option>
+              <option value="en">en</option>
+              <option value="ja">ja</option>
+            </select>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.output_lang">笔记输出语言</span>
+            <select id="setOutputLang">
+              <option value="zh-CN">简体中文</option>
+              <option value="en">English</option>
+              <option value="source">Source / 跟随原视频</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <div class="card" id="settingsApiCard">
+        <h2 data-i18n="settings.c4_title">4. API 模型配置（仅使用「API 自动蒸馏」时需要）</h2>
+        <div class="grid-3">
+          <label class="field">
+            <span data-i18n="settings.llm_base_url">主文字模型接口地址</span>
+            <input id="setLlmBaseUrl" type="text" placeholder="https://api.example.com/v1" />
+          </label>
+          <label class="field">
+            <span data-i18n="settings.llm_model">主文字模型名称</span>
+            <input id="setLlmModel" type="text" placeholder="gpt-4o-mini / deepseek-chat" />
+          </label>
+          <label class="field">
+            <span data-i18n="settings.llm_api_key">主文字模型 API Key</span>
+            <div class="password-input-wrap">
+              <input id="setLlmApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+              <button class="btn-icon-eye" id="btnToggleLlmKeyVis" type="button" data-i18n-title="settings.toggle_key_vis" title="切换密钥显隐" aria-label="Toggle API key visibility">
+                <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </label>
+        </div>
+        <div class="api-field-row">
+          <button class="btn btn-secondary btn-sm" id="btnTestLlm" type="button" data-i18n="settings.btn_test_conn">测试连接</button>
+          <span class="inline-test-result muted" id="llmTestResult"></span>
+        </div>
+
+        <div class="grid-4">
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.vlm_enabled">视觉模型开关（拆无声录屏）</span>
+            <select id="setVlmEnabled">
+              <option value="false">Off</option>
+              <option value="true">On</option>
+            </select>
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.vlm_base_url">视觉模型接口地址</span>
+            <input id="setVlmBaseUrl" type="text" placeholder="https://api.example.com/v1" />
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.vlm_model">视觉模型名称</span>
+            <input id="setVlmModel" type="text" placeholder="vision-model" />
+          </label>
+          <label class="field" style="margin-bottom: 0;">
+            <span data-i18n="settings.vlm_api_key">视觉模型 API Key</span>
+            <div class="password-input-wrap">
+              <input id="setVlmApiKey" type="password" data-i18n-placeholder="settings.vlm_key_placeholder" placeholder="留空则沿用主 Key" autocomplete="off" />
+              <button class="btn-icon-eye" id="btnToggleVlmKeyVis" type="button" data-i18n-title="settings.toggle_key_vis" title="切换密钥显隐" aria-label="Toggle API key visibility">
+                <svg class="icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </label>
+        </div>
+        <div class="api-field-row" style="margin-top: 12px;">
+          <button class="btn btn-secondary btn-sm" id="btnTestVlm" type="button" data-i18n="settings.btn_test_conn">测试连接</button>
+          <span class="inline-test-result muted" id="vlmTestResult"></span>
+        </div>
+
+        <div class="actions-row" style="margin-top: 16px;">
+          <button class="btn btn-primary" id="btnSaveSettings" type="button" data-i18n="settings.btn_save">保存设置</button>
+          <span class="muted" data-i18n="settings.disk_hint">硬盘剩余空间低于 2.0 GB 时会自动暂停采集，防止写满磁盘。</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="shell-inner app-footer-inner" data-i18n="footer.text">
+      YB-Distill · 元宝视频知识蒸馏工坊 · 本地运行、零遥测 · Copyright (c) 2026-present D² Lab
+    </div>
+  </footer>
+
+  <!-- 弹窗：抖音连接管理 -->
+  <div id="douyinModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="douyinModalTitle">
+    <div class="modal-card">
+      <h3 id="douyinModalTitle" data-i18n="modal.douyin_title">抖音连接管理</h3>
+      <p class="card-sub" style="margin-top: 0;" data-i18n="modal.douyin_desc">单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时建议扫码登录。登录态仅保存在本地 user_data/ 隔离浏览器目录。</p>
+      <div class="auth-status-bar" id="douyinModalStatusBar" style="margin-bottom: 16px;">
+        <div class="auth-status-left">
+          <span class="status-dot dot-warn" id="douyinModalDot"></span>
+          <span id="douyinModalStatusText" data-i18n="modal.douyin_status_guest">当前状态：免登模式（单条可直接抓，批量抓主页建议扫码）</span>
+        </div>
+      </div>
+      <div class="actions-row between">
+        <div class="actions-row compact">
+          <button class="btn btn-primary" id="btnDouyinLogin" type="button" data-i18n="modal.douyin_btn_login">打开隔离浏览器扫码登录</button>
+          <button class="btn btn-secondary" id="btnDouyinRefreshAuth" type="button" data-i18n="modal.douyin_btn_refresh">刷新登录状态</button>
+        </div>
+        <button class="btn btn-secondary" id="btnCloseDouyinModal" type="button" data-i18n="common.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：YouTube 连接与凭证管理 -->
+  <div id="youtubeModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ytModalTitle">
+    <div class="modal-card wide">
+      <h3 id="ytModalTitle" data-i18n="modal.yt_title">YouTube 连接与凭证管理</h3>
+      <div class="modal-section">
+        <h4 data-i18n="modal.yt_proxy_sec">1. YouTube 代理与连通性测试</h4>
+        <div class="input-with-btn" style="margin-bottom: 8px;">
+          <input id="ytModalProxyInput" type="text" data-i18n-placeholder="modal.yt_proxy_placeholder" placeholder="不用代理或已开 TUN 全局模式可留空，如 http://127.0.0.1:7897" />
+          <button class="btn btn-secondary btn-sm" id="btnDetectProxyYtModal" type="button" data-i18n="settings.btn_detect_proxy">一键读取本机代理</button>
+        </div>
+        <div class="actions-row compact">
+          <button class="btn btn-secondary btn-sm" id="btnSaveYtProxyModal" type="button" data-i18n="modal.yt_btn_save_proxy">保存代理</button>
+          <button class="btn btn-primary btn-sm" id="btnTestYtConn" type="button" data-i18n="modal.yt_btn_test">测试 YouTube 连通性</button>
+          <span class="inline-test-result muted" id="ytConnTestResult"></span>
+        </div>
+      </div>
+      <div class="modal-section">
+        <h4 data-i18n="modal.yt_cookies_sec">2. cookies.txt 凭证（可选）</h4>
+        <ol class="guide-steps">
+          <li data-i18n="modal.yt_guide_1">公开视频通常配合代理免登即可抓取，无需导入 cookies.txt。</li>
+          <li data-i18n="modal.yt_guide_2">仅当提示 Sign in to confirm you're not a bot 人机校验或抓受限视频时，用浏览器扩展（如 Get cookies.txt LOCALLY）导出 Netscape 格式 cookies.txt。</li>
+          <li data-i18n="modal.yt_guide_3">点击下方按钮上传；文件仅保存在本地 user_data/.local_profile/，绝不上传或写入诊断包。</li>
+        </ol>
+        <div class="auth-status-bar" id="ytCookiesStatusBar" style="margin-bottom: 12px;">
+          <div class="auth-status-left">
+            <span class="status-dot dot-info" id="ytCookiesDot"></span>
+            <span id="ytCookiesStatusText" data-i18n="modal.yt_cookies_none">凭证状态：未挂载 cookies.txt（免登直连）</span>
+          </div>
+        </div>
+        <input id="ytCookiesFileInput" type="file" accept=".txt" class="hidden" />
+        <div class="actions-row compact">
+          <button class="btn btn-secondary btn-sm" id="btnUploadYtCookies" type="button" data-i18n="modal.yt_btn_upload">导入 cookies.txt</button>
+          <button class="btn btn-link-danger btn-sm" id="btnClearYtCookies" type="button" data-i18n="modal.yt_btn_clear">一键清除凭证</button>
+        </div>
+      </div>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCloseYoutubeModal" type="button" data-i18n="common.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：专题管理 -->
+  <div id="topicManagerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="topicManagerTitle">
+    <div class="modal-card wide">
+      <h3 id="topicManagerTitle" data-i18n="modal.topics_title">专题管理（重命名 / 排序 / 隐藏 / 删除）</h3>
+      <p class="card-sub" style="margin-top: 0;" data-i18n="modal.topics_sub">重命名仅修改显示名，不会改变底层目录标识与已有素材关联；隐藏后下拉框会更精简，随时可重新显示。</p>
+      <div id="topicManagerList" class="topic-manager-list"></div>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCloseTopicManager" type="button" data-i18n="common.close">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：新建专题 -->
+  <div id="domainModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="domainModalTitle">
+    <div class="modal-card wide">
+      <h3 id="domainModalTitle" data-i18n="modal.new_topic_title">新建专题</h3>
+      <div class="grid-3">
+        <label class="field">
+          <span data-i18n="modal.new_topic_name">专题名称</span>
+          <input id="newDomainLabel" type="text" data-i18n-placeholder="modal.new_topic_name_ph" placeholder="例如：摄影后期调色" />
+        </label>
+        <label class="field">
+          <span data-i18n="modal.new_topic_slug">文件夹标识（选填，留空自动生成）</span>
+          <input id="newDomainSlug" type="text" data-i18n-placeholder="modal.new_topic_slug_ph" placeholder="留空自动按名称生成" />
+        </label>
+        <label class="field">
+          <span data-i18n="modal.new_topic_lens">套用预设提炼规则</span>
+          <select id="newDomainLens"></select>
+        </label>
+      </div>
+      <label class="field">
+        <span data-i18n="modal.new_topic_rule_label">初始提炼规则骨架（已预填通用约束，可直接微调）</span>
+        <textarea id="newDomainRuleInput" rows="7"></textarea>
+      </label>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCancelDomain" type="button" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="btnConfirmDomain" type="button" data-i18n="modal.new_topic_confirm">确认创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：编辑当前专题提炼规则 -->
+  <div id="ruleModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ruleModalTitle">
+    <div class="modal-card wide">
+      <h3 id="ruleModalTitle" data-i18n="modal.rule_title">编辑当前专题提炼规则</h3>
+      <p class="card-sub" data-i18n="modal.rule_sub">用一句话告诉 AI 在这个专题里最该抓哪些重点，或者直接微调下方规则文本。</p>
+      <div class="grid-capture-single" style="margin-bottom: 12px;">
+        <label class="field" style="margin-bottom: 0;">
+          <span data-i18n="modal.rule_intent_label">一句话生成规则</span>
+          <input id="customRuleIntent" type="text" data-i18n-placeholder="modal.rule_intent_ph" placeholder="例如：重点提炼操作步骤、参数阈值和新手最容易踩的坑" />
+        </label>
+        <button class="btn btn-secondary" id="btnGenerateRuleFromIntent" type="button" data-i18n="modal.rule_btn_gen">生成规则草稿</button>
+      </div>
+      <label class="field">
+        <span data-i18n="modal.rule_md_label">当前规则内容</span>
+        <textarea id="customRuleMarkdown" rows="10" data-i18n-placeholder="modal.rule_md_ph" placeholder="在这里编写或微调提炼规则..."></textarea>
+      </label>
+      <div class="actions-row between">
+        <button class="btn btn-secondary" id="btnResetRule" type="button" data-i18n="modal.rule_btn_reset">恢复默认规则</button>
+        <div class="actions-row compact">
+          <button class="btn btn-secondary" id="btnCancelRule" type="button" data-i18n="common.cancel">取消</button>
+          <button class="btn btn-primary" id="btnSaveRule" type="button" data-i18n="modal.rule_btn_save">保存规则</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：移动条目到其他专题 -->
+  <div id="moveItemModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="moveItemTitle">
+    <div class="modal-card">
+      <h3 id="moveItemTitle" data-i18n="modal.move_title">移动条目到其他专题</h3>
+      <p class="card-sub" id="moveItemDesc" style="margin-top: 0;" data-i18n="modal.move_desc">会同步迁移初稿文稿、关键帧目录、单条精拆笔记与数据库归属记录。</p>
+      <label class="field">
+        <span data-i18n="modal.move_target_label">目标专题</span>
+        <select id="moveTargetDomainSelect"></select>
+      </label>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCancelMoveItem" type="button" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="btnConfirmMoveItem" type="button" data-i18n="modal.move_confirm">确认移动</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：删除条目 -->
+  <div id="deleteItemModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="deleteItemTitle">
+    <div class="modal-card">
+      <h3 id="deleteItemTitle" data-i18n="modal.delete_title">删除条目</h3>
+      <p id="deleteItemDesc" style="font-size: 14px; margin: 0 0 12px;"></p>
+      <label class="check" style="margin-bottom: 16px;">
+        <input id="chkDeleteLocalMedia" type="checkbox" />
+        <span data-i18n="modal.delete_media_chk">同时删除本地原视频 / 原图文件（media_archive）</span>
+      </label>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCancelDeleteItem" type="button" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-danger" id="btnConfirmDeleteItem" type="button" data-i18n="modal.delete_confirm">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：费用预估确认 -->
+  <div id="costModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="costModalTitle">
+    <div class="modal-card">
+      <h3 id="costModalTitle" data-i18n="modal.cost_title">费用预估确认</h3>
+      <div id="costModalBody" class="cost-details"></div>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnCancelCost" type="button" data-i18n="common.cancel">取消</button>
+        <button class="btn btn-primary" id="btnConfirmCost" type="button" data-i18n="modal.cost_confirm">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：首次启动 4 步欢迎引导 -->
+  <div id="onboardingModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle">
+    <div class="modal-card wide">
+      <div class="onboarding-hero" style="justify-content: space-between; align-items: flex-start;">
+        <div style="display: flex; gap: 16px; align-items: center;">
+          <img class="onboarding-hero-img" src="/static/assets/yb_hero.jpg" alt="YB-Distill" />
+          <div>
+            <h3 id="onboardingTitle" data-i18n="onboard.title">欢迎来到 YB-Distill（元宝视频知识蒸馏工坊）</h3>
+            <p class="muted" style="font-size: 13px; margin: 0;" data-i18n="onboard.desc">把动辄几小时的长视频和博主主页，榨成干爽好读的方法论笔记——既能自己几分钟速读，也能一键导出 Markdown 知识包喂给你的 AI Agent 补齐专业盲区。</p>
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btnOnboardLangToggle" type="button" style="flex-shrink: 0;">EN</button>
+      </div>
+      <div class="onboarding-steps four">
+        <div class="onboarding-step">
+          <strong data-i18n="onboard.s1_t">第 1 步 · 存储与代理</strong>
+          <span data-i18n="onboard.s1_d">确认知识库目录；抓 YouTube 可一键读取本机代理，抖音默认直连。</span>
+        </div>
+        <div class="onboarding-step">
+          <strong data-i18n="onboard.s2_t">第 2 步 · 采集素材</strong>
+          <span data-i18n="onboard.s2_d">抖音单条免登直抓；批量抓主页建议点顶栏「抖音」胶囊扫码登录。</span>
+        </div>
+        <div class="onboarding-step">
+          <strong data-i18n="onboard.s3_t">第 3 步 · 知识蒸馏</strong>
+          <span data-i18n="onboard.s3_d">免 API 粘给本地读写 Agent；想全自动就在设置里填 API 并测速。</span>
+        </div>
+        <div class="onboarding-step">
+          <strong data-i18n="onboard.s4_t">第 4 步 · 阅读与导出</strong>
+          <span data-i18n="onboard.s4_d">自己看导出带图 Word；喂 AI 一键导出 Agent 知识包 (.md)。</span>
+        </div>
+      </div>
+      <div class="grid-2">
+        <label class="field">
+          <span data-i18n="onboard.corpus_label">知识库保存位置</span>
+          <input id="onboardCorpusDir" type="text" />
+        </label>
+        <label class="field">
+          <span data-i18n="onboard.output_lang_label">默认笔记输出语言</span>
+          <select id="onboardOutputLang">
+            <option value="zh-CN">简体中文</option>
+            <option value="en">English</option>
+            <option value="source">Source / 跟随原视频</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">
+        <span data-i18n="onboard.proxy_label">YouTube 代理端口（选填，不用 YouTube 可留空）</span>
+        <div class="input-with-btn">
+          <input id="onboardYtProxy" type="text" placeholder="http://127.0.0.1:7897" />
+          <button class="btn btn-secondary" id="btnDetectProxyOnboard" type="button" data-i18n="settings.btn_detect_proxy">一键读取本机代理</button>
+        </div>
+        <div id="onboardProxyHint" class="field-hint"></div>
+      </label>
+      <label class="field">
+        <span data-i18n="onboard.mode_label">你平时更想用哪种方式做蒸馏？</span>
+        <select id="onboardDistillMode">
+          <option value="copy_prompt" data-i18n="onboard.mode_copy">免 API · 复制指令给本地读写 Agent（零接口费，如 Antigravity / Codex / Cursor）</option>
+          <option value="api_auto" data-i18n="onboard.mode_api">API 自动蒸馏（去右上角设置填好 Key 后软件内一键出稿）</option>
+        </select>
+      </label>
+      <div class="actions-row right">
+        <button class="btn btn-secondary" id="btnOnboardSkip" type="button" data-i18n="onboard.skip">按默认设置直接开始</button>
+        <button class="btn btn-primary" id="btnOnboardSave" type="button" data-i18n="onboard.save">保存并开始使用</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 抽屉：离线使用手册（5 问） -->
+  <div id="manualDrawer" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="manualTitle">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3 id="manualTitle" data-i18n="manual.title">使用手册（5 个高频问答）</h3>
+        <button class="btn btn-secondary btn-sm" id="btnCloseManual" type="button" data-i18n="common.close">关闭</button>
+      </div>
+      <div class="drawer-body">
+        <div class="qa-item">
+          <h4 data-i18n="manual.q1_t">Q1：第一次打开怎么快速跑通？</h4>
+          <p data-i18n="manual.q1_b"></p>
+        </div>
+        <div class="qa-item">
+          <h4 data-i18n="manual.q2_t">Q2：「免 API 复制指令」哪些 AI 工具能直接跑？</h4>
+          <p data-i18n="manual.q2_b"></p>
+        </div>
+        <div class="qa-item">
+          <h4 data-i18n="manual.q3_t">Q3：如何管理 11 套预置专题并导出高信噪比知识包？</h4>
+          <p data-i18n="manual.q3_b"></p>
+        </div>
+        <div class="qa-item">
+          <h4 data-i18n="manual.q4_t">Q4：YouTube 报代理超时或要求人机校验怎么办？</h4>
+          <p data-i18n="manual.q4_b"></p>
+        </div>
+        <div class="qa-item">
+          <h4 data-i18n="manual.q5_t">Q5：以后升级新版本怎么不丢数据？</h4>
+          <p data-i18n="manual.q5_b"></p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/i18n.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

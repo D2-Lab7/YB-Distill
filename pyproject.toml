@@ -1,0 +1,11 @@
+[project]
+name = "yb-distill"
+version = "1.0.0"
+description = "Local-first video knowledge distillation workbench (YB-Distill by D² Lab): turn Douyin/YouTube videos and creator channels into high-density Markdown notes and AI Agent knowledge packs."
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["app"]
+testpaths = ["tests"]
+addopts = "-ra"

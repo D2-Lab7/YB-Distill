@@ -1,0 +1,482 @@
+"""Gate 3 Playwright real-browser UI smoke test on isolated user_data and ephemeral loopback port."""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+import uvicorn
+from docx import Document
+from playwright.sync_api import sync_playwright
+
+from corpus_factory.distill.core_sop import format_incremental_log_entry, render_creator_card_markdown
+from corpus_factory.library import write_raw_markdown_and_index
+from corpus_factory.media import process_work_four_tracks
+from corpus_factory.models import SubtitleSegment, WorkMetadata
+from corpus_factory.paths import build_runtime_paths
+from corpus_factory.web import create_app
+from fixtures_media import make_synthetic_demo_video
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CF_NO_OS_OPEN", "1")
+    monkeypatch.setenv("CF_NO_OS_OPEN_MEDIA", "1")
+    sample_mp4 = tmp_path / "fresh_ui.mp4"
+    make_synthetic_demo_video(sample_mp4, duration_sec=4, popup_at_sec=2.0)
+
+    def fake_resolver(canonical_url: str) -> WorkMetadata:
+        import re as _re
+
+        m = _re.search(r"/(?:video|note)/(\d+)", canonical_url)
+        iid = m.group(1) if m else "7488888888888888888"
+        return WorkMetadata(
+            platform="douyin",
+            item_id=iid,
+            domain="coding_ai",
+            creator_slug="_singles",
+            work_type="video",
+            canonical_url=canonical_url,
+            video_url=str(sample_mp4),
+            title="UI 演示作品",
+            subtitles=[SubtitleSegment(0.2, 1.5, "打开面板"), SubtitleSegment(2.2, 3.5, "弹窗出现")],
+        )
+
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    app = create_app(runtime_paths=paths, redownload_resolver=fake_resolver)
+    lib_dir = app.state.config_store.get_corpus_library_dir()
+    arch_dir = app.state.config_store.get_media_archive_dir()
+
+    # Seed one visual_demo document with real keyframes for reader & docx export check
+    work = WorkMetadata(
+        platform="douyin",
+        item_id="7488888888888888888",
+        domain="coding_ai",
+        creator_slug="_singles",
+        work_type="video",
+        canonical_url="https://www.douyin.com/video/7488888888888888888",
+        harvest_scope="single",
+        title="UI 演示作品",
+        subtitles=[SubtitleSegment(0.2, 1.5, "打开面板"), SubtitleSegment(2.2, 3.5, "弹窗出现")],
+    )
+    tr = process_work_four_tracks(
+        work,
+        raw_dir=lib_dir / "coding_ai" / "_singles" / "raw",
+        keyframes_dir=lib_dir / "coding_ai" / "_singles" / "keyframes" / work.item_id,
+        images_dir=lib_dir / "coding_ai" / "_singles" / "images" / work.item_id,
+        media_archive_dir=arch_dir,
+        tmp_dir=paths.tmp_dir,
+        visual_demo=True,
+        video_path=sample_mp4,
+    )
+    md_path = write_raw_markdown_and_index(
+        corpus_library_dir=lib_dir,
+        work=work,
+        content_type=tr.content_type,
+        markdown_body=tr.markdown_body + "\n\n| 指标 | 值 |\n| --- | --- |\n| 关键帧 | 2 |\n",
+        keyframe_count=len(tr.keyframes),
+    )
+    app.state.db.upsert_work(
+        work,
+        status="completed",
+        content_type=tr.content_type,
+        keyframe_count=len(tr.keyframes),
+        output_md_path=md_path.relative_to(lib_dir).as_posix(),
+    )
+
+    # Seed one distilled creator card (with verbose incremental log) for Agent pack export check
+    inc = format_incremental_log_entry(
+        log_date="20261220",
+        old_date="20261201",
+        new_date="20261220",
+        summary_body="冗长历史过程流水-应当被过滤掉",
+        source_item_ids=["old_9"],
+    )
+    raw_c = lib_dir / "coding_ai" / "ui_demo_creator" / "raw"
+    raw_c.mkdir(parents=True, exist_ok=True)
+    (raw_c / "20260701_u1.md").write_text(
+        "---\nitem_id: u1\npublish_date: '20260701'\ntitle: 演示\ncontent_type: speech_standard\ncontent_status: ready\n---\n\n测试正文内容\n",
+        encoding="utf-8",
+    )
+    card_dir = lib_dir / "coding_ai" / "ui_demo_creator" / "distilled"
+    card_dir.mkdir(parents=True, exist_ok=True)
+    (card_dir / "ui_demo_creator_方法论与信号卡片.md").write_text(
+        render_creator_card_markdown(
+            creator="ui_demo_creator",
+            domain="coding_ai",
+            archetype="A",
+            source_total_ready=1,
+            deep_read_count=1,
+            latest_publish_date="20261220",
+            methodology_body="## 核心方法\n- 给 Agent 的高信噪比规则。\n\n```python\ndef demo(x):\n    return x + 1\n```\n",
+            incremental_entries=[inc],
+        ),
+        encoding="utf-8",
+    )
+
+    port = _pick_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    for _ in range(50):
+        if server.started:
+            break
+        time.sleep(0.1)
+    assert server.started
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    http_500s: list[str] = []
+    secret_key = "sk-" + "PLAYWRIGHT" + "9988"
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True, locale="zh-CN")
+            page = context.new_page()
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("response", lambda resp: http_500s.append(f"{resp.status} {resp.url}") if resp.status >= 500 else None)
+
+            page.goto(base_url, wait_until="networkidle")
+
+            # 0. First-run onboarding modal auto-opens with yb_hero.jpg + embedded language switcher
+            page.wait_for_selector("#onboardingModal:not(.hidden)")
+            page.click("#btnOnboardLangToggle")
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.documentElement.lang") == "en"
+            assert page.locator("#onboardOutputLang").input_value() == "en"
+            page.click("#btnOnboardLangToggle")
+            page.wait_for_timeout(120)
+            assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+            assert page.locator("#onboardOutputLang").input_value() == "zh-CN"
+            hero_ok = page.evaluate(
+                """() => {
+                    const img = document.querySelector('img.onboarding-hero-img');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }"""
+            )
+            assert hero_ok, "onboarding yb_hero.jpg failed to load"
+            page.click("#btnOnboardSkip")
+            page.wait_for_selector("#onboardingModal", state="hidden")
+
+            # Reload confirms onboarding stays dismissed
+            page.reload(wait_until="networkidle")
+            assert page.locator("#onboardingModal").is_hidden()
+
+            # 1. Brand mascot + strict 1120px left-edge alignment <= 2px + single-row topbar zero overflow
+            mascot_ok = page.evaluate(
+                """() => {
+                    const img = document.querySelector('img.brand-mascot');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }"""
+            )
+            assert mascot_ok, "brand mascot image failed to load"
+
+            def _assert_topbar_clean(label: str) -> None:
+                stats = page.evaluate(
+                    """() => {
+                        const header = document.querySelector('.topbar-inner');
+                        const actions = document.querySelector('.topbar-actions');
+                        const brand = document.querySelector('.brand');
+                        const hRect = header.getBoundingClientRect();
+                        const aRect = actions.getBoundingClientRect();
+                        const items = Array.from(actions.children).filter(el => !el.classList.contains('hidden'));
+                        const tops = items.map(el => Math.round(el.getBoundingClientRect().top));
+                        return {
+                            scrollW: header.scrollWidth,
+                            clientW: header.clientWidth,
+                            brandBottom: brand.getBoundingClientRect().bottom,
+                            actionsRight: aRect.right,
+                            headerRight: hRect.right,
+                            maxTopDiff: tops.length ? Math.max(...tops) - Math.min(...tops) : 0,
+                        };
+                    }"""
+                )
+                assert stats["scrollW"] <= stats["clientW"] + 2, f"Topbar overflow in {label}: {stats}"
+                assert stats["actionsRight"] <= stats["headerRight"] + 2, f"Topbar right clip in {label}: {stats}"
+                assert stats["maxTopDiff"] <= 6, f"Topbar wrapped in {label}: {stats}"
+
+            for vp in ({"width": 1440, "height": 900}, {"width": 1280, "height": 800}):
+                page.set_viewport_size(vp)
+                page.wait_for_timeout(100)
+                _assert_topbar_clean(f"zh-{vp['width']}")
+                page.click("#btnLangToggle")
+                page.wait_for_timeout(150)
+                _assert_topbar_clean(f"en-{vp['width']}")
+                # Verify preset topic translated & 5-QA manual works in EN
+                assert "General Knowledge" in page.inner_text("#activeDomainSelect")
+                page.click("#btnLangToggle")
+                page.wait_for_timeout(150)
+
+            page.set_viewport_size({"width": 1440, "height": 900})
+            rects = page.evaluate(
+                """() => {
+                    const brand = document.querySelector('.brand').getBoundingClientRect().left;
+                    const tab = document.querySelector('button.tab').getBoundingClientRect().left;
+                    const card = document.querySelector('#tab-capture .card').getBoundingClientRect().left;
+                    return { brand, tab, card };
+                }"""
+            )
+            assert abs(rects["brand"] - rects["tab"]) <= 2.0, f"Alignment drift brand vs tab: {rects}"
+            assert abs(rects["brand"] - rects["card"]) <= 2.0, f"Alignment drift brand vs card: {rects}"
+            assert page.locator("#btnStopTask").is_hidden(), "Stop button must stay hidden when idle"
+
+            # 2. Slide-out offline manual drawer (5 Q&A items)
+            page.click("#btnOpenManual")
+            page.wait_for_selector("#manualDrawer:not(.hidden)")
+            assert page.locator("#manualDrawer .qa-item").count() == 5
+            page.click("#btnCloseManual")
+            page.wait_for_selector("#manualDrawer", state="hidden")
+
+            # 2b. Topbar Douyin & YouTube capsules + modals (cookies upload & clear)
+            assert page.locator("#btnDouyinCapsule").is_visible()
+            assert "免登" in page.inner_text("#douyinCapsuleText")
+            page.click("#btnDouyinCapsule")
+            page.wait_for_selector("#douyinModal:not(.hidden)")
+            assert page.locator("#btnDouyinLogin").is_visible()
+            page.click("#btnCloseDouyinModal")
+
+            assert page.locator("#btnYoutubeCapsule").is_visible()
+            assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+            page.click("#btnYoutubeCapsule")
+            page.wait_for_selector("#youtubeModal:not(.hidden)")
+            cookie_file = tmp_path / "yt_test_cookies.txt"
+            cookie_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tUI_TEST_COOKIE\n", encoding="utf-8")
+            page.set_input_files("#ytCookiesFileInput", str(cookie_file))
+            page.wait_for_timeout(300)
+            assert "已挂凭证" in page.inner_text("#youtubeCapsuleText")
+            page.click("#btnClearYtCookies")
+            page.wait_for_timeout(300)
+            assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+            page.click("#btnCloseYoutubeModal")
+
+            # 2b2. Language toggle persists across reload
+            page.click("#btnLangToggle")
+            page.wait_for_timeout(200)
+            page.reload(wait_until="networkidle")
+            assert page.evaluate("() => document.documentElement.lang") == "en"
+            page.click("#btnLangToggle")
+            page.wait_for_timeout(200)
+            assert page.evaluate("() => document.documentElement.lang") == "zh-CN"
+
+            # 2b3. Settings proxy detect button exists
+            assert page.locator("#btnDetectProxyOnboard").count() == 1
+            assert page.locator("#btnDetectProxySettings").count() == 1
+
+            # 2c. Single perspective dropdown has exactly 4 primary options & dynamic note textarea expand
+            persp_count = page.locator("#singlePerspectiveSelect option").count()
+            assert persp_count == 4, f"Expected 4 primary perspectives, got {persp_count}"
+            assert page.locator("#singleNoteInput").get_attribute("rows") == "1"
+            page.select_option("#singlePerspectiveSelect", "free_note")
+            assert page.locator("#singleNoteInput").get_attribute("rows") == "4"
+            assert "自定义拆解要求" in page.inner_text("#singleNoteLabel")
+            page.select_option("#singlePerspectiveSelect", "domain_lens")
+            assert page.locator("#singleNoteInput").get_attribute("rows") == "1"
+
+            # 2d. Check Distill API unconfigured warning bar & direct jump to Settings API card
+            page.click('button.tab[data-tab="distill"]')
+            page.wait_for_selector("#copyModeCallout")
+            assert "Antigravity" in page.inner_text("#copyModeCallout")
+            assert "Codex" in page.inner_text("#copyModeCallout")
+            page.click("#segDistillApi")
+            page.wait_for_selector("#apiConnStatusBar")
+            assert "未连接 API" in page.inner_text("#apiConnStatusBar")
+            page.click("#btnGoConfigApi")
+            page.wait_for_selector("#tab-settings.active")
+            page.fill("#setLlmBaseUrl", "https://api.example.com/v1")
+            page.fill("#setLlmModel", "demo-model")
+            assert page.locator("#btnTestLlm").is_visible()
+            assert page.locator("#btnTestVlm").is_visible()
+            page.click("#btnBackFromSettings")
+
+            # 3. Settings view (via topbar button), password eye toggle, mask API key & export redacted diagnostics zip
+            page.click("#btnOpenSettings")
+            assert page.locator("#setLlmApiKey").get_attribute("type") == "password"
+            assert page.locator("#setVlmApiKey").get_attribute("type") == "password"
+            page.click("#btnToggleLlmKeyVis")
+            assert page.locator("#setLlmApiKey").get_attribute("type") == "text"
+            page.click("#btnToggleLlmKeyVis")
+            assert page.locator("#setLlmApiKey").get_attribute("type") == "password"
+            page.fill("#setLlmApiKey", secret_key)
+            page.select_option("#setOutputLang", "zh-CN")
+            page.click("#btnSaveSettings")
+            page.wait_for_timeout(400)
+            assert "****9988" in page.input_value("#setLlmApiKey")
+            assert secret_key not in page.input_value("#setLlmApiKey")
+
+            with page.expect_download() as diag_dl:
+                page.click("#btnExportDiag")
+            diag_path = tmp_path / "ui_diag.zip"
+            diag_dl.value.save_as(str(diag_path))
+            with zipfile.ZipFile(diag_path, "r") as zf:
+                blob = "\n".join(zf.read(n).decode("utf-8") for n in zf.namelist())
+            assert "PLAYWRIGHT" + "9988" not in blob
+            page.click("#btnBackFromSettings")
+
+            # 4. Capture tab: segmented switch, new topic, topic manager, rule editor + reset, single capture, resume
+            page.click('button.tab[data-tab="capture"]')
+            page.click("#segCaptureCreator")
+            assert page.locator("#capturePaneCreator.active").is_visible()
+            page.click("#segCaptureSingle")
+            assert page.locator("#capturePaneSingle.active").is_visible()
+
+            page.click("#btnOpenDomainModal")
+            page.fill("#newDomainLabel", "自动化测试专题")
+            page.fill("#newDomainSlug", "auto_lab")
+            page.click("#btnConfirmDomain")
+            page.wait_for_timeout(300)
+            assert page.input_value("#activeDomainSelect") == "auto_lab"
+
+            # Open Topic Manager, pin & delete custom empty topic
+            page.click("#btnOpenTopicManager")
+            page.wait_for_selector("#topicManagerModal:not(.hidden)")
+            page.click('button[data-tm-pin="auto_lab"]')
+            page.wait_for_timeout(250)
+            page.click('button[data-tm-delete="auto_lab"]')
+            page.wait_for_timeout(250)
+            page.click("#btnCloseTopicManager")
+            page.select_option("#activeDomainSelect", "coding_ai")
+
+            page.click("#btnOpenRuleModal")
+            page.wait_for_selector("#ruleModal:not(.hidden)")
+            page.fill("#customRuleIntent", "提炼操作步骤与参数阈值")
+            page.click("#btnGenerateRuleFromIntent")
+            page.wait_for_timeout(300)
+            assert page.locator("#btnResetRule").is_visible()
+            page.click("#btnResetRule")
+            page.wait_for_timeout(300)
+            assert "强制保留量化与具体锚点" in page.input_value("#customRuleMarkdown")
+            page.click("#btnCancelRule")
+
+            page.check("#chkVisualDemo")
+            page.select_option("#singlePerspectiveSelect", "ui_ux_structure")
+            page.fill("#singleUrlInput", "https://www.douyin.com/video/7477777777777777777")
+            page.click("#btnCaptureSingle")
+            page.wait_for_timeout(500)
+
+            page.click('button[data-redownload="7488888888888888888"]')
+            page.wait_for_timeout(500)
+
+            page.click("#btnResumeTask")
+            page.wait_for_timeout(300)
+            assert "已重置急停状态" in page.inner_text("#captureStatusText")
+
+            # Suspended banner binds task_id when resuming
+            sus = app.state.suspended_store.save(
+                task_kind="single_capture",
+                platform="douyin",
+                payload={"url": "https://www.douyin.com/video/7477777777777777777", "domain": "coding_ai"},
+                suspend_reason="请滑动完成验证",
+                task_id="sus_ui_test_1",
+            )
+            app.state.suspended_store.save(
+                task_kind="single_capture",
+                platform="douyin",
+                payload={"url": "https://www.douyin.com/video/7488888888888888888", "domain": "coding_ai"},
+                suspend_reason="请滑动完成验证2",
+                task_id="sus_ui_test_2",
+            )
+            page.reload(wait_until="networkidle")
+            assert page.locator("#suspendedBanner:not(.hidden)").is_visible()
+            resume_req_ids: list[str] = []
+            page.on(
+                "request",
+                lambda req: resume_req_ids.append(req.post_data or "") if req.url.endswith("/api/tasks/resume") else None,
+            )
+            page.click("#btnBannerResume")
+            page.wait_for_timeout(600)
+            assert any("task_id" in d for d in resume_req_ids), f"resume did not bind task_id: {resume_req_ids}"
+            app.state.suspended_store.clear("sus_ui_test_1")
+            app.state.suspended_store.clear("sus_ui_test_2")
+            app.state.suspended_store.clear(sus["task_id"])
+
+            # 5. Distill tab: cross-tab topic sync + copy prompt mode + API connected bar + cost modals
+            page.click('button.tab[data-tab="capture"]')
+            page.select_option("#activeDomainSelect", "coding_ai")
+            page.click('button.tab[data-tab="distill"]')
+            page.wait_for_timeout(300)
+            assert page.input_value("#distillDomainMirror") == "coding_ai"
+            page.click('button.tab[data-tab="library"]')
+            page.wait_for_timeout(250)
+            assert page.input_value("#libraryDomainSelect") == "coding_ai"
+            page.click('button.tab[data-tab="distill"]')
+            page.wait_for_timeout(250)
+            page.click("#segDistillCopy")
+            page.wait_for_timeout(150)
+            page.click("#btnGenCopyPrompt")
+            page.wait_for_timeout(250)
+            assert "YB-Distill" in page.input_value("#copyPromptOutput")
+
+            page.click("#segDistillApi")
+            page.wait_for_timeout(200)
+            assert "已连接主模型：demo-model" in page.inner_text("#apiConnStatusBar")
+            page.select_option("#batchDistillMode", "specific_creator")
+            page.select_option("#batchCreatorSelect", "ui_demo_creator")
+            page.click("#btnPlanBatchedDistill")
+            page.wait_for_selector("#costModal:not(.hidden)")
+            modal_txt = page.inner_text("#costModalBody")
+            assert "已消费费用" in modal_txt and "剩余预计费用" in modal_txt and "累计预计总费用" in modal_txt
+            page.click("#btnCancelCost")
+
+            page.click("#btnEstimateDistill")
+            page.wait_for_selector("#costModal:not(.hidden)")
+            assert "预估费用" in page.inner_text("#costModalBody")
+            page.click("#btnCancelCost")
+
+            # 6. Library reader: images, table, .docx export & Agent knowledge pack .md export
+            page.click('button.tab[data-tab="library"]')
+            page.wait_for_selector('button.tree-item:has-text("7488888888888888888")')
+            page.click('button.tree-item:has-text("7488888888888888888")')
+            page.wait_for_selector("#readerContent img")
+            page.wait_for_function(
+                "() => Array.from(document.querySelectorAll('#readerContent img')).every(i => i.complete && i.naturalWidth > 0)",
+                timeout=5000,
+            )
+            assert page.locator("#readerContent table").count() >= 1
+
+            with page.expect_download() as docx_dl:
+                page.click("#btnExportDocx")
+            docx_file = tmp_path / "ui_export.docx"
+            docx_dl.value.save_as(str(docx_file))
+            doc = Document(str(docx_file))
+            assert len(doc.paragraphs) > 0
+            assert len(doc.inline_shapes) > 0
+
+            # Verify fenced code block indentation preserved in reader
+            page.click('button.tree-item:has-text("ui_demo_creator_方法论与信号卡片")')
+            page.wait_for_selector("#readerContent pre code")
+            code_txt = page.locator("#readerContent pre code").inner_text()
+            assert "    return x + 1" in code_txt, f"Code block indentation lost: {code_txt!r}"
+
+            # Verify live Agent pack stats populated & dual-tier export works
+            page.wait_for_function("() => document.getElementById('agentPackStats').textContent.includes('tokens')", timeout=5000)
+            page.select_option("#agentPackScope", "topic:full")
+            with page.expect_download() as pack_dl:
+                page.click("#btnExportAgentPack")
+            pack_file = tmp_path / "agent_pack.md"
+            pack_dl.value.save_as(str(pack_file))
+            pack_txt = pack_file.read_text(encoding="utf-8")
+            assert "## 目录" in pack_txt
+            assert "高信噪比规则" in pack_txt
+            assert "## 增量更新日志" not in pack_txt
+            assert "冗长历史过程流水" not in pack_txt
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        srv_thread.join(timeout=5)
+
+    assert page_errors == [], f"pageerror: {page_errors}"
+    assert console_errors == [], f"console.error: {console_errors}"
+    assert http_500s == [], f"HTTP 500s: {http_500s}"

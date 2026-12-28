@@ -1,0 +1,40 @@
+# Runtime & private user data (never commit)
+user_data/
+Corpus_Library/
+.local_profile/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*cookies*.txt
+*cookies*.json
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Local binaries dropped for portable packaging
+app/bin/*.exe
+app/bin/*.dll
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Temp / OS files
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log
+*.zip
+*.sha256
