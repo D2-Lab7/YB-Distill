@@ -956,6 +956,31 @@ def _run_desktop_main(
             is_error=True,
         )
 
+    def _cleanup_own_instance_files() -> None:
+        if paths.instance_file_path.exists():
+            try:
+                cur = json.loads(paths.instance_file_path.read_text(encoding="utf-8-sig"))
+                if int(cur.get("pid") or -1) == os.getpid():
+                    paths.instance_file_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        paths.wake_key_path.unlink(missing_ok=True)
+
+    if time.monotonic() >= boot_deadline:
+        _append_launcher_log(log_path, "启动预算已在数据库恢复/初始化阶段耗尽（未写实例文件）。")
+        append_boot_log(boot_log_path, "desktop", "ExitCode=5 boot deadline expired before instance publish.")
+        sock.close()
+        profile_lock.release()
+        dir_lock.release()
+        mutex.release()
+        _show_native_message(
+            "YB-Distill 启动超时 / Launch Timeout",
+            "内部服务启动前预算已耗尽，请查看 user_data\\logs\\desktop_boot.log。\n\n"
+            "Startup deadline expired before backend start. See user_data\\logs\\desktop_boot.log.",
+            is_error=True,
+        )
+        return 5
+
     # Persist wake key and initial instance descriptor
     _atomic_write_text(paths.wake_key_path, app.state.session_token_manager.wake_token)
     launch_nonce = str(os.environ.get("CF_LAUNCH_NONCE") or "").strip()
@@ -986,18 +1011,19 @@ def _run_desktop_main(
     runtime_ref["server"] = server
 
     if time.monotonic() >= boot_deadline:
-        _append_launcher_log(log_path, "启动预算已在数据库恢复/初始化阶段耗尽。")
+        _append_launcher_log(log_path, "启动预算已在 uvicorn 启动前耗尽。")
         append_boot_log(boot_log_path, "desktop", "ExitCode=5 boot deadline expired before uvicorn start.")
+        _cleanup_own_instance_files()
+        sock.close()
+        profile_lock.release()
+        dir_lock.release()
+        mutex.release()
         _show_native_message(
             "YB-Distill 启动超时 / Launch Timeout",
             "内部服务启动前预算已耗尽，请查看 user_data\\logs\\desktop_boot.log。\n\n"
             "Startup deadline expired before backend start. See user_data\\logs\\desktop_boot.log.",
             is_error=True,
         )
-        sock.close()
-        profile_lock.release()
-        dir_lock.release()
-        mutex.release()
         return 5
 
     srv_thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="yb-uvicorn", daemon=False)
@@ -1013,16 +1039,29 @@ def _run_desktop_main(
     if not server.started:
         _append_launcher_log(log_path, "内部 FastAPI 服务启动失败或超时。")
         append_boot_log(boot_log_path, "desktop", "ExitCode=5 internal FastAPI server failed to start.")
+        try:
+            server.should_exit = True
+        except Exception:
+            pass
+        if srv_thread.is_alive():
+            srv_thread.join(timeout=3.0)
+        try:
+            sock.close()
+        except Exception:
+            pass
+        if not srv_thread.is_alive():
+            _cleanup_own_instance_files()
+            profile_lock.release()
+            dir_lock.release()
+            mutex.release()
+        else:
+            append_boot_log(boot_log_path, "desktop", "WARNING uvicorn thread still alive after timeout; locks retained")
         _show_native_message(
             "YB-Distill 启动失败 / Launch Failed",
             "内部本地服务启动失败或超时，请查看 user_data\\logs\\desktop_boot.log。\n\n"
             "Local backend failed to start. See user_data\\logs\\desktop_boot.log.",
             is_error=True,
         )
-        sock.close()
-        profile_lock.release()
-        dir_lock.release()
-        mutex.release()
         return 5
 
     instance_payload["server_ready"] = True
@@ -1152,6 +1191,9 @@ def _run_desktop_main(
             return
         if not (runtime_ref.get("nav_completed") and runtime_ref.get("ui_ready")):
             return
+        if time.monotonic() >= boot_deadline:
+            _abort_boot_and_exit("桌面窗口就绪超出启动预算截止时间。", 5)
+            return
         if not bridge._origin_ok():
             _abort_boot_and_exit(f"桥接来源校验未通过：{runtime_ref.get('nav_source')}", 5)
             return
@@ -1251,14 +1293,69 @@ def _run_desktop_main(
         except Exception as exc:
             append_boot_log(boot_log_path, "desktop", f"dynamic monitor reclamp note: {exc}")
 
+    boot_abort_lock = threading.Lock()
+
     def _abort_boot_and_exit(reason: str, exit_code: int = 5) -> None:
-        if runtime_ref["boot_failed_reason"]:
-            return
-        runtime_ref["boot_failed_reason"] = reason
-        runtime_ref["boot_exit_code"] = int(exit_code)
+        with boot_abort_lock:
+            if runtime_ref["boot_failed_reason"]:
+                return
+            runtime_ref["boot_failed_reason"] = reason
+            runtime_ref["boot_exit_code"] = int(exit_code)
+        # 1. Record diagnostics safely
         try:
             _append_launcher_log(log_path, f"桌面启动屏障失败 ExitCode={exit_code}: {reason}")
             append_boot_log(boot_log_path, "desktop", f"boot barrier failed ExitCode={exit_code}: {reason}")
+        except Exception:
+            pass
+        # 2. ALWAYS release barrier, stop backend, close window/tray, and clean own instance files BEFORE any blocking dialog (H04)
+        runtime_ref["barrier_ready_event"].set()
+        try:
+            server.should_exit = True
+        except Exception:
+            pass
+        if srv_thread.is_alive():
+            srv_thread.join(timeout=3.0)
+
+        def _force_close_form() -> None:
+            _unsubscribe_display_events()
+            tray = runtime_ref.get("tray")
+            if tray is not None:
+                tray.dispose_on_sta()
+            form = runtime_ref.get("form")
+            if form is not None and not form.IsDisposed:
+                try:
+                    window.events.closing -= coordinator.handle_closing_event
+                except Exception:
+                    pass
+                form.Close()
+
+        if runtime_ref.get("form") is not None:
+            _sta_invoke_async(_force_close_form)
+        else:
+            # Blank placeholder timeout fallback: destroy pywebview window & exit open WinForms loop
+            try:
+                window.events.closing -= coordinator.handle_closing_event
+            except Exception:
+                pass
+            try:
+                window.destroy()
+            except Exception:
+                pass
+            try:
+                import System.Windows.Forms as WinForms  # type: ignore
+
+                for f in list(WinForms.Application.OpenForms):
+                    try:
+                        f.Close()
+                    except Exception:
+                        pass
+                WinForms.Application.Exit()
+            except Exception:
+                pass
+        if not srv_thread.is_alive():
+            _cleanup_own_instance_files()
+        # 3. Present synchronous user notice last so a hanging MessageBoxW never stalls shutdown/cleanup
+        try:
             log_note_zh = "Logs: user_data\\logs\\desktop_boot.log"
             if getattr(boot_writer, "write_failed", False):
                 log_note_zh = f"注意：启动日志未能写入（{boot_writer.last_error}）"
@@ -1271,51 +1368,6 @@ def _run_desktop_main(
             )
         except Exception:
             pass
-        finally:
-            runtime_ref["barrier_ready_event"].set()
-            try:
-                server.should_exit = True
-            except Exception:
-                pass
-            if srv_thread.is_alive():
-                srv_thread.join(timeout=3.0)
-
-            def _force_close_form() -> None:
-                _unsubscribe_display_events()
-                tray = runtime_ref.get("tray")
-                if tray is not None:
-                    tray.dispose_on_sta()
-                form = runtime_ref.get("form")
-                if form is not None and not form.IsDisposed:
-                    try:
-                        window.events.closing -= coordinator.handle_closing_event
-                    except Exception:
-                        pass
-                    form.Close()
-
-            if runtime_ref.get("form") is not None:
-                _sta_invoke_async(_force_close_form)
-            else:
-                # Blank placeholder timeout fallback: destroy pywebview window & exit open WinForms loop
-                try:
-                    window.events.closing -= coordinator.handle_closing_event
-                except Exception:
-                    pass
-                try:
-                    window.destroy()
-                except Exception:
-                    pass
-                try:
-                    import System.Windows.Forms as WinForms  # type: ignore
-
-                    for f in list(WinForms.Application.OpenForms):
-                        try:
-                            f.Close()
-                        except Exception:
-                            pass
-                    WinForms.Application.Exit()
-                except Exception:
-                    pass
 
     def _on_boot_page_ready(src_url: str) -> None:
         if runtime_ref["boot_failed_reason"]:
@@ -1404,9 +1456,8 @@ def _run_desktop_main(
     # Never access WinForms/WebView2 COM properties from this background thread!
     def _startup_func() -> None:
         try:
-            rem_loaded = max(0.05, boot_deadline - time.monotonic())
-            loaded_ok = window.events.loaded.wait(timeout=rem_loaded)
-            if not loaded_ok:
+            rem_loaded = boot_deadline - time.monotonic()
+            if rem_loaded <= 0 or not window.events.loaded.wait(timeout=rem_loaded):
                 _abort_boot_and_exit("等待空白占位页 loaded 事件超时。", 5)
                 return
             native_form = getattr(window, "native", None)
@@ -1415,8 +1466,8 @@ def _run_desktop_main(
                 return
             runtime_ref["form"] = native_form
             _sta_invoke_sync(_install_barrier_and_navigate)
-            rem_ready = max(0.05, boot_deadline - time.monotonic())
-            if not runtime_ref["barrier_ready_event"].wait(timeout=rem_ready):
+            rem_ready = boot_deadline - time.monotonic()
+            if rem_ready <= 0 or not runtime_ref["barrier_ready_event"].wait(timeout=rem_ready):
                 _abort_boot_and_exit("等待受信任启动页与前端业务初始化就绪超时。", 5)
         except Exception as exc:
             _append_launcher_log(log_path, f"空白占位页屏障异常：\n{traceback.format_exc()}")

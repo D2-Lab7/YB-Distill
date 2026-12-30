@@ -139,6 +139,7 @@ class ProcessTreeManager:
         self._unsettled: dict[int, Win32SuspendedProcess] = {}
         self.stop_event = threading.Event()
         self._watermark_callbacks: list[Callable[[], Any]] = []
+        self._inflight_watermarks: dict[int, threading.Thread] = {}
         forced_degraded = os.environ.get("CF_FORCE_JOB_OBJECT_DEGRADED") == "1"
         self.job_object_mode = "degraded" if forced_degraded else "job_object"
         self.job_isolation_mode = "degraded_psutil_taskkill" if forced_degraded else "job_object"
@@ -209,7 +210,12 @@ class ProcessTreeManager:
         with self._lock:
             if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)):
                 lr = getattr(proc, "last_result", None)
-                if lr is None or not lr.stopped or lr.still_alive or getattr(proc, "hProcess", None):
+                has_handles = bool(
+                    proc._has_open_handles()
+                    if hasattr(proc, "_has_open_handles")
+                    else getattr(proc, "hProcess", None)
+                )
+                if lr is None or not lr.stopped or lr.still_alive or has_handles:
                     self._active[proc.pid] = proc
                     self._unsettled[proc.pid] = proc
                     _UNSETTLED[proc.pid] = proc
@@ -274,16 +280,49 @@ class ProcessTreeManager:
 
         killed_pids: list[int] = []
         lingering_pids: list[int] = []
+        io_warnings: list[str] = []
         deadline = time.monotonic() + timeout
         for pid, proc in list(items.items()):
             if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)):
                 result = proc.stop(stop_deadline=deadline)
-                if result is not None and result.stopped:
+                has_open = bool(proc._has_open_handles()) if hasattr(proc, "_has_open_handles") else bool(getattr(proc, "hProcess", None))
+                if result is not None and result.stopped and not has_open:
                     killed_pids.append(pid)
                     self.unregister(proc)
                     with self._lock:
                         self._unsettled.pop(pid, None)
                     _UNSETTLED.pop(pid, None)
+                elif result is not None and not result.still_alive and not has_open and result.io_errors:
+                    # Process confirmed dead and all handles closed; release historical IO-error record on explicit stop_all (H05)
+                    try:
+                        proc.close_after_io_error()
+                    except Exception:
+                        pass
+                    io_warnings.append(f"pid={pid}: {'; '.join(result.io_errors)}")
+                    killed_pids.append(pid)
+                    with self._lock:
+                        self._active.pop(pid, None)
+                        self._unsettled.pop(pid, None)
+                    _UNSETTLED.pop(pid, None)
+                elif result is not None and not result.still_alive and result.io_errors and isinstance(proc, DegradedManagedProcess):
+                    # Try releasing streams once on dead degraded process
+                    try:
+                        proc.close_after_io_error()
+                    except Exception:
+                        pass
+                    if not proc._has_open_handles():
+                        io_warnings.append(f"pid={pid}: {'; '.join(result.io_errors)}")
+                        killed_pids.append(pid)
+                        with self._lock:
+                            self._active.pop(pid, None)
+                            self._unsettled.pop(pid, None)
+                        _UNSETTLED.pop(pid, None)
+                    else:
+                        with self._lock:
+                            self._active[pid] = proc
+                            self._unsettled[pid] = proc
+                        _UNSETTLED[pid] = proc
+                        lingering_pids.append(pid)
                 else:
                     with self._lock:
                         self._active[pid] = proc
@@ -312,19 +351,44 @@ class ProcessTreeManager:
         budget_exceeded = time.monotonic() > deadline
         for cb in callbacks:
             rem_cb = deadline - time.monotonic()
+            cb_key = id(cb)
+            with self._lock:
+                existing = self._inflight_watermarks.get(cb_key)
+                if existing is not None and not existing.is_alive():
+                    self._inflight_watermarks.pop(cb_key, None)
+                    existing = None
+            if existing is not None:
+                # Single-flight guard: never spawn duplicate concurrent threads for an already-hung callback (M05)
+                if rem_cb > 0:
+                    existing.join(timeout=rem_cb)
+                if existing.is_alive():
+                    budget_exceeded = True
+                    watermark_errors.append("WATERMARK_TIMEOUT")
+                    break
+                continue
             if rem_cb <= 0:
                 budget_exceeded = True
                 watermark_errors.append("WATERMARK_BUDGET_EXCEEDED")
                 break
             cb_err: list[BaseException] = []
 
-            def _run_cb(target_cb: Callable[[], Any] = cb, err_box: list[BaseException] = cb_err) -> None:
+            def _run_cb(
+                target_cb: Callable[[], Any] = cb,
+                err_box: list[BaseException] = cb_err,
+                key: int = cb_key,
+            ) -> None:
                 try:
                     target_cb()
                 except BaseException as exc:
                     err_box.append(exc)
+                finally:
+                    with self._lock:
+                        if self._inflight_watermarks.get(key) is threading.current_thread():
+                            self._inflight_watermarks.pop(key, None)
 
             t = threading.Thread(target=_run_cb, name="yb-watermark-cb", daemon=True)
+            with self._lock:
+                self._inflight_watermarks[cb_key] = t
             t.start()
             t.join(timeout=max(0.0, rem_cb))
             if t.is_alive():
@@ -346,6 +410,7 @@ class ProcessTreeManager:
             "lingering_pids": sorted(set(lingering_pids)),
             "watermark_saved": watermark_saved,
             "watermark_errors": watermark_errors,
+            "io_warnings": io_warnings,
         }
 
 @dataclass(frozen=True)
@@ -473,6 +538,9 @@ class Win32SuspendedProcess:
                 self._close_handles()
             raise
 
+    def _has_open_handles(self):
+        return any(bool(getattr(self, name, None)) for name in ("hThread", "hJob", "hProcess", "out_r", "err_r"))
+
     def _drop(self, name):
         handle = getattr(self, name)
         if handle:
@@ -480,8 +548,15 @@ class Win32SuspendedProcess:
             setattr(self, name, None)
 
     def _close_handles(self):
+        errors = []
         for name in ("hThread", "hJob", "hProcess", "out_r", "err_r"):
-            self._drop(name)
+            if getattr(self, name, None):
+                try:
+                    self._drop(name)
+                except OSError as exc:
+                    errors.append(f"{name}: {exc}")
+        if errors:
+            raise OSError("; ".join(errors))
 
     def _launch(self, cwd, env):
         self.hJob = _create_job(None, None)
@@ -629,7 +704,12 @@ class Win32SuspendedProcess:
             _UNSETTLED[self.pid] = self
             self.last_result = StopResult(False, False, 0, eof, tuple(self._errors), ())
             return self.last_result
-        self._close_handles()
+        try:
+            self._close_handles()
+        except OSError as exc:
+            _UNSETTLED[self.pid] = self
+            self.last_result = StopResult(False, False, 0, eof, (*self._errors, f"CloseHandle: {exc}"), (self.pid,))
+            return self.last_result
         _UNSETTLED.pop(self.pid, None)
         self.last_result = StopResult(True, False, 0, eof, (), ())
         return self.last_result
@@ -645,6 +725,24 @@ class Win32SuspendedProcess:
         deadline = time.monotonic() + timeout if stop_deadline is None else stop_deadline
         with self._lock:
             if not self.hProcess:
+                # Process already exited; retry closing any handles that failed previously (H05)
+                if self._has_open_handles():
+                    try:
+                        self._close_handles()
+                    except OSError as exc:
+                        eof = len(self._eof) == len(self._threads) if self._threads else False
+                        _UNSETTLED[self.pid] = self
+                        self.last_result = StopResult(
+                            False, False, 0, eof, (*self._errors, f"CloseHandle: {exc}"), (self.pid,)
+                        )
+                        return self.last_result
+                    eof = len(self._eof) == len(self._threads) if self._threads else False
+                    if self._errors:
+                        _UNSETTLED[self.pid] = self
+                        self.last_result = StopResult(False, False, 0, eof, tuple(self._errors), ())
+                        return self.last_result
+                    _UNSETTLED.pop(self.pid, None)
+                    self.last_result = StopResult(True, False, 0, eof, (), ())
                 return self.last_result
             return self._finish(deadline, kill=True)
 
@@ -761,16 +859,43 @@ class DegradedManagedProcess:
     def stderr(self):
         return bytes(self._stderr)
 
+    def _has_open_handles(self):
+        for stream_name in ("stdout", "stderr"):
+            st = getattr(self._proc, stream_name, None)
+            if st is not None and not getattr(st, "closed", True):
+                return True
+        return False
+
+    def close_after_io_error(self):
+        with self._lock:
+            for stream_name in ("stdout", "stderr"):
+                st = getattr(self._proc, stream_name, None)
+                if st is not None and not getattr(st, "closed", True):
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
+            _UNSETTLED.pop(self.pid, None)
+
     def stop(self, timeout=5.0, *, stop_deadline=None):
         deadline = time.monotonic() + timeout if stop_deadline is None else stop_deadline
         with self._lock:
-            leftovers = _kill_process_tree(self.pid, deadline=deadline)
+            already_exited = False
             try:
-                rem = max(0.0, deadline - time.monotonic())
-                self.returncode = self._proc.wait(timeout=rem)
-            except subprocess.TimeoutExpired:
-                if self.pid not in leftovers:
-                    leftovers.append(self.pid)
+                already_exited = self._proc.poll() is not None
+            except Exception:
+                already_exited = False
+            if already_exited:
+                self.returncode = self._proc.returncode
+                leftovers = []
+            else:
+                leftovers = _kill_process_tree(self.pid, deadline=deadline)
+                try:
+                    rem = max(0.0, deadline - time.monotonic())
+                    self.returncode = self._proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    if self.pid not in leftovers:
+                        leftovers.append(self.pid)
             for t in self._threads:
                 t.join(max(0.0, deadline - time.monotonic()))
             eof = len(self._eof) == len(self._threads)

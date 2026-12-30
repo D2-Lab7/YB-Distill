@@ -338,26 +338,28 @@ class StateDB:
             self._migration_fault_hook(stage)
 
     @staticmethod
-    def _configure(con):
+    def _configure(con, busy_timeout_ms=15000):
         if con.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
             raise sqlite3.OperationalError("无法启用 WAL")
         con.execute("PRAGMA synchronous=NORMAL")
-        con.execute("PRAGMA busy_timeout=15000")
+        con.execute(f"PRAGMA busy_timeout={max(50, int(busy_timeout_ms))}")
         con.execute("PRAGMA foreign_keys=ON")
 
-    def _connect(self):
-        con = sqlite3.connect(self.db_path, timeout=30.0)
+    def _connect(self, timeout_sec: float | None = None):
+        py_timeout = 30.0 if timeout_sec is None else max(0.05, float(timeout_sec))
+        busy_ms = 15000 if timeout_sec is None else max(50, int(float(timeout_sec) * 1000))
+        con = sqlite3.connect(self.db_path, timeout=py_timeout)
         try:
             con.row_factory = sqlite3.Row
-            self._configure(con)
+            self._configure(con, busy_timeout_ms=busy_ms)
             return con
         except BaseException:
             con.close()
             raise
 
     @contextmanager
-    def transaction(self):
-        with closing(self._connect()) as con, con:
+    def transaction(self, timeout_sec: float | None = None):
+        with closing(self._connect(timeout_sec=timeout_sec)) as con, con:
             con.execute("BEGIN IMMEDIATE")
             yield con
 

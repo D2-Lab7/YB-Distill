@@ -1169,6 +1169,7 @@ def test_stage5_r3_c26_ps51_stdin_migration_and_rollback_manifest(tmp_path: Path
     assert ver_run.returncode == 0, f"stdout={ver_run.stdout}\nstderr={ver_run.stderr}"
     parsed = json.loads(ver_run.stdout.strip())
     assert parsed["user_version"] == 2 and parsed["works_cols"] == 41 and parsed["migrated_jobs"] == 1
+    assert parsed["backup_quick_check"] == "ok" and len(parsed["backup_sha256"]) == 64
 
 
 def test_stage5_r3_ui_ready_barrier_and_activate_503(tmp_path: Path) -> None:
@@ -1599,3 +1600,223 @@ def test_stage5_r3a_m12_and_n01_deadline_propagation_and_start_bat_desktop_error
         cwd=str(REPO_ROOT), env=env, capture_output=True, timeout=20,
     )
     assert r_fail.returncode != 0, f"N01: start_yb_distill.bat --desktop swallowed failure exit code (got {r_fail.returncode})"
+
+
+def test_stage5_r4_h04_abort_cleans_up_before_blocking_dialog_and_m12_deadline_guard(tmp_path: Path) -> None:
+    """H04 & M12: _abort_boot_and_exit cleans barrier/server/form/instance BEFORE MessageBoxW; expired deadline blocks ready."""
+    desktop_src = (REPO_ROOT / "app" / "corpus_factory" / "desktop.py").read_text(encoding="utf-8")
+    # Verify exact execution order inside _abort_boot_and_exit
+    abort_idx = desktop_src.index("def _abort_boot_and_exit(")
+    abort_body = desktop_src[abort_idx:abort_idx + 2800]
+    i_ev = abort_body.index('runtime_ref["barrier_ready_event"].set()')
+    i_srv = abort_body.index("server.should_exit = True")
+    i_clean = abort_body.index("_cleanup_own_instance_files()")
+    i_msg = abort_body.index("_show_native_message(")
+    assert i_ev < i_srv < i_clean < i_msg, (i_ev, i_srv, i_clean, i_msg)
+
+    # Verify M12: _maybe_publish_window_ready checks boot_deadline before setting window_ready=True
+    pub_idx = desktop_src.index("def _maybe_publish_window_ready()")
+    pub_body = desktop_src[pub_idx:pub_idx + 600]
+    i_dl = pub_body.index("if time.monotonic() >= boot_deadline:")
+    i_ready = pub_body.index('instance_payload["window_ready"] = True')
+    assert i_dl < i_ready
+
+    # Behavioral check on the extracted _abort_boot_and_exit closure with a truly blocking dialog
+    inst_file = tmp_path / "server_instance.json"
+    wake_file = tmp_path / "instance_wake.key"
+    inst_file.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+    wake_file.write_text("wake", encoding="utf-8")
+    dialog_entered = threading.Event()
+    dialog_release = threading.Event()
+    events_seen = {"closed": False}
+
+    class _FakeServer:
+        should_exit = False
+
+    class _FakeThread:
+        def is_alive(self):
+            return False
+        def join(self, timeout=None):
+            return None
+
+    class _FakePaths:
+        instance_file_path = inst_file
+        wake_key_path = wake_file
+
+    class _FakeWindow:
+        class events:
+            closing = None
+        def destroy(self):
+            events_seen["closed"] = True
+
+    class _FakeCoord:
+        handle_closing_event = None
+
+    class _FakeBW:
+        write_failed = True
+        last_error = "disk full"
+
+    def _cleanup_own():
+        inst_file.unlink(missing_ok=True)
+        wake_file.unlink(missing_ok=True)
+
+    ns = {
+        "threading": threading,
+        "runtime_ref": {"boot_failed_reason": "", "boot_exit_code": 0, "barrier_ready_event": threading.Event(), "form": None, "tray": None},
+        "log_path": tmp_path / "launcher.log",
+        "boot_log_path": tmp_path / "desktop_boot.log",
+        "_append_launcher_log": lambda *a, **k: None,
+        "append_boot_log": lambda *a, **k: None,
+        "server": _FakeServer(),
+        "srv_thread": _FakeThread(),
+        "_unsubscribe_display_events": lambda: None,
+        "_sta_invoke_async": lambda fn: fn(),
+        "window": _FakeWindow(),
+        "coordinator": _FakeCoord(),
+        "_cleanup_own_instance_files": _cleanup_own,
+        "boot_writer": _FakeBW(),
+        "_show_native_message": lambda *a, **k: (dialog_entered.set(), dialog_release.wait(timeout=3.0)),
+    }
+    fn_src = desktop_src[desktop_src.index("    boot_abort_lock = threading.Lock()"):desktop_src.index("    def _on_boot_page_ready(")]
+    exec("\n".join(line[4:] for line in fn_src.splitlines()), ns)
+    t = threading.Thread(target=ns["_abort_boot_and_exit"], args=("synthetic fail", 5), daemon=True)
+    t.start()
+    try:
+        assert dialog_entered.wait(timeout=2.0)
+        # While MessageBoxW is still blocked, barrier, server shutdown, window destroy, and instance cleanup MUST already be done!
+        assert ns["runtime_ref"]["barrier_ready_event"].is_set() is True
+        assert ns["server"].should_exit is True
+        assert events_seen["closed"] is True
+        assert not inst_file.exists() and not wake_file.exists()
+    finally:
+        dialog_release.set()
+        t.join(timeout=2.0)
+
+
+def test_stage5_r4_h05_partial_handle_close_retry_and_degraded_no_refire(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H05: Partial CloseHandle failure retries on second stop_all() and converges; dead degraded proc skips _kill_process_tree."""
+    import corpus_factory.proc_guard as pg
+
+    # 1. Win32SuspendedProcess partial handle close failure -> retry closes remaining handles and clears unsettled
+    w = object.__new__(pg.Win32SuspendedProcess)
+    w.pid = 777001
+    w.hThread = 1
+    w.hJob = 2
+    w.hProcess = None
+    w.out_r = 3
+    w.err_r = 4
+    w._threads = []
+    w._eof = set()
+    w._errors = []
+    w._lock = threading.Lock()
+    w.last_result = pg.StopResult(False, False, 0, False, ("CloseHandle: out_r",), (w.pid,))
+    fail_once = {"out_r": True}
+
+    def _mock_close(h):
+        if h == 3 and fail_once["out_r"]:
+            fail_once["out_r"] = False
+            return False
+        return True
+
+    monkeypatch.setattr(pg, "_close", _mock_close)
+    pm = pg.ProcessTreeManager()
+    pm.mark_unsettled(w)
+    r1 = pm.stop_all(timeout=1.0)
+    assert r1["stopped"] is False and w.pid in pm.unsettled_pids()
+    assert w.hThread is None and w.hJob is None and w.err_r is None and w.out_r == 3
+    r2 = pm.stop_all(timeout=1.0)
+    assert r2["stopped"] is True and w.out_r is None and w.pid not in pm.unsettled_pids()
+
+    # 2. DegradedManagedProcess already exited -> stop() skips _kill_process_tree; IO error converges on stop_all
+    d = object.__new__(pg.DegradedManagedProcess)
+    d.pid = 777002
+    d.hProcess = None
+    d.hJob = None
+    d.stdout_spill_path = None
+    d._stdout = bytearray()
+    d._stderr = bytearray()
+    d._threads = []
+    d._eof = set()
+    d._errors = ["stdout: OSError"]
+    d._lock = threading.Lock()
+    d.last_result = None
+    d.returncode = 0
+
+    class _ExitedProc:
+        stdout = None
+        stderr = None
+        returncode = 0
+        def poll(self):
+            return 0
+
+    d._proc = _ExitedProc()
+    kill_calls = {"n": 0}
+    monkeypatch.setattr(pg, "_kill_process_tree", lambda *a, **k: (kill_calls.__setitem__("n", kill_calls["n"] + 1) or []))
+    pm2 = pg.ProcessTreeManager()
+    pm2.mark_unsettled(d)
+    res = pm2.stop_all(timeout=1.0)
+    assert kill_calls["n"] == 0, f"Dead degraded process must not re-invoke _kill_process_tree, got {kill_calls['n']}"
+    assert res["stopped"] is True and d.pid not in pm2.unsettled_pids()
+    assert res["io_warnings"]
+
+
+def test_stage5_r4_m10_shim_late_io_error_and_launcher_deadline_epoch(tmp_path: Path) -> None:
+    """M10 & M12: launcher.cs compiles cleanly & exports CF_BOOT_DEADLINE_EPOCH; yt_dlp_shim.cs handles late broken pipe."""
+    assert CSC_EXE.is_file()
+    launcher_cs = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === LAUNCHER_CS_BEGIN ===",
+        "// === LAUNCHER_CS_END ===",
+    )
+    assert 'psi.EnvironmentVariables["CF_BOOT_DEADLINE_EPOCH"]' in launcher_cs
+    assert 'psi.EnvironmentVariables["CF_BOOT_WAIT_SEC"]' in launcher_cs
+    l_file = tmp_path / "launcher_r4.cs"
+    l_exe = tmp_path / "launcher_r4.exe"
+    l_file.write_text(launcher_cs, encoding="utf-8")
+    lc = subprocess.run(
+        [str(CSC_EXE), "/nologo", "/optimize+", "/target:winexe", "/platform:x64", f"/out:{l_exe}",
+         "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", str(l_file)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert lc.returncode == 0, lc.stdout + lc.stderr
+
+    shim_cs = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === YT_DLP_SHIM_CS_BEGIN ===",
+        "// === YT_DLP_SHIM_CS_END ===",
+    )
+    assert "WaitPumpWithErrorCheck" in shim_cs
+    s_file = tmp_path / "shim_r4.cs"
+    s_exe = tmp_path / "shim_r4.exe"
+    s_file.write_text(shim_cs, encoding="utf-8")
+    sc = subprocess.run(
+        [str(CSC_EXE), "/nologo", "/optimize+", "/target:exe", "/platform:x64", f"/out:{s_exe}", str(s_file)],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert sc.returncode == 0, sc.stdout + sc.stderr
+
+    # Child exits quickly after spawning a delayed writer subprocess that triggers late stdout write after consumer closes pipe
+    late_py = tmp_path / "late.py"
+    late_py.write_text(
+        "import subprocess, sys, time\n"
+        "child = 'import sys, time; time.sleep(0.5); sys.stdout.write(\"Y\"*131072); sys.stdout.flush()'\n"
+        "subprocess.Popen([sys.executable, '-B', '-c', child])\n"
+        "time.sleep(0.1)\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "CF_YTDLP_SHIM_PYTHON": sys.executable}
+    p = subprocess.Popen([str(s_exe), str(late_py)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    p.stdout.close()
+    rc = p.wait(timeout=12.0)
+    assert rc == 74 or rc != 0
+
+
+def test_stage5_r4_c26_script_dual_mode_and_strict_backup_regex() -> None:
+    """C26-R & P3-1: verify_portable_cleanroom.ps1 splits desktop/headless upgrade and validates exact backup name."""
+    ps_txt = (REPO_ROOT / "scripts" / "verify_portable_cleanroom.ps1").read_text(encoding="utf-8")
+    assert "function Start-DesktopAndWait" in ps_txt
+    assert "c26_upgrade_mode" in ps_txt
+    assert "base_launch_mode" in ps_txt
+    assert r"^backups/state_pre_v110_\d+_\d+_[0-9a-f]+\.db$" in ps_txt
+    assert "SELECT backup_path FROM schema_migrations WHERE version=2" in ps_txt
+    assert "state_db_migration_backup_quick_check" in ps_txt

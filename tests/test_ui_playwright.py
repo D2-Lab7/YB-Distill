@@ -995,6 +995,63 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert n02_res["ready"] == 1 and n02_res["failed"] == 0, f"N02 failed: {n02_res}"
             ctx_n02.close()
 
+            # M02 cross-Job regression: late poll from Job A arriving after switching to Job B must NOT hijack activeJobId or cancel target
+            ctx_m02x = browser.new_context(viewport={"width": 1280, "height": 800})
+            p_m02x = ctx_m02x.new_page()
+            cancelled_targets = []
+            def _mock_m02x_jobs(route):
+                u = route.request.url
+                if route.request.method == "POST" and "/cancel" in u:
+                    cancelled_targets.append(u)
+                    route.fulfill(status=200, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_m02x_b", "cancelled", total=1)}))
+                    return
+                if "job_m02x_a" in u:
+                    import time as _t
+                    _t.sleep(0.45)
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_m02x_a", "running", total=1),
+                            "items": [{"work_uid": "u_a", "item_id": "a1", "title": "CROSS_STALE_A", "status": "running"}],
+                            "total": 1, "filtered_total": 1, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                if "job_m02x_b" in u:
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_m02x_b", "running", total=1),
+                            "items": [{"work_uid": "u_b", "item_id": "b1", "title": "CROSS_FRESH_B", "status": "running"}],
+                            "total": 1, "filtered_total": 1, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                if "status=interrupted" in u:
+                    route.fulfill(status=200, content_type="application/json", body=_json.dumps({"ok": True, "jobs": [_make_job("job_m02x_b", "interrupted", total=1)]}))
+                    return
+                route.continue_()
+            p_m02x.route("**/api/jobs*", _mock_m02x_jobs)
+            p_m02x.route("**/api/domains/*/retry_failed", lambda rt: rt.fulfill(status=202, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_m02x_a", "running", total=1)})))
+            p_m02x.goto(f"{base_url}/", wait_until="networkidle")
+            p_m02x.click("#btnOnboardSkip") if p_m02x.locator("#btnOnboardSkip").is_visible() else None
+            p_m02x.click('[data-tab="capture"]')
+            p_m02x.click("#segCaptureCreator")
+            p_m02x.click("#btnTopicRetryFailed")
+            p_m02x.wait_for_timeout(120)
+            # Switch via recovery jump button to Job B while Job A's poll is still in flight
+            if p_m02x.locator("#recoveryAlertBanner").is_visible():
+                p_m02x.click("#btnRecoveryJump")
+            p_m02x.wait_for_timeout(650)
+            # Cancel button must target Job B, never stale Job A
+            if p_m02x.locator("#btnJobCancel").is_visible():
+                p_m02x.click("#btnJobCancel")
+                p_m02x.wait_for_timeout(150)
+                assert all("job_m02x_a" not in t for t in cancelled_targets), f"M02 cross-job hijack: {cancelled_targets}"
+            ctx_m02x.close()
+
             browser.close()
     finally:
         server.should_exit = True

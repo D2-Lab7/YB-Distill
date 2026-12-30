@@ -267,8 +267,50 @@ def export_diagnostics_zip(
     return output_zip_path
 
 
-_SENSITIVE_OPT_TOKENS = ("proxy", "api_key", "apikey", "token", "secret", "password", "cookie")
+_SENSITIVE_OPT_NORM_TOKENS = (
+    "proxy",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "cookie",
+    "sessionid",
+    "sidtt",
+    "uidtt",
+    "authorization",
+    "authheader",
+    "credential",
+    "cred",
+    "privatekey",
+    "accesskey",
+    "bearer",
+)
 _PATH_OPTION_KEYS = frozenset({"media_archive_dir", "model_cache_dir", "local_media_path"})
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def scrub_option_credentials_only(text: str) -> str:
+    """Redact credentials/tokens/secrets in option strings WITHOUT OS-username substitution (H07)."""
+    out = text or ""
+    for pattern, repl in _SECRET_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _is_sensitive_option_key(key: Any) -> bool:
+    norm_k = re.sub(r"[^a-z0-9]+", "", str(key).lower())
+    return any(tok in norm_k for tok in _SENSITIVE_OPT_NORM_TOKENS)
+
+
+def _is_safe_local_path_value(val: str) -> bool:
+    stripped = val.strip()
+    if not stripped or "\x00" in stripped:
+        return False
+    if _URL_SCHEME_RE.match(stripped):
+        return False
+    return True
 
 
 def _sanitize_option_value(val: Any, key_lower: str = "") -> Any:
@@ -276,23 +318,25 @@ def _sanitize_option_value(val: Any, key_lower: str = "") -> Any:
         return sanitize_persisted_options(val)
     if isinstance(val, (list, tuple)):
         return [_sanitize_option_value(item) for item in val]
-    if isinstance(val, str) and key_lower not in _PATH_OPTION_KEYS:
-        return scrub_sensitive_text(val)
+    if isinstance(val, str):
+        if key_lower in _PATH_OPTION_KEYS and _is_safe_local_path_value(val):
+            return val
+        return scrub_option_credentials_only(val)
     return val
 
 
 def sanitize_persisted_options(opts: dict[str, Any] | None) -> dict[str, Any]:
-    """Strip sensitive/credential-bearing keys (e.g. proxy URLs with auth, tokens, keys) before persistence.
+    """Strip sensitive/credential-bearing keys (normalized) and scrub credentials before persistence.
 
-    Recursively scrubs nested dicts/lists/tuples while preserving top-level local filesystem path options intact.
+    Decoupled from diagnostic OS-username redaction so legitimate enum values like 'auto' are preserved (H07).
     """
     if not isinstance(opts, dict):
         return {}
     out: dict[str, Any] = {}
     for k, v in opts.items():
-        lk = str(k).lower()
-        if any(tok in lk for tok in _SENSITIVE_OPT_TOKENS):
+        if _is_sensitive_option_key(k):
             continue
+        lk = str(k).lower()
         out[k] = _sanitize_option_value(v, lk)
     return out
 

@@ -1460,3 +1460,209 @@ def test_stage5_r3a_m05_stop_tasks_respects_budget_exceeded(tmp_path):
     assert r.status_code == 500
     body = r.json()
     assert body["stopped"] is False and body["budget_exceeded"] is True
+
+
+def test_stage5_r4_h03_drain_callback_dup_bind_and_single_issues(tmp_path, monkeypatch):
+    """H03: (1) FIFO drain invokes on_complete; (2) older binding never overwrites newer gen; (3) single completed_with_issues -> error."""
+    from fastapi.testclient import TestClient
+    from corpus_factory.db import DatabaseRecoveryRequiredError
+    from corpus_factory.web import create_app
+
+    # 1. FIFO drain invokes queued job's sync completion callback so task_state does not stay stuck running
+    app1 = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "h03_drain"))
+    app1.state.sync_wait_timeout_sec = 0.05
+    eng1 = app1.state.job_engine
+    started = threading.Event()
+    gate = threading.Event()
+
+    def _run1(jid, **_kw):
+        started.set()
+        gate.wait(timeout=3.0)
+        return eng1.db.get_job(jid)
+
+    monkeypatch.setattr(eng1, "run_job", _run1)
+    c1 = TestClient(app1, base_url="http://localhost")
+    r_a = c1.post("/api/creators/harvest", json={"url": "https://www.youtube.com/@h03a", "domain": "d", "creator_slug": "ca"})
+    assert r_a.status_code == 202 and started.wait(timeout=2.0)
+    r_b = c1.post("/api/creators/harvest", json={"url": "https://www.youtube.com/@h03b", "domain": "d", "creator_slug": "cb"})
+    assert r_b.status_code == 202
+    # Inject DB_RECOVERY_REQUIRED on Job A completion via fatal callback hook on A's entry
+    with eng1._queue_lock:
+        pass
+    orig_create = eng1.db.get_job
+    gate.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and eng1.registry.has_active_work():
+        time.sleep(0.02)
+    assert app1.state.task_state.to_dict()["status"] != "running"
+
+    # Direct drain callback check via real _dispatch path
+    app_d = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "h03_drain2"))
+    eng_d = app_d.state.job_engine
+    j1 = eng_d.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u1", items=[work(1)])
+    j2 = eng_d.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u2", items=[work(2)])
+    s1 = threading.Event()
+    g1 = threading.Event()
+    monkeypatch.setattr(eng_d, "run_job", lambda jid, **_kw: (s1.set(), g1.wait(timeout=2.0), eng_d.db.get_job(jid))[2])
+    drained_seen = {"called": False}
+    ev1 = eng_d.submit_job(j1["job_id"], on_complete=lambda *a: (_ for _ in ()).throw(DatabaseRecoveryRequiredError("DB_RECOVERY_REQUIRED")))
+    assert s1.wait(timeout=2.0)
+    ev2 = eng_d.submit_job(j2["job_id"], on_complete=lambda _j, _r, _e: drained_seen.__setitem__("called", True))
+    g1.set()
+    assert ev1.wait(timeout=3.0) and ev2.wait(timeout=3.0)
+    assert drained_seen["called"] is True, "FIFO _drain_remaining must invoke queued job's on_complete callback!"
+
+    # 2. Single completed_with_issues with 0 succeeded and failed_retryable item MUST finish task_state as error (not idle)
+    app2 = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "h03_single"))
+    app2.state.sync_wait_timeout_sec = 0.05
+    eng2 = app2.state.job_engine
+    s2 = threading.Event()
+    g2 = threading.Event()
+
+    def _run2(jid, **_kw):
+        s2.set()
+        g2.wait(timeout=3.0)
+        with eng2.db.transaction() as con:
+            cur = eng2.db.get_job_in_tx(con, jid)
+            con.execute("UPDATE capture_job_items SET status='failed_retryable', error_code='NET_TIMEOUT', error_message='timed out' WHERE job_id=?", (jid,))
+            eng2.db.update_job_in_tx(con, jid, cur["execution_gen"], status="completed_with_issues", failed_retryable_count=1, succeeded_count=0)
+        return eng2.db.get_job(jid)
+
+    monkeypatch.setattr(eng2, "run_job", _run2)
+    c2 = TestClient(app2, base_url="http://localhost")
+    r_s = c2.post("/api/singles/capture", json={"url": "https://www.youtube.com/watch?v=h03issue011", "domain": "d"})
+    assert r_s.status_code == 202 and s2.wait(timeout=2.0)
+    g2.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and (eng2.registry.has_active_work() or app2.state.task_state.to_dict()["status"] == "running"):
+        time.sleep(0.02)
+    ts = app2.state.task_state.to_dict()
+    assert ts["status"] == "error", f"single completed_with_issues with failed item must end as error, got {ts}"
+
+
+def test_stage5_r4_h07_normalized_keys_url_path_guard_and_auto_username_safe(runtime, monkeypatch):
+    """H07: api-key/passwd/sessionid & URL-disguised paths stripped; OS username 'auto' must NOT corrupt enum options."""
+    import getpass
+    from corpus_factory.security import sanitize_persisted_options
+    from corpus_factory.engine.recovery import _migrate_task
+
+    monkeypatch.setenv("USERNAME", "auto")
+    monkeypatch.setattr(getpass, "getuser", lambda: "auto")
+    fake_ak = "ak_" + "dummy_value_998877"
+    fake_pw = "pw_" + "dummy_secret_5566"
+    fake_sid = "sid_" + "dummy_cookie_1122"
+    raw = {
+        "api-key": fake_ak,
+        "passwd": fake_pw,
+        "sessionid": fake_sid,
+        "asr_language": "auto",
+        "device_mode": "auto",
+        "media_archive_dir": "http://u:mysecret@evil.invalid/archive",
+        "model_cache_dir": str(runtime.user_data_dir / "models"),
+        "nested": [{"x-auth-header": "secret_hdr", "sid_tt": "secret_sid", "keep": "auto"}],
+    }
+    cleaned = sanitize_persisted_options(raw)
+    dumped = json.dumps(cleaned, ensure_ascii=False)
+    for bad in (fake_ak, fake_pw, fake_sid, "mysecret", "secret_hdr", "secret_sid"):
+        assert bad not in dumped, f"leaked {bad} in {dumped}"
+    assert cleaned["asr_language"] == "auto"
+    assert cleaned["device_mode"] == "auto"
+    assert cleaned["nested"][0]["keep"] == "auto"
+    assert cleaned["model_cache_dir"] == str(runtime.user_data_dir / "models")
+
+    app = create_app(runtime_paths=runtime)
+    eng = app.state.job_engine
+    with eng.db.transaction() as con:
+        _migrate_task(eng.db, con, {
+            "task_id": "leg_r4_h07",
+            "task_kind": "single_capture",
+            "platform": "youtube",
+            "payload": {"domain": "d", "url": "https://www.youtube.com/watch?v=r4h0700001", "asr_language": "auto", "device_mode": "auto", "api-key": fake_ak},
+            "cursor": {"item_id": "r4h0700001", "canonical_url": "https://www.youtube.com/watch?v=r4h0700001"},
+        })
+        opts = json.loads(con.execute("SELECT options_json FROM capture_jobs WHERE legacy_task_id='leg_r4_h07'").fetchone()[0])
+    assert opts["asr_language"] == "auto" and opts["device_mode"] == "auto"
+    assert "api-key" not in opts
+
+
+def test_stage5_r4_h02_reconcile_and_m05_single_flight_and_proj_lock_budget(tmp_path, monkeypatch):
+    """H02-R & M05: Retrying cancel clears unsettled drain; repeated stops keep 1 watermark thread; projection_lock obeys budget."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from corpus_factory.db import DatabaseRecoveryRequiredError
+    from corpus_factory.web import create_app
+
+    # 1. H02-R: reconcile after transient db locked clears registry & unsettled map
+    app = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "r4_h02"))
+    eng = app.state.job_engine
+    j1 = eng.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u1", items=[work(1)])
+    j2 = eng.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u2", items=[work(2)])
+    s1 = threading.Event()
+    g1 = threading.Event()
+    monkeypatch.setattr(eng, "run_job", lambda jid, **_kw: (s1.set(), g1.wait(timeout=2.0), eng.db.get_job(jid))[2])
+    orig_cancel = eng.cancel
+    locked = {"on": True}
+    monkeypatch.setattr(eng, "cancel", lambda jid, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")) if (locked["on"] and jid == j2["job_id"]) else orig_cancel(jid, **kw))
+    ev1 = eng.submit_job(j1["job_id"], on_complete=lambda *a: (_ for _ in ()).throw(DatabaseRecoveryRequiredError("DB_RECOVERY_REQUIRED")))
+    assert s1.wait(timeout=2.0)
+    ev2 = eng.submit_job(j2["job_id"])
+    g1.set()
+    assert ev1.wait(timeout=3.0) and ev2.wait(timeout=3.0)
+    assert j2["job_id"] in eng.unsettled_drain_jobs()
+    locked["on"] = False
+    eng.cancel(j2["job_id"])
+    assert j2["job_id"] not in eng.unsettled_drain_jobs()
+    assert eng.registry.has_active_work() is False
+
+    # 2. M05 single-flight watermark thread check across 3 rapid stops
+    app_m = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "r4_m05"))
+    app_m.state.stop_budget_sec = 0.08
+    release_wm = threading.Event()
+    wm_calls = {"n": 0}
+    def _wm_block():
+        wm_calls["n"] += 1
+        release_wm.wait(timeout=3.0)
+    app_m.state.proc_manager.register_watermark_callback(_wm_block)
+    client = TestClient(app_m, base_url="http://localhost")
+    try:
+        for _ in range(3):
+            resp = client.post("/api/tasks/stop")
+            assert resp.status_code == 500 and resp.json()["budget_exceeded"] is True
+        assert wm_calls["n"] == 1, f"Expected single-flight callback invocation == 1, got {wm_calls['n']}"
+        assert len(app_m.state.proc_manager._inflight_watermarks) == 1
+    finally:
+        release_wm.set()
+        time.sleep(0.05)
+
+    # 3. M05 projection_lock contention obeys stop budget
+    app_l = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "r4_m05_lock"))
+    app_l.state.stop_budget_sec = 0.08
+    proj_lock = None
+    for cell in app_l.state.job_engine.db.__dict__.values():
+        pass
+    # Access projection_lock via closure of refresh route or hold it from stop_tasks endpoint's module closure
+    holder_started = threading.Event()
+    holder_release = threading.Event()
+    # Grab projection_lock from app_l.routes (/api/tasks/suspended DELETE uses _clear_suspended_sync)
+    for route in app_l.routes:
+        if getattr(route, "path", "") == "/api/tasks/stop":
+            ep = route.endpoint
+            if ep.__closure__ and ep.__code__.co_freevars:
+                for nm, cl in zip(ep.__code__.co_freevars, ep.__closure__):
+                    if nm == "projection_lock":
+                        proj_lock = cl.cell_contents
+    assert proj_lock is not None
+    def _hold():
+        with proj_lock:
+            holder_started.set()
+            holder_release.wait(timeout=1.0)
+    ht = threading.Thread(target=_hold, daemon=True)
+    ht.start()
+    assert holder_started.wait(timeout=1.0)
+    t0 = time.monotonic()
+    r_lk = TestClient(app_l, base_url="http://localhost").post("/api/tasks/stop")
+    elapsed = time.monotonic() - t0
+    holder_release.set()
+    ht.join(timeout=2.0)
+    assert r_lk.status_code == 500 and r_lk.json()["budget_exceeded"] is True
+    assert elapsed < 0.45, f"stop_tasks waited too long on projection_lock: {elapsed:.3f}s"

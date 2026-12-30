@@ -193,6 +193,39 @@ function Start-HeadlessAndWait([string]$ExePath, [string]$WorkDir, [string]$Inst
     throw "无头服务在 35s 内未就绪。"
 }
 
+function Start-DesktopAndWait([string]$ExePath, [string]$WorkDir, [string]$InstanceFile, [string]$WakeFile) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ExePath
+    $psi.WorkingDirectory = $WorkDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables["PATH"] = $MinimalPath
+    $psi.EnvironmentVariables["CF_NO_BROWSER"] = "1"
+    $psi.EnvironmentVariables["CF_HEADLESS_LAUNCHER"] = "1"
+    $psi.EnvironmentVariables["CF_SUPPRESS_BOOT_DIALOG"] = "1"
+    $psi.EnvironmentVariables["CF_NO_OS_OPEN"] = "1"
+    $psi.EnvironmentVariables["CUDA_VISIBLE_DEVICES"] = "-1"
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 35) {
+        if ($proc.HasExited -and $proc.ExitCode -ne 0) {
+            throw "桌面启动器异常退出（ExitCode=$($proc.ExitCode)）。"
+        }
+        if (Test-Path -LiteralPath $InstanceFile -PathType Leaf) {
+            try {
+                $inst = Get-Content -LiteralPath $InstanceFile -Raw | ConvertFrom-Json
+                if ([string]$inst.mode -eq "desktop" -and [bool]$inst.window_ready -and $inst.url) {
+                    $h = Invoke-RestMethod -Uri ($inst.url.TrimEnd("/") + "/api/health") -TimeoutSec 2
+                    if ($h.ok) { return $inst }
+                }
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Stop-DesktopGracefully -InstanceFile $InstanceFile -WakeFile $WakeFile
+    throw "桌面模式在 35s 内未达到 window_ready=True。"
+}
+
 function Assert-BridgeDllHashes([string]$BaseAppDir, $ExpectedObj) {
     $relMap = [ordered]@{
         "Python.Runtime.dll" = "python\Lib\site-packages\pythonnet\runtime\Python.Runtime.dll"
@@ -471,13 +504,20 @@ print("SEED_OK")
     Copy-Item -LiteralPath (Join-Path $AppRoot "app") -Destination (Join-Path $c26App "app") -Recurse -Force
     Copy-Item -LiteralPath $ExePath -Destination (Join-Path $c26App "YB-Distill.exe") -Force
 
-    # 启动新版触发真实数据库四分支迁移与旧挂起任务重建
+    # 启动新版触发真实数据库四分支迁移与旧挂起任务重建（C26-R：按模式真分流，桌面模式不再误走无头入口）
     $c26Inst = Join-Path $c26Ud "tmp\server_instance.json"
-    $null = Start-HeadlessAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $c26Inst
-    Stop-InstanceByFile -InstanceFile $c26Inst
+    $c26Wake = Join-Path $c26Ud "tmp\instance_wake.key"
+    $c26UpgradeMode = if ($HeadlessMode) { "headless" } else { "desktop" }
+    if ($HeadlessMode) {
+        $null = Start-HeadlessAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $c26Inst
+        Stop-InstanceByFile -InstanceFile $c26Inst
+    } else {
+        $null = Start-DesktopAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $c26Inst -WakeFile $c26Wake
+        Stop-DesktopGracefully -InstanceFile $c26Inst -WakeFile $c26Wake
+    }
 
     $verifyScript = @'
-import sqlite3, json, sys
+import hashlib, re, sqlite3, json, sys
 from pathlib import Path
 dbp = Path(sys.argv[1])
 ud = Path(sys.argv[2])
@@ -489,9 +529,20 @@ w = c.execute(
     ("c26_001",),
 ).fetchone()
 jobs = c.execute("SELECT count(*) FROM capture_jobs WHERE legacy_task_id=?", ("sus_c26_legacy",)).fetchone()[0]
+mig_row = c.execute("SELECT backup_path FROM schema_migrations WHERE version=2 ORDER BY rowid DESC LIMIT 1").fetchone()
 c.close()
 assert uv == 2, f"unexpected user_version={uv}"
 assert cols == 41, f"unexpected works_cols={cols}"
+assert mig_row is not None and str(mig_row[0] or "").strip(), "missing schema_migrations v2 backup_path"
+bp = Path(str(mig_row[0]))
+assert bp.is_file(), f"backup file missing: {bp}"
+assert re.fullmatch(r"state_pre_v110_\d+_\d+_[0-9a-f]+\.db", bp.name), f"unexpected backup name: {bp.name}"
+bc = sqlite3.connect(bp.as_uri() + "?immutable=1", uri=True)
+qc = bc.execute("PRAGMA quick_check").fetchone()[0]
+bc.close()
+assert qc == "ok", f"backup quick_check failed: {qc}"
+b_sha = hashlib.sha256(bp.read_bytes()).hexdigest().upper()
+b_rel = bp.resolve().relative_to(ud.resolve()).as_posix()
 assert w is not None, "missing migrated work c26_001"
 uid, title, status, md_rel, media_rel, kf_cnt, retained = w
 assert uid == "youtube:cleanroom_upgrade_lab:single:_singles:c26_001"
@@ -517,6 +568,9 @@ print(json.dumps({
     "works_cols": cols,
     "work": list(w),
     "migrated_jobs": jobs,
+    "backup_rel": b_rel,
+    "backup_sha256": b_sha,
+    "backup_quick_check": qc,
 }))
 '@
     $c26Out = ($verifyScript | & $pyCheckExe -B - $dbPath $c26Ud 2>&1 | Out-String).Trim()
@@ -540,9 +594,9 @@ print(json.dumps({
 
     $postFiles = @(Get-ChildItem -LiteralPath $c26Ud -Recurse -File | ForEach-Object { $_.FullName.Substring($c26Ud.Length + 1).Replace("\", "/") })
     $newAfterUpgrade = @($postFiles | Where-Object { $preExistingFiles -notcontains $_ } | Sort-Object)
-    $dbBackups = @($postFiles | Where-Object { $_ -like "*state.db*bak*" -or $_ -like "*.backup*" -or $_ -like "backups/*" } | Sort-Object)
-    if ($dbBackups.Count -lt 1) {
-        throw "C26 升级后未找到数据库迁移前备份（state.db backup 缺失）！"
+    $dbBackups = @($postFiles | Where-Object { $_ -match '^backups/state_pre_v110_\d+_\d+_[0-9a-f]+\.db$' } | Sort-Object)
+    if ($dbBackups.Count -lt 1 -or ($dbBackups -notcontains [string]$c26Obj.backup_rel)) {
+        throw "C26 升级后未找到与 schema_migrations 一致的真实迁移前备份（state_pre_v110_*.db）！"
     }
     $hDbAfter = (Get-FileHash -LiteralPath $dbPath -Algorithm SHA256).Hash
 
@@ -554,6 +608,8 @@ print(json.dumps({
         generated_at_utc = $stamp
         target_version = $AuthVersion
         mode = if ($HeadlessMode) { "headless" } else { "desktop" }
+        base_launch_mode = if ($HeadlessMode) { "headless" } else { "desktop" }
+        c26_upgrade_mode = $c26UpgradeMode
         used_legacy_zip = $usedLegacyZip
         package_count = $lMap.Count
         fts5_enabled = $true
@@ -564,6 +620,9 @@ print(json.dumps({
             state_db_before_sha256 = $hDbBefore
             state_db_after_sha256 = $hDbAfter
             state_db_backups = $dbBackups
+            state_db_migration_backup_rel = [string]$c26Obj.backup_rel
+            state_db_migration_backup_sha256 = [string]$c26Obj.backup_sha256
+            state_db_migration_backup_quick_check = [string]$c26Obj.backup_quick_check
             config_yaml_sha256 = $hCfgBefore
             index_csv_sha256 = $hIdxBefore
             keyframe_sha256 = $hKfBefore

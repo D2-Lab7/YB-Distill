@@ -374,6 +374,27 @@ internal static class YtDlpShim
         }
     }
 
+    private static bool WaitPumpWithErrorCheck(Thread t, ref int outErr, ref int errErr, Process proc, ref bool killFailed)
+    {
+        while (!t.Join(200))
+        {
+            if (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0 || killFailed)
+            {
+                try
+                {
+                    if (!proc.HasExited && !proc.WaitForExit(5000))
+                    {
+                        try { proc.Kill(); } catch { killFailed = true; }
+                        if (!proc.WaitForExit(5000)) { killFailed = true; }
+                    }
+                }
+                catch { killFailed = true; }
+                return t.Join(5000);
+            }
+        }
+        return true;
+    }
+
     private static int Main(string[] args)
     {
         string binDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -419,13 +440,11 @@ internal static class YtDlpShim
             var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, hErr, ref errErr)) { IsBackground = true };
             tOut.Start();
             tErr.Start();
-            bool ioTriggered = false;
             bool killFailed = false;
             while (!proc.WaitForExit(200))
             {
                 if (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0)
                 {
-                    ioTriggered = true;
                     if (!proc.WaitForExit(5000))
                     {
                         try { proc.Kill(); } catch { killFailed = true; }
@@ -434,21 +453,9 @@ internal static class YtDlpShim
                     break;
                 }
             }
-            bool outDone;
-            bool errDone;
-            if (ioTriggered || Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0)
-            {
-                outDone = tOut.Join(5000);
-                errDone = tErr.Join(5000);
-            }
-            else
-            {
-                // Full drain to EOF without 3s blind timeout on healthy path (RFC C24-B)
-                tOut.Join();
-                tErr.Join();
-                outDone = true;
-                errDone = true;
-            }
+            // Periodic error-checked drain: full EOF wait on healthy streams (RFC C24-B), bounded abort on late I/O error (M10)
+            bool outDone = WaitPumpWithErrorCheck(tOut, ref outErr, ref errErr, proc, ref killFailed);
+            bool errDone = WaitPumpWithErrorCheck(tErr, ref outErr, ref errErr, proc, ref killFailed);
             int ioFailed = (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0 || killFailed || !outDone || !errDone) ? 1 : 0;
             if (ioFailed != 0)
             {
@@ -476,6 +483,7 @@ internal static class YtDlpShim
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Reflection;
@@ -973,6 +981,16 @@ internal static class YBDistillLauncher
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
+            double bootWaitSec = 25.0;
+            string envWait = Environment.GetEnvironmentVariable("CF_BOOT_WAIT_SEC");
+            double parsedWait;
+            if (!string.IsNullOrEmpty(envWait) && double.TryParse(envWait, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedWait) && parsedWait >= 5.0)
+            {
+                bootWaitSec = parsedWait;
+            }
+            double deadlineEpoch = (DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds + bootWaitSec;
+            psi.EnvironmentVariables["CF_BOOT_WAIT_SEC"] = bootWaitSec.ToString("0.###", CultureInfo.InvariantCulture);
+            psi.EnvironmentVariables["CF_BOOT_DEADLINE_EPOCH"] = deadlineEpoch.ToString("F3", CultureInfo.InvariantCulture);
             psi.EnvironmentVariables["CF_REDIRECT_STDIO_TO_LOG"] = "1";
             psi.EnvironmentVariables["CF_USER_DATA_DIR"] = userDataDir;
             psi.EnvironmentVariables["CF_LAUNCH_NONCE"] = launchNonce;
@@ -1002,7 +1020,7 @@ internal static class YBDistillLauncher
 
             if (!showSplash)
             {
-                while (sw.Elapsed.TotalSeconds < 25.0)
+                while (sw.Elapsed.TotalSeconds < bootWaitSec)
                 {
                     if (proc.HasExited)
                     {
@@ -1071,7 +1089,7 @@ internal static class YBDistillLauncher
                         }
                         catch { }
                     }
-                    if (sw.Elapsed.TotalSeconds >= 25.0)
+                    if (sw.Elapsed.TotalSeconds >= bootWaitSec)
                     {
                         exitResult = 6;
                         timer.Stop();

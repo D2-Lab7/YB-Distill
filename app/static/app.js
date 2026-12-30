@@ -1108,7 +1108,8 @@
     if (!card || !job) return;
     const prevJobId = state.activeJobId;
     if (prevJobId && prevJobId !== job.job_id) {
-      // M02: Invalidate any in-flight detail/pagination/filter request from the previous batch
+      // M02: Stop prior job poll and invalidate any in-flight detail/pagination/filter request
+      stopJobPolling();
       state.jobDetailReqGen += 1;
       if (state.jobDetailAbort) {
         try { state.jobDetailAbort.abort(); } catch (_) {}
@@ -1311,7 +1312,8 @@
     state.jobPollAbort = ctrl;
     try {
       const data = await fetchJobDetailPage(jobId, pollPage, pollFilter, ctrl ? ctrl.signal : undefined);
-      if (myGen !== state.jobPollGen) return;
+      // M02: Drop entire stale response if polling generation moved or activeJobId switched to another job
+      if (myGen !== state.jobPollGen || (state.activeJobId && state.activeJobId !== jobId)) return;
       const job = data.job;
       if (!job || job.job_id !== jobId) return;
       state.jobPollFailCount = 0;
@@ -2687,6 +2689,7 @@
       switchTab("capture");
       setCapturePane("creator");
       if (state.interruptedJobs && state.interruptedJobs.length > 0) {
+        stopJobPolling();
         const target = state.interruptedJobs[0];
         const detail = await (await apiFetch(`/api/jobs/${encodeURIComponent(target.job_id)}?limit=200`)).json();
         renderJobReport(detail.job, detail.items || []);

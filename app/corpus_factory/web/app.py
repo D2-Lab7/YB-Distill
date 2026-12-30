@@ -559,8 +559,8 @@ def create_app(
             "model_cache_dir": str(config_store.get_model_cache_dir()),
         })
 
-    def _paused_jobs():
-        with db.transaction() as con:
+    def _paused_jobs(timeout_sec: float | None = None):
+        with db.transaction(timeout_sec=timeout_sec) as con:
             return [dict(row) for row in con.execute(
                 "SELECT * FROM capture_jobs WHERE status='paused_auth' AND archived=0 ORDER BY updated_at DESC"
             )]
@@ -692,20 +692,33 @@ def create_app(
             return current
 
     _sync_bind_lock = threading.Lock()
-    _sync_task_bindings: dict[str, tuple[str, int, str]] = {}
+    _sync_task_bindings: dict[str, tuple[str, int, str, str]] = {}
 
     def _finish_bound_sync_task(job_id: str, final_job: dict[str, Any] | None, exc: BaseException | None = None) -> None:
         with _sync_bind_lock:
             binding = _sync_task_bindings.pop(job_id, None)
         if not binding:
             return
-        tid, tgen, label = binding
+        tid, tgen, label, task_kind = binding
         if exc is not None or final_job is None:
             task_state.finish_task(tid, tgen, "error", f"{label} 后台异常：{exc}" if exc else f"{label} 未返回终态")
             return
         st = str(final_job.get("status") or "")
         err_msg = str(final_job.get("error_summary") or final_job.get("error_code") or "")
         if st in ("completed", "completed_with_issues"):
+            if task_kind == "single_capture":
+                items = db.list_items(job_id)
+                item0 = items[0] if items else None
+                item_failed = bool(item0 and item0.get("status") not in ("succeeded", "skipped_existing"))
+                zero_ok_issues = (
+                    st == "completed_with_issues"
+                    and int(final_job.get("succeeded_count") or 0) == 0
+                    and int(final_job.get("skipped_existing_count") or 0) == 0
+                )
+                if item_failed or zero_ok_issues:
+                    item_err = str((item0.get("error_message") if item0 else "") or err_msg or "单条采集失败")
+                    task_state.finish_task(tid, tgen, "error", item_err)
+                    return
             proc_n = int(final_job.get("succeeded_count") or 0)
             task_state.finish_task(tid, tgen, "idle", f"{label} 已完成（入库 {proc_n} 条）")
         elif st == "paused_auth":
@@ -715,9 +728,20 @@ def create_app(
         else:
             task_state.finish_task(tid, tgen, "error", err_msg or f"{label} 失败（{st}）")
 
-    def _handoff_sync_task_to_job(job_id: str, task_id: str, task_gen: int, label: str) -> None:
+    def _handoff_sync_task_to_job(
+        job_id: str,
+        task_id: str,
+        task_gen: int,
+        label: str,
+        *,
+        task_kind: str = "creator_harvest",
+    ) -> None:
         with _sync_bind_lock:
-            _sync_task_bindings[job_id] = (task_id, task_gen, label)
+            prev = _sync_task_bindings.get(job_id)
+            if prev is not None and prev[1] > task_gen:
+                # Never allow an older sync caller to overwrite a newer generation's binding (H03)
+                return
+            _sync_task_bindings[job_id] = (task_id, task_gen, label, task_kind)
         latest = db.get_job(job_id)
         if latest and latest.get("status") not in ("queued", "discovering", "running", "pausing"):
             _finish_bound_sync_task(job_id, latest, None)
@@ -1062,6 +1086,7 @@ def create_app(
             "task": task_dict,
             "active_pids": proc_manager.active_pids(),
             "active_ops": registry.snapshot(),
+            "unsettled_drain_jobs": engine.unsettled_drain_jobs(),
             "db_summary": db.summary(),
             "network_summary": {
                 "douyin_direct_ipv4": bool((cfg.get("network") or {}).get("douyin_direct_ipv4", True)),
@@ -1934,27 +1959,51 @@ def create_app(
         budget_exceeded = bool(res.get("budget_exceeded")) or (_time.monotonic() > deadline)
         cancel_errors: list[dict[str, str]] = []
         cancelled_paused = []
-        with projection_lock:
-            paused = _paused_jobs()
-            for pj in paused:
-                if _time.monotonic() >= deadline:
+        cleared_sus = 0
+        rem_proj = deadline - _time.monotonic()
+        if budget_exceeded or rem_proj <= 0:
+            budget_exceeded = True
+            cancel_errors.append({"job_id": "*", "error": "STOP_BUDGET_EXCEEDED"})
+        elif not projection_lock.acquire(timeout=max(0.0, rem_proj)):
+            budget_exceeded = True
+            cancel_errors.append({"job_id": "*", "error": "PROJECTION_LOCK_TIMEOUT"})
+        else:
+            try:
+                rem_db = deadline - _time.monotonic()
+                if rem_db <= 0:
                     budget_exceeded = True
-                    cancel_errors.append({"job_id": str(pj["job_id"]), "error": "STOP_BUDGET_EXCEEDED"})
-                    continue
-                try:
-                    engine.cancel(pj["job_id"])
-                    cancelled_paused.append(pj)
-                except Exception as exc:
-                    logging.warning("急停取消挂起作业失败 job_id=%s err=%s", pj["job_id"], exc)
-                    cancel_errors.append({"job_id": str(pj["job_id"]), "error": str(exc)})
-            if not cancel_errors:
-                cleared_sus = suspended_store.clear_projection(paused_jobs=cancelled_paused)
-            else:
-                cleared_sus = 0
-                for pj in cancelled_paused:
-                    cleared_sus += suspended_store.clear_projection(
-                        pj.get("legacy_task_id") or pj["job_id"], paused_jobs=[pj]
-                    )
+                    cancel_errors.append({"job_id": "*", "error": "STOP_BUDGET_EXCEEDED"})
+                else:
+                    paused = _paused_jobs(timeout_sec=rem_db)
+                    for pj in paused:
+                        if _time.monotonic() >= deadline:
+                            budget_exceeded = True
+                            cancel_errors.append({"job_id": str(pj["job_id"]), "error": "STOP_BUDGET_EXCEEDED"})
+                            continue
+                        try:
+                            engine.cancel(pj["job_id"])
+                            cancelled_paused.append(pj)
+                        except Exception as exc:
+                            logging.warning("急停取消挂起作业失败 job_id=%s err=%s", pj["job_id"], exc)
+                            cancel_errors.append({"job_id": str(pj["job_id"]), "error": str(exc)})
+                    # Never mutate suspended projection after stop budget is already exceeded (M05)
+                    if not budget_exceeded and _time.monotonic() < deadline:
+                        if not cancel_errors:
+                            cleared_sus = suspended_store.clear_projection(paused_jobs=cancelled_paused)
+                        else:
+                            for pj in cancelled_paused:
+                                cleared_sus += suspended_store.clear_projection(
+                                    pj.get("legacy_task_id") or pj["job_id"], paused_jobs=[pj]
+                                )
+                    elif not cancel_errors:
+                        budget_exceeded = True
+                        cancel_errors.append({"job_id": "*", "error": "STOP_BUDGET_EXCEEDED"})
+            except Exception as proj_exc:
+                logging.warning("急停期间读取挂起作业异常：%s", proj_exc)
+                cancel_errors.append({"job_id": "*", "error": str(proj_exc)})
+                budget_exceeded = budget_exceeded or (_time.monotonic() >= deadline)
+            finally:
+                projection_lock.release()
         if _time.monotonic() > deadline:
             budget_exceeded = True
         res = {
@@ -3170,7 +3219,7 @@ def create_app(
             st = final_job["status"]
             if st in ("queued", "discovering", "running", "pausing"):
                 task_closed = True
-                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, "单条采集")
+                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, "单条采集", task_kind="single_capture")
                 return JSONResponse(status_code=202, content={
                     "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
                     "job_id": final_job["job_id"], "job": _sanitize_job_for_api(final_job),
@@ -3419,7 +3468,7 @@ def create_app(
             st = final_job["status"]
             if st in ("queued", "discovering", "running", "pausing"):
                 task_closed = True
-                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, f"创作者 {creator_slug} 采集")
+                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, f"创作者 {creator_slug} 采集", task_kind="creator_harvest")
                 return JSONResponse(status_code=202, content={
                     "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
                     "creator_slug": creator_slug, "job_id": final_job["job_id"],

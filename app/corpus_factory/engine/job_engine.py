@@ -214,10 +214,36 @@ class CaptureJobEngine:
         self._last_errors = {}
         self._last_callback_errors = {}
         self._unsettled_drain_jobs = {}
+        self._unsettled_drain_reservations = {}
 
     def unsettled_drain_jobs(self):
         with self._queue_lock:
             return dict(self._unsettled_drain_jobs)
+
+    def reconcile_unsettled_drain_job(self, job_id):
+        """Clear a previously recorded drain-cancel failure placeholder once the DB job is cancelled/terminal (H02-R)."""
+        with self._queue_lock:
+            self._unsettled_drain_jobs.pop(job_id, None)
+            res_id = self._unsettled_drain_reservations.pop(job_id, None)
+        if res_id:
+            self.registry.unregister(res_id)
+            return True
+        return False
+
+    def retry_unsettled_drains(self):
+        """Retry cancelling all recorded unsettled drain jobs and clear their registry reservations."""
+        with self._queue_lock:
+            pending_ids = list(self._unsettled_drain_jobs.keys())
+        cleared = []
+        failed = {}
+        for jid in pending_ids:
+            try:
+                self.cancel(jid)
+                self.reconcile_unsettled_drain_job(jid)
+                cleared.append(jid)
+            except Exception as exc:
+                failed[jid] = str(exc)
+        return {"cleared": cleared, "failed": failed}
 
     def has_active_job_conflict(self, **filters):
         return has_active_job_conflict(self.db, **filters)
@@ -293,7 +319,9 @@ class CaptureJobEngine:
         return self._stop(job_id, False)
 
     def cancel(self, job_id, *, archive=False):
-        return self._stop(job_id, True, archive)
+        res = self._stop(job_id, True, archive)
+        self.reconcile_unsettled_drain_job(job_id)
+        return res
 
     def resume(self, job_id):
         with self._lock, self.db.transaction() as con:
@@ -503,18 +531,30 @@ class CaptureJobEngine:
                     self._queued_handles.pop(rem["job_id"], None)
                     self._last_errors[rem["job_id"]] = reason_exc
                 cancel_ok = False
+                drain_result = None
+                drain_err = reason_exc
                 try:
-                    self.cancel(rem["job_id"])
+                    drain_result = self.cancel(rem["job_id"])
                     cancel_ok = True
+                    drain_err = None
                 except Exception as cancel_exc:
+                    drain_err = cancel_exc
                     _logging.exception("FIFO 排空取消队列任务失败 job_id=%s", rem["job_id"], exc_info=cancel_exc)
                     with self._queue_lock:
                         self._unsettled_drain_jobs[rem["job_id"]] = str(cancel_exc)
+                        self._unsettled_drain_reservations[rem["job_id"]] = rem["reservation"]
                         self._last_errors[rem["job_id"]] = cancel_exc
                         self._last_callback_errors[rem["job_id"]] = cancel_exc
                     with self.registry.active_work_registry_lock:
                         self.registry._accepting_new_work = False
                     self.registry.update_stage(rem["reservation"], "drain_cancel_failed")
+                if rem["on_complete"] is not None:
+                    try:
+                        rem["on_complete"](rem["job_id"], drain_result, drain_err)
+                    except BaseException as cb_exc:
+                        _logging.exception("FIFO 排空完成回调异常 job_id=%s", rem["job_id"], exc_info=cb_exc)
+                        with self._queue_lock:
+                            self._last_callback_errors[rem["job_id"]] = cb_exc
                 if cancel_ok:
                     self.registry.unregister(rem["reservation"])
                 rem["done_ev"].set()
