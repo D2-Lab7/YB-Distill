@@ -166,5 +166,25 @@
 
 ### 6.2 测试文件变更精确登记
 - `tests/test_unit_codex_merged_r3_regressions.py:408`：既有 1 行锁包数适配（`49 -> 56`）；
-- `tests/test_ui_playwright.py`：保留全部既有断言零删改，新增 `v1.1.0` 留空 `max_items`、`M02`（同 Job 慢第 1 页 + 跨 Job A→B 取消防劫持）、`M04` 缺 `task_id` 拒发、`M09` 桥接挂死限超时、`N02` `ready` 后次级 500 零回退失败；
-- `tests/test_v110_desktop_shell.py`、`tests/test_v110_engine_chaos.py`：覆盖 H01–H07、M01–M12、N01、C26-R、P3-1、P3-4 及真实 `csc.exe` 编译校验。
+- `tests/test_ui_playwright.py`：保留全部既有断言零删改，新增 `v1.1.0` 留空 `max_items`、`M02`（同 Job 慢第 1 页 + 跨 Job A→B 取消防劫持）、`M04` 缺 `task_id` 拒发、`M09` 桥接挂死限超时、`N02` `ready` 后次级 500 零回退失败，以及 `test_ui_playwright_desktop_shell_zero_scrollbars`（三视口 × 三主页签零滚动条、内容总高 `<= 710px`、`1120px` 对齐、备注框展开/收起、30 条长列表内部滚动且顶栏/页签栏固定不动）；
+- `tests/test_v110_desktop_shell.py`、`tests/test_v110_engine_chaos.py`：覆盖 H01–H07、M01–M12、N01、C26-R、P3-1、P3-4、黄金默认窗口 DPI 换算/旧版 `schema_version` 升级与 `pywebview 6.1` DIP 预补偿及真实 `csc.exe` 编译校验。
+
+---
+
+## 7. `v1.1.0` 桌面窗口黄金初启尺寸、DPI 精确换算与零废滚动条精修（本地热测完成态 · 发布冻结）
+
+- **DPI 逻辑尺寸换算与一步到位居中（`app/corpus_factory/window_state.py` & `desktop.py`）**：
+  - `SCHEMA_VERSION` 升至 **`3`**（自动识别并淘汰旧版 `v1`/`v2`/无版本偏小窗口，触发 `reset_reason = "schema_upgrade"` 并居中重建落盘，此后完整记忆用户手动拖拽/位置/最大化）；
+  - 基准逻辑尺寸升级为 **`1400 × 920` DIPs**（按主屏 `dpi_scale` 换算并以 `rcWork` 的 `0.88 / 0.90` 封顶居中），常规最小尺寸升级为 **`1180 × 740` DIPs**（兼容 `C25` `600×400` 极小屏不倒挂）；
+  - 新增 `get_winforms_scale_factor()` 与 `compute_pywebview_create_args()` 对 `pywebview==6.1` `BrowserForm.__init__` 做 DIP 预补偿，并于屏障阶段校准精确物理像素 `MinimumSize`/`Bounds` 且修复 `_reclamp_to_current_monitor()` 硬编码旧 `schema_version=2`。
+- **桌面固定壳与零废滚动条精修（`app/static/index.html`、`styles.css`、`app.js`）**：
+  - `html, body` 锁死 `height: 100%; overflow: hidden;`，顶栏与页签栏 `flex: 0 0 auto` 固定置顶，下方 `.workspace-scroll` 独立承载纵向滚动（不使用 `scrollbar-gutter: stable`）；
+  - 紧凑化卡片内边距/间距、`#singleNoteInput` 默认单行 `40px`（聚焦/自定义要求/多行自动展开）、`#copyPromptOutput` 默认 `rows="4"`、阅读器 `min-height: 520px`；
+  - 补齐 6px 极简透明轨道 WebKit 桌面滚动条（隐藏三角箭头，严格复用 `tokens.css` 令牌变量，**`tokens.css` 严格 `0 diff`**、零硬编码色号、零 Unicode Emoji）。
+- **验证与真机实测结果**：
+  - `.pyc/.pyo` 清零：`app/` 与 `tests/` 残留字节码 `55 -> 0`；
+  - `node --check`：`PASS`；`tokens.css` `0 diff`；`tests/test_ui_design_tokens.py`：`7 passed in 0.69s`；
+  - 宿主机全量 `pytest -q`：**`398 passed in 166.69s (0:02:46)`**（`0 failed`）；
+  - 本机热测平滑重启 `本地热测启动.bat --restart --no-pause`：**`BAT_EXIT=0`**，`window_ready=true`，`user_data/window_state.json` 已由旧 `v2 (860, 152, 1650×1133 @ 1.5x)` 自动升级为 **`v3 (870, 354, 2100×1380 @ 1.5x)`**，Win32 `GetWindowRect` 实测存活窗口 **`(870, 354, 2100, 1380)`（误差 `0px`）**；
+  - 无滚动条实拍图：`E:\WORD_Data\Projects\Drive\corpus-factory-oss\screenshots\v110_desktop_shell_golden_no_scrollbar.png`（`1400×880` 视口，`docSH=docCH=880`、`wsSH=wsCH=788`、`71,369 bytes`）；
+  - 安全与冻结复核：`git diff --check` ExitCode `0`、`dist/*1.1.0*.zip` = **`0`**、参考仓 `PROJECT_STATE.md LastWriteTime: 2026-12-28 19:14:41`（绝对未触碰）。

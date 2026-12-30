@@ -61,12 +61,16 @@ from corpus_factory.security import (
 from corpus_factory.web import create_app
 from corpus_factory.window_state import (
     APP_USER_MODEL_ID,
+    COORD_UNIT,
+    SCHEMA_VERSION,
     WindowStateStore,
     bind_window_taskbar_identity,
+    compute_pywebview_create_args,
     compute_safe_window_rect,
     enable_per_monitor_dpi_awareness,
     enumerate_monitor_work_areas,
     get_monitor_info_for_hwnd,
+    get_winforms_scale_factor,
     set_app_user_model_id,
 )
 
@@ -1230,16 +1234,21 @@ def _run_desktop_main(
     import webview  # type: ignore
 
     # Blank placeholder HTML initialization barrier (RFC P2-06): never pass app URL here.
+    # Pre-compensate physical_px bounds to DIPs so BrowserForm.__init__ opens at the right size/center in one step.
+    create_args = compute_pywebview_create_args(
+        init_rect,
+        winforms_scale_factor=get_winforms_scale_factor(),
+    )
     window = webview.create_window(
         title="YB-Distill",
         html=_BLANK_PLACEHOLDER_HTML,
         js_api=bridge,
-        x=int(init_rect["x"]),
-        y=int(init_rect["y"]),
-        width=int(init_rect["width"]),
-        height=int(init_rect["height"]),
-        min_size=(int(init_rect["eff_min_w"]), int(init_rect["eff_min_h"])),
-        maximized=bool(init_rect.get("maximized", False)),
+        x=create_args["x"],
+        y=create_args["y"],
+        width=create_args["width"],
+        height=create_args["height"],
+        min_size=create_args["min_size"],
+        maximized=create_args["maximized"],
         resizable=True,
     )
     runtime_ref["window"] = window
@@ -1270,8 +1279,8 @@ def _run_desktop_main(
             maximized = native_form.WindowState == WinForms.FormWindowState.Maximized
             b = native_form.RestoreBounds if maximized else native_form.Bounds
             saved_snap = {
-                "schema_version": 2,
-                "coord_unit": "physical_px",
+                "schema_version": SCHEMA_VERSION,
+                "coord_unit": COORD_UNIT,
                 "x": int(b.X),
                 "y": int(b.Y),
                 "width": int(b.Width),
@@ -1408,6 +1417,8 @@ def _run_desktop_main(
                     int(init_rect["width"]),
                     int(init_rect["height"]),
                 )
+            if init_rect.get("reset_reason"):
+                _capture_window_state()
         except Exception as exc:
             _append_launcher_log(log_path, f"校正物理像素窗口尺寸提示：{exc}")
 

@@ -1060,3 +1060,201 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
     assert page_errors == [], f"pageerror: {page_errors}"
     assert console_errors == [], f"console.error: {console_errors}"
     assert http_500s == [], f"HTTP 500s: {http_500s}"
+
+
+def test_ui_playwright_desktop_shell_zero_scrollbars(tmp_path: Path) -> None:
+    """App-shell fixed topbar/tabs, zero scrollbars on initial tabs, <=710px height, and scrollable long list."""
+    import json as _json
+
+    user_data = tmp_path / "ud_shell"
+    paths = build_runtime_paths(user_data_dir=user_data)
+    paths.ensure_dirs()
+    app = create_app(runtime_paths=paths)
+    port = _pick_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    for _ in range(50):
+        if server.started:
+            break
+        time.sleep(0.1)
+    assert server.started
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    base_url = f"http://127.0.0.1:{port}"
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True, chromium_sandbox=True)
+            context = browser.new_context(viewport={"width": 1400, "height": 880}, locale="zh-CN")
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+            )
+
+            page.goto(base_url, wait_until="networkidle")
+            if page.locator("#onboardingModal:not(.hidden)").is_visible():
+                page.click("#btnOnboardSkip")
+                page.wait_for_selector("#onboardingModal", state="hidden")
+            page.wait_for_timeout(150)
+
+            for vp in (
+                {"width": 1400, "height": 880},
+                {"width": 1280, "height": 780},
+                {"width": 1920, "height": 1000},
+            ):
+                page.set_viewport_size(vp)
+                page.wait_for_timeout(120)
+                for tab_key in ("capture", "distill", "library"):
+                    page.click(f'button.tab[data-tab="{tab_key}"]')
+                    page.wait_for_timeout(140)
+                    metrics = page.evaluate(
+                        """(tk) => {
+                            const doc = document.documentElement;
+                            const ws = document.getElementById('workspaceScroll');
+                            const main = document.querySelector('main.container');
+                            const panel = document.getElementById(`tab-${tk}`);
+                            const cs = getComputedStyle(main);
+                            const wsr = ws.getBoundingClientRect();
+                            const contentH = Math.round(
+                                panel.getBoundingClientRect().height +
+                                parseFloat(cs.paddingTop || '0') +
+                                parseFloat(cs.paddingBottom || '0')
+                            );
+                            return {
+                                docSH: doc.scrollHeight,
+                                docCH: doc.clientHeight,
+                                docSW: doc.scrollWidth,
+                                docCW: doc.clientWidth,
+                                wsSH: ws.scrollHeight,
+                                wsCH: ws.clientHeight,
+                                wsSW: ws.scrollWidth,
+                                wsCW: ws.clientWidth,
+                                contentH,
+                                wsBottom: Math.round(wsr.bottom),
+                            };
+                        }""",
+                        tab_key,
+                    )
+                    tag = f"{vp['width']}x{vp['height']}:{tab_key}"
+                    assert metrics["docSH"] <= metrics["docCH"], f"[{tag}] outer vertical scroll: {metrics}"
+                    assert metrics["docSW"] <= metrics["docCW"], f"[{tag}] outer horiz scroll: {metrics}"
+                    assert metrics["wsSH"] <= metrics["wsCH"], f"[{tag}] workspace vertical scroll: {metrics}"
+                    assert metrics["wsSW"] <= metrics["wsCW"], f"[{tag}] workspace horiz scroll: {metrics}"
+                    assert metrics["contentH"] <= 710, f"[{tag}] initial main content taller than 710px: {metrics}"
+
+                    if tab_key == "capture":
+                        cap_geo = page.evaluate(
+                            """() => {
+                                const ws = document.getElementById('workspaceScroll');
+                                const brand = document.querySelector('.brand').getBoundingClientRect().left;
+                                const tab = document.querySelector('button.tab').getBoundingClientRect().left;
+                                const card = document.querySelector('#tab-capture .card').getBoundingClientRect().left;
+                                const recentCard = document.querySelectorAll('#tab-capture .card')[1].getBoundingClientRect();
+                                return {
+                                    brand,
+                                    tab,
+                                    card,
+                                    recentBottom: recentCard.bottom,
+                                    wsBottom: ws.getBoundingClientRect().bottom,
+                                };
+                            }"""
+                        )
+                        assert abs(cap_geo["brand"] - cap_geo["tab"]) <= 2.0, f"[{tag}] align drift: {cap_geo}"
+                        assert abs(cap_geo["brand"] - cap_geo["card"]) <= 2.0, f"[{tag}] align drift: {cap_geo}"
+                        assert cap_geo["recentBottom"] <= cap_geo["wsBottom"] + 1, (
+                            f"[{tag}] recent records card clipped below fold: {cap_geo}"
+                        )
+
+            # Verify #singleNoteInput compact default height (38-42px), focus expand, blur collapse, and free_note/multiline
+            page.set_viewport_size({"width": 1280, "height": 780})
+            page.click('button.tab[data-tab="capture"]')
+            page.wait_for_timeout(120)
+            note_h_idle = page.evaluate("() => Math.round(document.getElementById('singleNoteInput').getBoundingClientRect().height)")
+            assert 38 <= note_h_idle <= 42, f"Expected compact singleNoteInput 38-42px, got {note_h_idle}"
+            page.click("#singleNoteInput")
+            page.wait_for_timeout(220)
+            note_h_focus = page.evaluate("() => Math.round(document.getElementById('singleNoteInput').getBoundingClientRect().height)")
+            assert note_h_focus >= 76, f"Expected focused singleNoteInput expanded, got {note_h_focus}"
+            page.click("#brandHome")
+            page.wait_for_timeout(220)
+            note_h_blur = page.evaluate("() => Math.round(document.getElementById('singleNoteInput').getBoundingClientRect().height)")
+            assert 38 <= note_h_blur <= 42, f"Expected blurred empty singleNoteInput collapsed, got {note_h_blur}"
+            page.select_option("#singlePerspectiveSelect", "free_note")
+            page.wait_for_timeout(220)
+            assert page.locator("#singleNoteInput").get_attribute("rows") == "4"
+            assert page.evaluate("() => Math.round(document.getElementById('singleNoteInput').getBoundingClientRect().height)") >= 76
+            page.select_option("#singlePerspectiveSelect", "domain_lens")
+            page.wait_for_timeout(220)
+            assert page.locator("#singleNoteInput").get_attribute("rows") == "1"
+            page.fill("#singleNoteInput", "line1\nline2")
+            page.click("#brandHome")
+            page.wait_for_timeout(220)
+            assert page.evaluate("() => Math.round(document.getElementById('singleNoteInput').getBoundingClientRect().height)") >= 76
+            page.fill("#singleNoteInput", "")
+            page.click("#brandHome")
+            page.wait_for_timeout(220)
+
+            # Inject 30 items and verify internal workspace scrolls while topbar & tabs stay pinned
+            mock_items = [
+                {
+                    "work_uid": f"uid_scroll_{i:02d}",
+                    "item_id": f"scroll_{i:02d}",
+                    "title": f"Scroll Test Item {i:02d}",
+                    "domain": "general",
+                    "platform": "douyin",
+                    "content_type": "speech_standard",
+                    "delivery_mode": "subtitle_direct",
+                    "status": "succeeded",
+                }
+                for i in range(30)
+            ]
+            page.route(
+                "**/api/items*",
+                lambda rt: rt.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_json.dumps({"items": mock_items, "total": len(mock_items)}),
+                ),
+            )
+            page.click("#btnRefreshItems")
+            page.wait_for_timeout(250)
+            scroll_check = page.evaluate(
+                """() => {
+                    const doc = document.documentElement;
+                    const ws = document.getElementById('workspaceScroll');
+                    const topBefore = Math.round(document.querySelector('.topbar').getBoundingClientRect().top);
+                    const tabsBefore = Math.round(document.querySelector('.tabs').getBoundingClientRect().top);
+                    ws.scrollTop = 260;
+                    const topAfter = Math.round(document.querySelector('.topbar').getBoundingClientRect().top);
+                    const tabsAfter = Math.round(document.querySelector('.tabs').getBoundingClientRect().top);
+                    return {
+                        docSH: doc.scrollHeight,
+                        docCH: doc.clientHeight,
+                        wsSH: ws.scrollHeight,
+                        wsCH: ws.clientHeight,
+                        wsScrollTop: ws.scrollTop,
+                        topDrift: Math.abs(topAfter - topBefore),
+                        tabsDrift: Math.abs(tabsAfter - tabsBefore),
+                    };
+                }"""
+            )
+            assert scroll_check["wsSH"] > scroll_check["wsCH"], f"Expected inner workspace scrollable: {scroll_check}"
+            assert scroll_check["docSH"] <= scroll_check["docCH"], f"Outer document must not scroll: {scroll_check}"
+            assert scroll_check["wsScrollTop"] >= 200, f"Inner workspace failed to scroll: {scroll_check}"
+            assert scroll_check["topDrift"] <= 1 and scroll_check["tabsDrift"] <= 1, (
+                f"Topbar/tabs moved during scroll: {scroll_check}"
+            )
+            page.unroute("**/api/items*")
+
+            browser.close()
+    finally:
+        server.should_exit = True
+        srv_thread.join(timeout=5)
+
+    assert page_errors == [], f"pageerror: {page_errors}"
+    assert console_errors == [], f"console.error: {console_errors}"

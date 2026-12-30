@@ -58,6 +58,7 @@
     </div>
   </nav>
 
+  <div class="workspace-scroll" id="workspaceScroll">
   <main class="container">
     <div id="toast" class="toast hidden" role="status"></div>
     <div id="recoveryAlertBanner" class="banner-warn hidden" role="alert" style="margin-bottom: 12px;">
@@ -408,7 +409,7 @@
             <button class="btn btn-secondary" id="btnScanSyncStatus" type="button" data-i18n="distill.btn_scan_status">刷新知识库状态</button>
             <button class="btn btn-secondary" id="btnOpenMediaDir" type="button" data-i18n="distill.btn_open_media">打开本地原片文件夹</button>
           </div>
-          <textarea id="copyPromptOutput" rows="8" readonly data-i18n-placeholder="distill.prompt_placeholder" placeholder="点击「一键复制蒸馏指令」后，直接粘贴到支持本地读写的 AI Agent 执行即可。无口播录屏可打开原片文件夹直接拖进去看画面。"></textarea>
+          <textarea id="copyPromptOutput" rows="4" readonly data-i18n-placeholder="distill.prompt_placeholder" placeholder="点击「一键复制蒸馏指令」后，直接粘贴到支持本地读写的 AI Agent 执行即可。无口播录屏可打开原片文件夹直接拖进去看画面。"></textarea>
           <div id="syncStatusBox" class="sync-box"></div>
         </div>
 
@@ -727,6 +728,7 @@
       YB-Distill · 元宝视频知识蒸馏工坊 · 本地运行、零遥测 · Copyright (c) 2026-present D² Lab
     </div>
   </footer>
+  </div>
 
   <!-- 弹窗：抖音连接管理 -->
   <div id="douyinModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="douyinModalTitle">

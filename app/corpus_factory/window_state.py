@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 COORD_UNIT = "physical_px"
-DEFAULT_MIN_WIDTH = 1024
-DEFAULT_MIN_HEIGHT = 680
-DEFAULT_TARGET_WIDTH = 1380
-DEFAULT_TARGET_HEIGHT = 860
+DEFAULT_MIN_WIDTH = 1180
+DEFAULT_MIN_HEIGHT = 740
+DEFAULT_TARGET_WIDTH = 1400
+DEFAULT_TARGET_HEIGHT = 920
+_DEFAULT_MAX_WORK_W_RATIO = 0.88
+_DEFAULT_MAX_WORK_H_RATIO = 0.90
 APP_USER_MODEL_ID = "D2Lab.YBDistill.Desktop.1"
 _TITLEBAR_HEIGHT_PX = 36
 _MIN_WORK_OVERLAP_RATIO = 0.75
@@ -295,6 +297,57 @@ def _has_valid_work_area_overlap(x: int, y: int, width: int, height: int, monito
     return False
 
 
+def get_winforms_scale_factor() -> float:
+    """Return the scale factor pywebview/winforms multiplies onto initial_x/initial_y."""
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        shcore = getattr(ctypes.windll, "shcore", None)
+        if shcore is not None:
+            pct = float(shcore.GetScaleFactorForDevice(0))
+            if pct > 0:
+                return round(pct / 100.0, 4)
+    except Exception:
+        pass
+    return 1.0
+
+
+def compute_pywebview_create_args(
+    init_rect: dict[str, Any],
+    *,
+    winforms_scale_factor: float | None = None,
+) -> dict[str, Any]:
+    """Pre-compensate physical_px bounds into DIPs for pywebview 6.1 BrowserForm.__init__."""
+    dpi_scale = float(init_rect.get("dpi_scale") or 1.0)
+    if dpi_scale <= 0:
+        dpi_scale = 1.0
+    loc_scale = (
+        float(winforms_scale_factor)
+        if (winforms_scale_factor is not None and winforms_scale_factor > 0)
+        else dpi_scale
+    )
+    return {
+        "x": int(round(int(init_rect["x"]) / loc_scale)),
+        "y": int(round(int(init_rect["y"]) / loc_scale)),
+        "width": max(1, int(round(int(init_rect["width"]) / dpi_scale))),
+        "height": max(1, int(round(int(init_rect["height"]) / dpi_scale))),
+        "min_size": (
+            max(1, int(round(int(init_rect["eff_min_w"]) / dpi_scale))),
+            max(1, int(round(int(init_rect["eff_min_h"]) / dpi_scale))),
+        ),
+        "maximized": bool(init_rect.get("maximized", False)),
+    }
+
+
+def _effective_min_size(mon: MonitorWorkArea) -> tuple[int, int]:
+    scale = float(mon.dpi_scale if mon.dpi_scale and mon.dpi_scale > 0 else 1.0)
+    cap_w = max(1, int(round(mon.width * _DEFAULT_MAX_WORK_W_RATIO)))
+    cap_h = max(1, int(round(mon.height * _DEFAULT_MAX_WORK_H_RATIO)))
+    eff_min_w = min(int(round(DEFAULT_MIN_WIDTH * scale)), cap_w, mon.width)
+    eff_min_h = min(int(round(DEFAULT_MIN_HEIGHT * scale)), cap_h, mon.height)
+    return (max(1, eff_min_w), max(1, eff_min_h))
+
+
 def compute_safe_window_rect(
     saved: dict[str, Any] | None,
     monitors: list[MonitorWorkArea],
@@ -316,8 +369,7 @@ def compute_safe_window_rect(
     target = _pick_target_monitor(saved if valid_saved else None, eff_monitors)
     mon_w = target.width
     mon_h = target.height
-    eff_min_w = min(DEFAULT_MIN_WIDTH, mon_w)
-    eff_min_h = min(DEFAULT_MIN_HEIGHT, mon_h)
+    eff_min_w, eff_min_h = _effective_min_size(target)
 
     if valid_saved and saved is not None:
         try:
@@ -349,17 +401,19 @@ def compute_safe_window_rect(
             reset_reason = "offscreen_or_low_overlap"
         except (KeyError, TypeError, ValueError):
             reset_reason = "corrupt_saved_bounds"
-    else:
+    elif saved is None:
         reset_reason = "initial_default"
+    else:
+        reset_reason = "schema_upgrade"
 
     p_w = primary.width
     p_h = primary.height
-    p_min_w = min(DEFAULT_MIN_WIDTH, p_w)
-    p_min_h = min(DEFAULT_MIN_HEIGHT, p_h)
-    width = max(p_min_w, min(DEFAULT_TARGET_WIDTH, int(p_w * 0.90)))
-    height = max(p_min_h, min(DEFAULT_TARGET_HEIGHT, int(p_h * 0.90)))
-    width = min(width, p_w)
-    height = min(height, p_h)
+    p_scale = float(primary.dpi_scale if primary.dpi_scale and primary.dpi_scale > 0 else 1.0)
+    p_min_w, p_min_h = _effective_min_size(primary)
+    width = min(int(round(DEFAULT_TARGET_WIDTH * p_scale)), int(round(p_w * _DEFAULT_MAX_WORK_W_RATIO)))
+    height = min(int(round(DEFAULT_TARGET_HEIGHT * p_scale)), int(round(p_h * _DEFAULT_MAX_WORK_H_RATIO)))
+    width = max(p_min_w, min(width, p_w))
+    height = max(p_min_h, min(height, p_h))
     x = primary.left + max(0, (p_w - width) // 2)
     y = primary.top + max(0, (p_h - height) // 2)
     return {

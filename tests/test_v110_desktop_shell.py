@@ -37,6 +37,7 @@ from corpus_factory.window_state import (
     MonitorWorkArea,
     SCHEMA_VERSION,
     WindowStateStore,
+    compute_pywebview_create_args,
     compute_safe_window_rect,
 )
 
@@ -1820,3 +1821,92 @@ def test_stage5_r4_c26_script_dual_mode_and_strict_backup_regex() -> None:
     assert r"^backups/state_pre_v110_\d+_\d+_[0-9a-f]+\.db$" in ps_txt
     assert "SELECT backup_path FROM schema_migrations WHERE version=2" in ps_txt
     assert "state_db_migration_backup_quick_check" in ps_txt
+
+
+@pytest.mark.parametrize(
+    ("left", "top", "right", "bottom", "scale"),
+    [
+        (0, 0, 1920, 1040, 1.0),
+        (0, 0, 1920, 1080, 1.0),
+        (0, 0, 1920, 1030, 1.25),
+        (0, 0, 2560, 1380, 1.5),
+        (0, 0, 3840, 2080, 2.0),
+        (0, 0, 1366, 728, 1.0),
+        (0, 0, 3840, 2088, 1.5),
+        (1920, 40, 4480, 1420, 1.5),
+    ],
+)
+def test_v110_window_state_dpi_golden_defaults_and_schema_upgrade(
+    tmp_path: Path,
+    left: int,
+    top: int,
+    right: int,
+    bottom: int,
+    scale: float,
+) -> None:
+    """Golden 1400x920 DIP defaults, rcWork centering, min-size invariant, v2->v3 upgrade, and resize persistence."""
+    mon = MonitorWorkArea(left, top, right, bottom, dpi_scale=scale, device_name="PRIMARY", is_primary=True)
+    work_w = right - left
+    work_h = bottom - top
+
+    rect = compute_safe_window_rect(None, [mon])
+    exp_w = min(int(round(1400 * scale)), int(round(work_w * 0.88)))
+    exp_h = min(int(round(920 * scale)), int(round(work_h * 0.90)))
+    assert rect["schema_version"] == SCHEMA_VERSION == 3
+    assert rect["width"] == exp_w
+    assert rect["height"] == exp_h
+    assert rect["x"] == left + (work_w - exp_w) // 2
+    assert rect["y"] == top + (work_h - exp_h) // 2
+    assert rect["eff_min_w"] <= rect["width"] <= work_w
+    assert rect["eff_min_h"] <= rect["height"] <= work_h
+    assert rect["reset_reason"] == "initial_default"
+
+    # Legacy schema versions (missing, v1, v2 small window) must upgrade cleanly to golden default
+    for legacy in (
+        {"x": 100, "y": 100, "width": 900, "height": 600},
+        {"schema_version": 1, "coord_unit": COORD_UNIT, "x": 100, "y": 100, "width": 960, "height": 640, "dpi_scale": scale},
+        {"schema_version": 2, "coord_unit": COORD_UNIT, "x": 860, "y": 152, "width": 1650, "height": 1133, "dpi_scale": scale},
+    ):
+        upgraded = compute_safe_window_rect(legacy, [mon])
+        assert upgraded["reset_reason"] == "schema_upgrade"
+        assert upgraded["schema_version"] == SCHEMA_VERSION
+        assert upgraded["width"] == exp_w and upgraded["height"] == exp_h
+        assert upgraded["x"] == left + (work_w - exp_w) // 2
+        assert upgraded["y"] == top + (work_h - exp_h) // 2
+
+    # User manual resize/move + maximized persistence under current schema_version
+    store = WindowStateStore(tmp_path / f"ws_{scale}_{work_w}.json")
+    custom_w = min(work_w, max(rect["eff_min_w"], int(round(work_w * 0.78))))
+    custom_h = min(work_h, max(rect["eff_min_h"], int(round(work_h * 0.82))))
+    custom_x = left + 20
+    custom_y = top + 20
+    assert store.save(
+        {"x": custom_x, "y": custom_y, "width": custom_w, "height": custom_h},
+        dpi_scale=scale,
+        monitor_device="PRIMARY",
+    ) is True
+    restored = compute_safe_window_rect(store.load(), [mon])
+    assert restored["reset_reason"] == ""
+    assert (restored["x"], restored["y"], restored["width"], restored["height"]) == (custom_x, custom_y, custom_w, custom_h)
+    assert restored["maximized"] is False
+
+    assert store.save(
+        rect,
+        maximized=True,
+        restore_bounds={"x": custom_x, "y": custom_y, "width": custom_w, "height": custom_h},
+        dpi_scale=scale,
+        monitor_device="PRIMARY",
+    ) is True
+    restored_max = compute_safe_window_rect(store.load(), [mon])
+    assert restored_max["reset_reason"] == ""
+    assert restored_max["maximized"] is True
+    assert (restored_max["width"], restored_max["height"]) == (custom_w, custom_h)
+
+    # pywebview 6.1 DIP pre-compensation check
+    args = compute_pywebview_create_args(rect, winforms_scale_factor=scale)
+    assert abs(args["width"] * scale - rect["width"]) <= max(1.0, scale)
+    assert abs(args["height"] * scale - rect["height"]) <= max(1.0, scale)
+    assert abs(args["x"] * scale - rect["x"]) <= max(1.0, scale)
+    assert abs(args["y"] * scale - rect["y"]) <= max(1.0, scale)
+    assert abs(args["min_size"][0] * scale - rect["eff_min_w"]) <= max(1.0, scale)
+    assert abs(args["min_size"][1] * scale - rect["eff_min_h"]) <= max(1.0, scale)

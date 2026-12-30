@@ -4,16 +4,23 @@
   box-sizing: border-box;
 }
 
+html,
 body {
+  height: 100%;
   margin: 0;
+  overflow: hidden;
+}
+
+body {
   font-family: var(--cf-font-sans);
   background: var(--cf-bg-canvas);
   color: var(--cf-text-primary);
   font-size: var(--cf-text-base);
   line-height: 1.55;
-  min-height: 100vh;
+  height: 100vh;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 code {
@@ -34,6 +41,7 @@ code {
 
 /* Topbar */
 .topbar {
+  flex: 0 0 auto;
   background: var(--cf-bg-topbar);
   color: var(--cf-text-inverse);
   border-bottom: 2px solid var(--cf-accent-primary);
@@ -226,6 +234,7 @@ code {
 
 /* Primary Navigation Tabs */
 .tabs {
+  flex: 0 0 auto;
   background: var(--cf-bg-surface);
   border-bottom: 1px solid var(--cf-border-subtle);
 }
@@ -240,7 +249,7 @@ code {
 .tab {
   border: none;
   background: transparent;
-  padding: var(--cf-space-3) var(--cf-space-4);
+  padding: var(--cf-space-2) var(--cf-space-4);
   cursor: pointer;
   color: var(--cf-text-secondary);
   border-bottom: 2px solid transparent;
@@ -265,13 +274,23 @@ code {
   border-bottom-color: var(--cf-accent-primary);
 }
 
+/* Independent Desktop Workspace Scroll Container */
+.workspace-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 /* Main workspace */
 .container {
   flex: 1 0 auto;
   width: 100%;
   max-width: var(--cf-shell-max);
-  margin: var(--cf-space-6) auto;
-  padding: 0 var(--cf-space-6) var(--cf-space-6);
+  margin: 0 auto;
+  padding: var(--cf-space-3) var(--cf-space-6) var(--cf-space-2);
 }
 
 .panel {
@@ -282,13 +301,17 @@ code {
   display: block;
 }
 
+.panel > .card:last-child {
+  margin-bottom: 0;
+}
+
 /* Cards */
 .card {
   background: var(--cf-bg-surface);
   border: 1px solid var(--cf-border-subtle);
   border-radius: var(--cf-radius-lg);
-  padding: var(--cf-space-6);
-  margin-bottom: var(--cf-space-4);
+  padding: var(--cf-space-4);
+  margin-bottom: var(--cf-space-3);
   box-shadow: var(--cf-shadow-card);
 }
 
@@ -304,7 +327,7 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: var(--cf-space-3);
-  margin-bottom: var(--cf-space-4);
+  margin-bottom: var(--cf-space-3);
 }
 
 .card-head h2 {
@@ -339,7 +362,7 @@ code {
   border-radius: var(--cf-radius-lg);
   background: var(--cf-bg-subtle);
   border: 1px solid var(--cf-border-subtle);
-  margin-bottom: var(--cf-space-4);
+  margin-bottom: var(--cf-space-3);
 }
 
 .segmented.full {
@@ -441,7 +464,7 @@ code {
   display: flex;
   flex-direction: column;
   gap: var(--cf-space-1);
-  margin-bottom: var(--cf-space-4);
+  margin-bottom: var(--cf-space-3);
 }
 
 .field > span {
@@ -486,6 +509,24 @@ textarea {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+#singleNoteInput {
+  height: var(--cf-control-height);
+  min-height: var(--cf-control-height);
+  padding: var(--cf-space-2) var(--cf-space-3);
+  line-height: 1.45;
+  resize: none;
+  overflow-y: hidden;
+  transition: min-height 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+#singleNoteInput:focus,
+#singleNoteInput.is-expanded {
+  height: auto;
+  min-height: 84px;
+  resize: vertical;
+  overflow-y: auto;
+}
+
 input:focus,
 select:focus,
 textarea:focus {
@@ -517,7 +558,7 @@ textarea:focus {
   display: flex;
   flex-wrap: wrap;
   gap: var(--cf-space-4);
-  margin: var(--cf-space-2) 0 var(--cf-space-4);
+  margin: var(--cf-space-1) 0 var(--cf-space-3);
 }
 
 .check {
@@ -898,10 +939,10 @@ textarea:focus {
   background: var(--cf-bg-box-tint);
   border: 1px solid var(--cf-accent-primary-border);
   border-radius: var(--cf-radius-lg);
-  padding: var(--cf-space-3) var(--cf-space-4);
-  margin-bottom: var(--cf-space-4);
+  padding: var(--cf-space-2) var(--cf-space-3);
+  margin-bottom: var(--cf-space-3);
   font-size: var(--cf-text-xs);
-  line-height: 1.6;
+  line-height: 1.5;
   color: var(--cf-text-primary);
 }
 
@@ -975,15 +1016,15 @@ textarea:focus {
 .summary-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--cf-space-4);
-  margin-bottom: var(--cf-space-4);
+  gap: var(--cf-space-3);
+  margin-bottom: var(--cf-space-3);
 }
 
 .summary-tile {
   background: var(--cf-bg-box-tint);
   border: 1px solid var(--cf-border-subtle);
   border-radius: var(--cf-radius-lg);
-  padding: var(--cf-space-4);
+  padding: var(--cf-space-3);
 }
 
 .summary-tile-label {
@@ -1003,15 +1044,15 @@ textarea:focus {
 .radio-task-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--cf-space-3);
-  margin-bottom: var(--cf-space-4);
+  gap: var(--cf-space-2);
+  margin-bottom: var(--cf-space-3);
 }
 
 .radio-card {
   display: flex;
   align-items: flex-start;
   gap: var(--cf-space-3);
-  padding: var(--cf-space-3) var(--cf-space-4);
+  padding: var(--cf-space-2) var(--cf-space-3);
   border: 1px solid var(--cf-border-subtle);
   border-radius: var(--cf-radius-lg);
   background: var(--cf-bg-surface);
@@ -1074,7 +1115,7 @@ textarea:focus {
 .data-table th,
 .data-table td {
   border-bottom: 1px solid var(--cf-border-subtle);
-  padding: var(--cf-space-3);
+  padding: var(--cf-space-2) var(--cf-space-3);
   text-align: left;
   vertical-align: middle;
 }
@@ -1092,7 +1133,7 @@ textarea:focus {
 
 .empty-row {
   text-align: center;
-  padding: var(--cf-space-6) !important;
+  padding: var(--cf-space-4) !important;
   color: var(--cf-text-muted);
 }
 
@@ -1121,6 +1162,10 @@ textarea:focus {
   display: flex;
   flex-wrap: wrap;
   gap: var(--cf-space-2);
+}
+
+.sync-box:empty {
+  margin-top: 0;
 }
 
 /* Badges */
@@ -1195,27 +1240,27 @@ textarea:focus {
   background: var(--cf-status-ok);
 }
 
-/* Library dual-column reader (min-height 580px so empty state never collapses) */
+/* Library dual-column reader (min-height 520px so empty state never collapses or overflows 1280x780) */
 .reader-layout {
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
   gap: var(--cf-space-4);
-  min-height: 580px;
+  min-height: 520px;
   align-items: stretch;
 }
 
 .reader-sidebar {
   display: flex;
   flex-direction: column;
-  min-height: 580px;
-  max-height: 78vh;
+  min-height: 520px;
+  max-height: calc(100vh - 168px);
   margin-bottom: 0;
 }
 
 .reader-main {
   display: flex;
   flex-direction: column;
-  min-height: 580px;
+  min-height: 520px;
   margin-bottom: 0;
 }
 
@@ -1419,7 +1464,7 @@ textarea:focus {
   padding: var(--cf-space-4);
   border-radius: var(--cf-radius-lg);
   border: 1px solid var(--cf-border-subtle);
-  margin-bottom: var(--cf-space-4);
+  margin-bottom: var(--cf-space-3);
 }
 
 /* Onboarding Topbar & Hero */
@@ -1589,8 +1634,8 @@ textarea:focus {
 }
 
 .app-footer-inner {
-  padding-top: var(--cf-space-4);
-  padding-bottom: var(--cf-space-4);
+  padding-top: var(--cf-space-2);
+  padding-bottom: var(--cf-space-2);
   text-align: center;
   color: var(--cf-text-muted);
   font-size: var(--cf-text-xs);
@@ -1846,4 +1891,100 @@ textarea:focus {
   .batch-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* Minimal desktop WebKit scrollbars (strictly consumes tokens.css variables) */
+.workspace-scroll::-webkit-scrollbar,
+.modal-card::-webkit-scrollbar,
+.drawer-body::-webkit-scrollbar,
+.table-wrap::-webkit-scrollbar,
+.tree-box::-webkit-scrollbar,
+.topic-manager-list::-webkit-scrollbar,
+.batch-detail-panel::-webkit-scrollbar,
+textarea::-webkit-scrollbar,
+.code-box::-webkit-scrollbar,
+.md-body pre::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.workspace-scroll::-webkit-scrollbar-button,
+.modal-card::-webkit-scrollbar-button,
+.drawer-body::-webkit-scrollbar-button,
+.table-wrap::-webkit-scrollbar-button,
+.tree-box::-webkit-scrollbar-button,
+.topic-manager-list::-webkit-scrollbar-button,
+.batch-detail-panel::-webkit-scrollbar-button,
+textarea::-webkit-scrollbar-button,
+.code-box::-webkit-scrollbar-button,
+.md-body pre::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.workspace-scroll::-webkit-scrollbar-track,
+.modal-card::-webkit-scrollbar-track,
+.drawer-body::-webkit-scrollbar-track,
+.table-wrap::-webkit-scrollbar-track,
+.tree-box::-webkit-scrollbar-track,
+.topic-manager-list::-webkit-scrollbar-track,
+.batch-detail-panel::-webkit-scrollbar-track,
+textarea::-webkit-scrollbar-track,
+.code-box::-webkit-scrollbar-track,
+.md-body pre::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.workspace-scroll::-webkit-scrollbar-thumb,
+.modal-card::-webkit-scrollbar-thumb,
+.drawer-body::-webkit-scrollbar-thumb,
+.table-wrap::-webkit-scrollbar-thumb,
+.tree-box::-webkit-scrollbar-thumb,
+.topic-manager-list::-webkit-scrollbar-thumb,
+.batch-detail-panel::-webkit-scrollbar-thumb,
+textarea::-webkit-scrollbar-thumb,
+.code-box::-webkit-scrollbar-thumb,
+.md-body pre::-webkit-scrollbar-thumb {
+  background: var(--cf-border-strong);
+  border-radius: var(--cf-radius-sm);
+}
+
+.workspace-scroll::-webkit-scrollbar-thumb:hover,
+.modal-card::-webkit-scrollbar-thumb:hover,
+.drawer-body::-webkit-scrollbar-thumb:hover,
+.table-wrap::-webkit-scrollbar-thumb:hover,
+.tree-box::-webkit-scrollbar-thumb:hover,
+.topic-manager-list::-webkit-scrollbar-thumb:hover,
+.batch-detail-panel::-webkit-scrollbar-thumb:hover,
+textarea::-webkit-scrollbar-thumb:hover,
+.code-box::-webkit-scrollbar-thumb:hover,
+.md-body pre::-webkit-scrollbar-thumb:hover {
+  background: var(--cf-text-muted);
+}
+
+.workspace-scroll::-webkit-scrollbar-thumb:active,
+.modal-card::-webkit-scrollbar-thumb:active,
+.drawer-body::-webkit-scrollbar-thumb:active,
+.table-wrap::-webkit-scrollbar-thumb:active,
+.tree-box::-webkit-scrollbar-thumb:active,
+.topic-manager-list::-webkit-scrollbar-thumb:active,
+.batch-detail-panel::-webkit-scrollbar-thumb:active,
+textarea::-webkit-scrollbar-thumb:active,
+.code-box::-webkit-scrollbar-thumb:active,
+.md-body pre::-webkit-scrollbar-thumb:active {
+  background: var(--cf-text-secondary);
+}
+
+.workspace-scroll::-webkit-scrollbar-corner,
+.modal-card::-webkit-scrollbar-corner,
+.drawer-body::-webkit-scrollbar-corner,
+.table-wrap::-webkit-scrollbar-corner,
+.tree-box::-webkit-scrollbar-corner,
+.topic-manager-list::-webkit-scrollbar-corner,
+.batch-detail-panel::-webkit-scrollbar-corner,
+textarea::-webkit-scrollbar-corner,
+.code-box::-webkit-scrollbar-corner,
+.md-body pre::-webkit-scrollbar-corner {
+  background: transparent;
 }

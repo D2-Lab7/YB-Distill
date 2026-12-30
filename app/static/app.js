@@ -485,6 +485,8 @@
     document.querySelectorAll(".panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabKey}`);
     });
+    const ws = $("workspaceScroll");
+    if (ws) ws.scrollTop = 0;
     syncDomainSelectElements();
     if (tabKey === "library") {
       loadLibraryTree($("libSearchInput").value).catch(() => {});
@@ -517,6 +519,15 @@
     }
   }
 
+  function syncSingleNoteExpanded() {
+    const sel = $("singlePerspectiveSelect");
+    const noteEl = $("singleNoteInput");
+    if (!noteEl) return;
+    const isCustom = Boolean(sel && sel.value === "free_note");
+    const expanded = isCustom || noteEl.value.includes("\n") || noteEl.value.trim().length > 40;
+    noteEl.classList.toggle("is-expanded", expanded);
+  }
+
   function updateNoteBoxByPerspective() {
     const sel = $("singlePerspectiveSelect");
     const noteEl = $("singleNoteInput");
@@ -526,6 +537,7 @@
     noteEl.rows = isCustom ? 4 : 1;
     labelEl.textContent = isCustom ? t("capture.note_custom_label") : t("capture.note_label");
     noteEl.placeholder = isCustom ? t("capture.note_custom_placeholder") : t("capture.note_placeholder");
+    syncSingleNoteExpanded();
   }
 
   function updateApiConnStatusBar() {
@@ -2232,6 +2244,10 @@
     }
 
     $("singlePerspectiveSelect").addEventListener("change", updateNoteBoxByPerspective);
+    if ($("singleNoteInput")) {
+      $("singleNoteInput").addEventListener("input", syncSingleNoteExpanded);
+      $("singleNoteInput").addEventListener("blur", syncSingleNoteExpanded);
+    }
     $("btnDetectProxyOnboard").addEventListener("click", () => detectProxyIntoInput("onboardYtProxy", "onboardProxyHint"));
     $("btnDetectProxySettings").addEventListener("click", () => detectProxyIntoInput("setYtProxy"));
     $("btnGoConfigApi").addEventListener("click", jumpToSettingsApiCard);
