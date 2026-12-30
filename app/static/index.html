@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css?v=1.0.2" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.0.2" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.1.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.0" />
 </head>
 <body>
   <header class="topbar">
@@ -60,6 +60,15 @@
 
   <main class="container">
     <div id="toast" class="toast hidden" role="status"></div>
+    <div id="recoveryAlertBanner" class="banner-warn hidden" role="alert" style="margin-bottom: 12px;">
+      <div class="banner-warn-body">
+        <span id="recoveryAlertText" data-i18n="recovery.interrupted_banner">检测到上次未完成的采集批次，可一键定位继续。</span>
+      </div>
+      <div class="actions-row compact">
+        <button class="btn btn-primary btn-sm" id="btnRecoveryJump" type="button" data-i18n="recovery.btn_resume">查看并继续</button>
+        <button class="btn btn-secondary btn-sm" id="btnRecoveryDismiss" type="button" data-i18n="common.close">关闭</button>
+      </div>
+    </div>
 
     <!-- 页签一：采集素材 -->
     <section id="tab-capture" class="panel active">
@@ -198,16 +207,86 @@
             <div id="creatorProgressDetail" class="muted"></div>
             <div id="creatorWhisperDlAlert" class="whisper-dl-alert hidden" data-i18n="capture.whisper_dl_notice">首次使用正在下载语音识别模型（仅需一次，可在设置开启国内镜像加速）...</div>
           </div>
+
+          <div id="batchReportCard" class="batch-report-card hidden">
+            <div class="card-head" style="margin-bottom: 8px;">
+              <div class="actions-row compact">
+                <strong id="batchReportTitle" data-i18n="batch.report_title">批次战报摘要</strong>
+                <span class="badge" id="batchReportStatusBadge">-</span>
+              </div>
+              <div class="actions-row compact">
+                <button class="btn btn-secondary btn-sm hidden" id="btnJobPause" type="button" data-i18n="batch.btn_pause">暂停批次</button>
+                <button class="btn btn-primary btn-sm hidden" id="btnJobResume" type="button" data-i18n="batch.btn_resume">继续批次</button>
+                <button class="btn btn-secondary btn-sm hidden" id="btnJobRetryFailed" type="button" data-i18n="batch.btn_retry_failed">补抓失败项</button>
+                <button class="btn btn-secondary btn-sm hidden" id="btnJobRebuildRemaining" type="button" data-i18n="batch.btn_rebuild">重建剩余项</button>
+                <button class="btn btn-link-danger btn-sm hidden" id="btnJobCancel" type="button" data-i18n="batch.btn_cancel">终止批次</button>
+                <button class="btn btn-secondary btn-sm hidden" id="btnJobArchive" type="button" data-i18n="batch.btn_archive">归档记录</button>
+                <button class="btn btn-secondary btn-sm" id="btnBatchToggleDetail" type="button" data-i18n="batch.btn_expand_detail">展开条目明细</button>
+              </div>
+            </div>
+            <div id="batchAlertBanner" class="banner-warn hidden" style="margin-bottom: 10px;">
+              <span id="batchAlertText"></span>
+            </div>
+            <div class="batch-kpi-grid">
+              <button class="batch-kpi" type="button" data-kpi-filter="all">
+                <span class="batch-kpi-label" data-i18n="batch.kpi_discovered">总发现</span>
+                <strong class="batch-kpi-num" id="kpiTotalDiscovered">0</strong>
+              </button>
+              <button class="batch-kpi kpi-ok" type="button" data-kpi-filter="succeeded">
+                <span class="batch-kpi-label" data-i18n="batch.kpi_succeeded">新增成功</span>
+                <strong class="batch-kpi-num" id="kpiSucceeded">0</strong>
+              </button>
+              <button class="batch-kpi" type="button" data-kpi-filter="skipped_existing">
+                <span class="batch-kpi-label" data-i18n="batch.kpi_skipped_existing">已有跳过</span>
+                <strong class="batch-kpi-num" id="kpiSkippedExisting">0</strong>
+              </button>
+              <button class="batch-kpi kpi-warn" type="button" data-kpi-filter="skipped_permanent">
+                <span class="batch-kpi-label" data-i18n="batch.kpi_skipped_permanent">永久受限跳过</span>
+                <strong class="batch-kpi-num" id="kpiSkippedPermanent">0</strong>
+              </button>
+              <button class="batch-kpi kpi-danger" type="button" data-kpi-filter="failed_retryable">
+                <span class="batch-kpi-label" data-i18n="batch.kpi_failed_retryable">可重试失败</span>
+                <strong class="batch-kpi-num" id="kpiFailedRetryable">0</strong>
+              </button>
+            </div>
+            <div id="batchItemsDetailPanel" class="batch-detail-panel hidden">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="capture.col_title">标题</th>
+                      <th data-i18n="batch.col_status">状态</th>
+                      <th data-i18n="batch.col_delivery">交付形态</th>
+                      <th data-i18n="batch.col_reason">原因说明</th>
+                      <th data-i18n="capture.col_actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="batchItemsTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2 data-i18n="capture.recent_title">最近采集记录</h2>
-          <button class="btn btn-secondary btn-sm" id="btnRefreshItems" type="button">
-            <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
-            <span data-i18n="capture.btn_refresh">刷新列表</span>
-          </button>
+          <div class="actions-row compact">
+            <h2 data-i18n="capture.recent_title">最近采集记录</h2>
+            <div class="filter-pills" role="group" aria-label="Item Status Filter">
+              <button class="filter-pill active" id="pillFilterAll" data-item-filter="all" type="button" data-i18n="capture.filter_all">全部</button>
+              <button class="filter-pill" id="pillFilterRetryable" data-item-filter="failed_retryable" type="button" data-i18n="capture.filter_retryable">可重试失败</button>
+              <button class="filter-pill" id="pillFilterSkipped" data-item-filter="skipped_permanent" type="button" data-i18n="capture.filter_skipped">已跳过受限</button>
+            </div>
+          </div>
+          <div class="actions-row compact">
+            <label class="check check-compact"><input id="chkIncludeUpcoming" type="checkbox" /> <span data-i18n="capture.chk_include_upcoming">含复查首映</span></label>
+            <button class="btn btn-secondary btn-sm" id="btnTopicRetryFailed" type="button" data-i18n="capture.btn_retry_pool">一键补抓失败项</button>
+            <button class="btn btn-secondary btn-sm" id="btnRefreshItems" type="button">
+              <svg class="icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+              <span data-i18n="capture.btn_refresh">刷新列表</span>
+            </button>
+          </div>
         </div>
         <div class="table-wrap">
           <table class="data-table">
@@ -217,7 +296,7 @@
                 <th data-i18n="capture.col_topic">专题</th>
                 <th data-i18n="capture.col_platform">平台</th>
                 <th data-i18n="capture.col_type">内容类型</th>
-                <th data-i18n="capture.col_media">本地原片</th>
+                <th data-i18n="capture.col_media">交付形态</th>
                 <th data-i18n="capture.col_actions">操作</th>
               </tr>
             </thead>
@@ -483,15 +562,24 @@
         <div class="grid-3">
           <label class="field" style="margin-bottom: 0;">
             <span data-i18n="settings.corpus_dir">知识库目录（可指向云盘）</span>
-            <input id="setCorpusDir" type="text" />
+            <div class="input-with-btn">
+              <input id="setCorpusDir" type="text" />
+              <button class="btn btn-secondary btn-sm desktop-only hidden" id="btnPickCorpusDir" type="button" data-pick-dir="corpus_library" data-pick-target="setCorpusDir" data-i18n="desktop.pick_folder">选择文件夹</button>
+            </div>
           </label>
           <label class="field" style="margin-bottom: 0;">
             <span data-i18n="settings.archive_dir">原视频归档目录</span>
-            <input id="setArchiveDir" type="text" />
+            <div class="input-with-btn">
+              <input id="setArchiveDir" type="text" />
+              <button class="btn btn-secondary btn-sm desktop-only hidden" id="btnPickArchiveDir" type="button" data-pick-dir="media_archive" data-pick-target="setArchiveDir" data-i18n="desktop.pick_folder">选择文件夹</button>
+            </div>
           </label>
           <label class="field" style="margin-bottom: 0;">
             <span data-i18n="settings.cache_dir">语音与识别模型缓存目录</span>
-            <input id="setCacheDir" type="text" />
+            <div class="input-with-btn">
+              <input id="setCacheDir" type="text" />
+              <button class="btn btn-secondary btn-sm desktop-only hidden" id="btnPickCacheDir" type="button" data-pick-dir="model_cache" data-pick-target="setCacheDir" data-i18n="desktop.pick_folder">选择文件夹</button>
+            </div>
           </label>
         </div>
       </div>
@@ -842,7 +930,10 @@
       <div class="grid-2">
         <label class="field">
           <span data-i18n="onboard.corpus_label">知识库保存位置</span>
-          <input id="onboardCorpusDir" type="text" />
+          <div class="input-with-btn">
+            <input id="onboardCorpusDir" type="text" />
+            <button class="btn btn-secondary btn-sm desktop-only hidden" id="btnPickOnboardCorpusDir" type="button" data-pick-dir="corpus_library" data-pick-target="onboardCorpusDir" data-i18n="desktop.pick_folder">选择文件夹</button>
+          </div>
         </label>
         <label class="field">
           <span data-i18n="onboard.output_lang_label">默认笔记输出语言</span>
@@ -907,7 +998,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=1.0.2"></script>
-  <script src="/static/app.js?v=1.0.2"></script>
+  <script src="/static/i18n.js?v=1.1.0"></script>
+  <script src="/static/app.js?v=1.1.0"></script>
 </body>
 </html>

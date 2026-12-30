@@ -1,15 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    构建 YB-Distill v1.0.2 免安装 Windows x64 便携版（输出至 ./dist/，不入 Git 仓）。
+    构建 YB-Distill 免安装 Windows x64 便携版（输出至 ./dist/，不入 Git 仓）。
 .DESCRIPTION
     - 严禁依赖本机硬编码路径，自动解析 Python、FFmpeg、csc.exe。
-    - 零 PyTorch 依赖，不捆绑 Chromium（复用本机 Edge/Chrome），压缩包体积目标 < 500 MB。
-    - 生成 YB-Distill-v1.0.2-win64-portable.zip 与 .sha256 校验文件。
+    - 版本号强制从 app/corpus_factory/__init__.py::__version__ 单一源读取并校验等于 pyproject.toml。
+    - 零 PyTorch 依赖，不捆绑 Chromium（复用本机 Edge/Chrome 与 WebView2 Runtime），压缩包体积目标 < 500 MB。
+    - 生成 YB-Distill-v<version>-win64-portable.zip 与 .sha256 校验文件。
 #>
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.2",
+    [string]$Version = "",
     [string]$FfmpegDir = "",
     [int]$MaxZipMB = 500,
     [switch]$AllowCustomFfmpeg
@@ -19,6 +20,23 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$InitPyPath = Join-Path $RepoRoot "app\corpus_factory\__init__.py"
+$PyProjectPath = Join-Path $RepoRoot "pyproject.toml"
+$InitContent = Get-Content -LiteralPath $InitPyPath -Raw -Encoding UTF8
+$PyProjContent = Get-Content -LiteralPath $PyProjectPath -Raw -Encoding UTF8
+$mInit = [regex]::Match($InitContent, '__version__\s*=\s*"([^"]+)"')
+$mPyProj = [regex]::Match($PyProjContent, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $mInit.Success) { throw "无法从 __init__.py 解析 __version__" }
+$AuthVersion = $mInit.Groups[1].Value
+if (-not $mPyProj.Success -or $mPyProj.Groups[1].Value -ne $AuthVersion) {
+    throw "版本一致性校验失败：__init__.py=$AuthVersion 与 pyproject.toml=$($mPyProj.Groups[1].Value) 不一致"
+}
+if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -ne $AuthVersion) {
+    throw "拒绝通过参数覆盖与 __version__ 不一致的版本号：param=$Version auth=$AuthVersion"
+}
+$Version = $AuthVersion
+$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.0.0" }
+
 $LockPath = Join-Path $PSScriptRoot "portable_build_lock.json"
 if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {
     throw "缺少版本化构建输入锁定清单：$LockPath"
@@ -245,6 +263,11 @@ Get-ChildItem -LiteralPath $PyOut -Recurse -File | Where-Object {
 } | Remove-Item -Force
 # 写入纯相对路径 .pth，确保 app/python 启动时能直接导入 app/corpus_factory
 Set-Content -LiteralPath (Join-Path $SpDst "corpus_factory.pth") -Value "../../.." -Encoding Ascii
+# 校验 proxy_tools (sdist-only dependency) 已离线安装至目标 site-packages
+$ProxyToolsCheck = (& $VenvPy -B -c "import os, sys; sp=sys.argv[1]; found=any(x.lower().startswith('proxy_tools') for x in os.listdir(sp)); print('OK' if found else 'MISSING')" $SpDst 2>&1 | Out-String).Trim()
+if ($ProxyToolsCheck -ne "OK") {
+    throw "依赖缺失：site-packages 中未找到 proxy_tools 模块（sdist 离线包预检失败）。"
+}
 
 Write-Host "[4/6] 打包 ffmpeg/ffprobe 与相对路径 yt-dlp.exe 转发器..."
 Copy-Item -LiteralPath $FfmpegExe -Destination (Join-Path $BinOut "ffmpeg.exe") -Force
@@ -254,7 +277,8 @@ $TempBuildDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cf_build_" + [Guid
 New-Item -ItemType Directory -Path $TempBuildDir -Force | Out-Null
 try {
     $YtShimCs = Join-Path $TempBuildDir "yt_dlp_shim.cs"
-    @'
+    $YtShimTemplate = @'
+// === YT_DLP_SHIM_CS_BEGIN ===
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -266,7 +290,7 @@ using System.Threading;
 [assembly: AssemblyCompany("D² Lab")]
 [assembly: AssemblyProduct("YB-Distill")]
 [assembly: AssemblyCopyright("Copyright (c) 2026-present D² Lab")]
-[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyVersion("__ASM_VERSION__")]
 
 internal static class YtDlpShim
 {
@@ -294,21 +318,21 @@ internal static class YtDlpShim
         return sb.ToString();
     }
 
-    private static void PumpStream(Stream src, Stream dst)
+    private static void PumpStream(Stream src, Stream dst, ref int ioError)
     {
         try
         {
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[65536];
             int n;
             while ((n = src.Read(buf, 0, buf.Length)) > 0)
             {
                 dst.Write(buf, 0, n);
-                dst.Flush();
             }
+            dst.Flush();
         }
         catch (Exception)
         {
-            // Parent pipe closed early or process terminated.
+            Interlocked.Exchange(ref ioError, 1);
         }
     }
 
@@ -316,13 +340,14 @@ internal static class YtDlpShim
     {
         string binDir = AppDomain.CurrentDomain.BaseDirectory;
         string appDir = Path.GetFullPath(Path.Combine(binDir, ".."));
-        string pyExe = Path.Combine(appDir, "python", "python.exe");
+        string overridePy = Environment.GetEnvironmentVariable("CF_YTDLP_SHIM_PYTHON");
+        string pyExe = !string.IsNullOrEmpty(overridePy) ? overridePy : Path.Combine(appDir, "python", "python.exe");
         if (!File.Exists(pyExe))
         {
             Console.Error.WriteLine("[yt-dlp shim] Embedded python not found: " + pyExe);
             return 127;
         }
-        var argBuf = new StringBuilder("-B -m yt_dlp");
+        var argBuf = new StringBuilder(string.IsNullOrEmpty(overridePy) ? "-B -m yt_dlp" : "-B");
         foreach (string a in args)
         {
             argBuf.Append(' ');
@@ -350,18 +375,23 @@ internal static class YtDlpShim
             }
             Stream outDst = Console.OpenStandardOutput();
             Stream errDst = Console.OpenStandardError();
-            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, outDst)) { IsBackground = true };
-            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, errDst)) { IsBackground = true };
+            int outErr = 0;
+            int errErr = 0;
+            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, outDst, ref outErr)) { IsBackground = false };
+            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, errDst, ref errErr)) { IsBackground = false };
             tOut.Start();
             tErr.Start();
             proc.WaitForExit();
-            tOut.Join(3000);
-            tErr.Join(3000);
+            // Full drain to EOF without 3s blind timeout (RFC C24-B)
+            tOut.Join();
+            tErr.Join();
             return proc.ExitCode;
         }
     }
 }
-'@ | Set-Content -LiteralPath $YtShimCs -Encoding UTF8
+// === YT_DLP_SHIM_CS_END ===
+'@
+    $YtShimTemplate.Replace("__ASM_VERSION__", $AsmVersion) | Set-Content -LiteralPath $YtShimCs -Encoding UTF8
 
     $YtExeOut = Join-Path $BinOut "yt-dlp.exe"
     & $CscExe /nologo /optimize+ /target:exe /platform:x64 "/out:$YtExeOut" $YtShimCs
@@ -369,34 +399,59 @@ internal static class YtDlpShim
         throw "编译 yt-dlp.exe 转发器失败（ExitCode=$LASTEXITCODE）。"
     }
 
-    Write-Host "[5/6] 编译无黑框 GUI 启动器 YB-Distill.exe（含元宝多分辨率图标与版本信息）..."
+    Write-Host "[5/6] 编译无黑框 GUI 启动器 YB-Distill.exe（含 WebView2 预检、冷启动提示窗与单实例唤醒）..."
     $LauncherCs = Join-Path $TempBuildDir "launcher.cs"
-    @'
+    $LauncherTemplate = @'
+// === LAUNCHER_CS_BEGIN ===
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("YB-Distill")]
 [assembly: AssemblyDescription("Local-first video knowledge distillation workbench by D² Lab")]
 [assembly: AssemblyCompany("D² Lab")]
 [assembly: AssemblyProduct("YB-Distill")]
 [assembly: AssemblyCopyright("Copyright (c) 2026-present D² Lab")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("__ASM_VERSION__")]
+[assembly: AssemblyFileVersion("__ASM_VERSION__")]
 
 internal static class YBDistillLauncher
 {
+    private const string WebView2ClientGuid = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    private const int MinWv2Maj = 86, MinWv2Min = 0, MinWv2Build = 622, MinWv2Patch = 0;
+    private const uint FLASHW_TRAY = 0x00000002;
+    private const uint FLASHW_TIMERNOFG = 0x0000000C;
+
     private static readonly Regex ArchiveTempRegex = new Regex(
         @"[\\/]temp[\\/](?:rar\$|7z|wz)[a-z0-9._-]*|\.zip[\\/]|[\\/]inetcache[\\/]",
         RegexOptions.IgnoreCase | RegexOptions.Compiled
     );
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FLASHWINFO
+    {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
 
     private static string LogPath;
 
@@ -419,8 +474,7 @@ internal static class YBDistillLauncher
 
     private static void ShowGuide(string message, bool isError)
     {
-        string headless = Environment.GetEnvironmentVariable("CF_HEADLESS_LAUNCHER");
-        if (headless == "1")
+        if (Environment.GetEnvironmentVariable("CF_HEADLESS_LAUNCHER") == "1")
         {
             Console.Error.WriteLine(message);
             return;
@@ -433,8 +487,164 @@ internal static class YBDistillLauncher
         );
     }
 
-    private static bool CheckHealth(string baseUrl)
+    private static bool ParseQuad(string raw, out int[] quad)
     {
+        quad = null;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var m = Regex.Match(raw.Trim(), @"^(\d+)\.(\d+)\.(\d+)\.(\d+)$");
+        if (!m.Success) return false;
+        quad = new[]
+        {
+            int.Parse(m.Groups[1].Value),
+            int.Parse(m.Groups[2].Value),
+            int.Parse(m.Groups[3].Value),
+            int.Parse(m.Groups[4].Value)
+        };
+        return true;
+    }
+
+    private static int CompareQuad(int[] a, int[] b)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (a[i] != b[i]) return a[i].CompareTo(b[i]);
+        }
+        return 0;
+    }
+
+    private static bool CheckWebView2Installed(out string detectedVersion)
+    {
+        detectedVersion = "";
+        if (Environment.GetEnvironmentVariable("CF_FORCE_WEBVIEW2_MISSING") == "1") return false;
+        var keys = new[]
+        {
+            Tuple.Create(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\" + WebView2ClientGuid),
+            Tuple.Create(Registry.LocalMachine, @"SOFTWARE\Microsoft\EdgeUpdate\Clients\" + WebView2ClientGuid),
+            Tuple.Create(Registry.CurrentUser, @"Software\Microsoft\EdgeUpdate\Clients\" + WebView2ClientGuid)
+        };
+        int[] best = null;
+        int[] min = new[] { MinWv2Maj, MinWv2Min, MinWv2Build, MinWv2Patch };
+        foreach (var pair in keys)
+        {
+            try
+            {
+                using (var k = pair.Item1.OpenSubKey(pair.Item2))
+                {
+                    if (k == null) continue;
+                    string pv = Convert.ToString(k.GetValue("pv") ?? "");
+                    int[] q;
+                    if (ParseQuad(pv, out q) && (best == null || CompareQuad(q, best) > 0))
+                    {
+                        best = q;
+                        detectedVersion = pv.Trim();
+                    }
+                }
+            }
+            catch { }
+        }
+        return best != null && CompareQuad(best, min) >= 0;
+    }
+
+    private static string ComputeInstanceId(string userDataDir)
+    {
+        string norm = Path.GetFullPath(userDataDir).TrimEnd('\\').ToLowerInvariant();
+        using (var sha = SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(norm));
+            var sb = new StringBuilder();
+            for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    private static string JsonField(string json, string key)
+    {
+        var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]*)\"");
+        return m.Success ? m.Groups[1].Value : "";
+    }
+
+    private static int JsonIntField(string json, string key)
+    {
+        var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(\\d+)");
+        int v;
+        return m.Success && int.TryParse(m.Groups[1].Value, out v) ? v : 0;
+    }
+
+    private static bool JsonBoolField(string json, string key)
+    {
+        var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+        return m.Success && m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsInstanceProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            var p = Process.GetProcessById(pid);
+            if (p.HasExited) return false;
+            string name = (p.ProcessName ?? "").ToLowerInvariant();
+            return Regex.IsMatch(name, @"^(pythonw?(\d+(\.\d+)*)?|yb-distill)$");
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryActivateDesktop(string baseUrl, string wakeKeyPath, int pid)
+    {
+        try
+        {
+            if (!File.Exists(wakeKeyPath)) return false;
+            string wakeToken = File.ReadAllText(wakeKeyPath, Encoding.UTF8).Trim();
+            if (string.IsNullOrEmpty(wakeToken)) return false;
+            bool fgGranted = true;
+            if (pid > 0)
+            {
+                try { fgGranted = AllowSetForegroundWindow(pid); } catch { fgGranted = false; }
+            }
+            var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/api/desktop/activate");
+            req.Method = "POST";
+            req.Timeout = 2500;
+            req.ReadWriteTimeout = 2500;
+            req.Proxy = null;
+            req.ContentLength = 0;
+            req.Headers["X-YB-Wake-Token"] = wakeToken;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                if (!fgGranted && pid > 0)
+                {
+                    try
+                    {
+                        var tp = Process.GetProcessById(pid);
+                        if (tp.MainWindowHandle != IntPtr.Zero)
+                        {
+                            var fi = new FLASHWINFO
+                            {
+                                cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO)),
+                                hwnd = tp.MainWindowHandle,
+                                dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG,
+                                uCount = 3,
+                                dwTimeout = 0
+                            };
+                            FlashWindowEx(ref fi);
+                        }
+                    }
+                    catch { }
+                }
+                return resp.StatusCode == HttpStatusCode.OK;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool CheckHealth(string baseUrl, out string version)
+    {
+        version = "";
         try
         {
             var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/api/health");
@@ -445,6 +655,7 @@ internal static class YBDistillLauncher
             using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
             {
                 string body = sr.ReadToEnd();
+                version = JsonField(body, "version");
                 return resp.StatusCode == HttpStatusCode.OK && body.Contains("yb-distill");
             }
         }
@@ -454,190 +665,343 @@ internal static class YBDistillLauncher
         }
     }
 
-    private static string ReadInstanceUrl(string instanceFile)
+    private static bool IsHeadlessRequest(string[] args)
     {
-        try
+        if (Environment.GetEnvironmentVariable("CF_HEADLESS_SERVER") == "1") return true;
+        foreach (string a in args)
         {
-            if (!File.Exists(instanceFile)) return "";
-            string text = File.ReadAllText(instanceFile, Encoding.UTF8);
-            var m = Regex.Match(text, "\"url\"\\s*:\\s*\"([^\"]+)\"");
-            return m.Success ? m.Groups[1].Value : "";
+            if (string.Equals(a, "--headless-server", StringComparison.OrdinalIgnoreCase)) return true;
         }
-        catch
-        {
-            return "";
-        }
+        return false;
     }
 
-    private static void OpenConsoleUrl(string url)
+    private static string QuoteArgs(string[] args)
     {
-        if (Environment.GetEnvironmentVariable("CF_NO_BROWSER") == "1") return;
-        try
+        var sb = new StringBuilder();
+        foreach (string a in args)
         {
-            Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
+            if (sb.Length > 0) sb.Append(' ');
+            if (a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0)
+                sb.Append('"').Append(a.Replace("\"", "\\\"")).Append('"');
+            else
+                sb.Append(a);
         }
-        catch (Exception ex)
-        {
-            Log("打开浏览器失败：" + ex.Message);
-        }
+        return sb.ToString();
     }
 
-    private static string ComputeMutexSuffix(string baseDir)
+    private static Form CreateSplashForm()
     {
-        using (var sha = SHA256.Create())
+        var form = new Form
         {
-            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(Path.GetFullPath(baseDir).TrimEnd('\\').ToLowerInvariant()));
-            var sb = new StringBuilder();
-            for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
-            return sb.ToString();
-        }
+            Text = "YB-Distill",
+            FormBorderStyle = FormBorderStyle.None,
+            StartPosition = FormStartPosition.CenterScreen,
+            Size = new Size(340, 112),
+            TopMost = true,
+            ShowInTaskbar = false,
+            BackColor = Color.White
+        };
+        var title = new Label
+        {
+            Text = "YB-Distill",
+            Font = new Font("Segoe UI", 13F, FontStyle.Bold),
+            Location = new Point(22, 20),
+            AutoSize = true
+        };
+        var sub = new Label
+        {
+            Text = "Starting local desktop workspace...",
+            Font = new Font("Segoe UI", 9F, FontStyle.Regular),
+            Location = new Point(22, 48),
+            AutoSize = true
+        };
+        var bar = new ProgressBar
+        {
+            Style = ProgressBarStyle.Marquee,
+            MarqueeAnimationSpeed = 24,
+            Location = new Point(22, 76),
+            Size = new Size(296, 14)
+        };
+        form.Controls.Add(title);
+        form.Controls.Add(sub);
+        form.Controls.Add(bar);
+        return form;
     }
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
-        string userDataDir = Path.Combine(baseDir, "user_data");
+        string userDataOverride = Environment.GetEnvironmentVariable("CF_USER_DATA_DIR");
+        string userDataDir = string.IsNullOrWhiteSpace(userDataOverride) ? Path.Combine(baseDir, "user_data") : Path.GetFullPath(userDataOverride);
         string logsDir = Path.Combine(userDataDir, "logs");
-        string instanceFile = Path.Combine(userDataDir, "tmp", "server_instance.json");
+        string tmpDir = Path.Combine(userDataDir, "tmp");
+        string instanceFile = Path.Combine(tmpDir, "server_instance.json");
+        string wakeKeyFile = Path.Combine(tmpDir, "instance_wake.key");
         LogPath = Path.Combine(logsDir, "launcher.log");
 
-        // 1. 压缩包临时目录拦截
+        bool headlessMode = IsHeadlessRequest(args);
+
+        // 1. Archive temp directory guard (ExitCode=2)
         if (ArchiveTempRegex.IsMatch(baseDir))
         {
             ShowGuide(
                 "检测到您正在压缩包临时目录内直接双击运行 YB-Distill。\n\n"
-                + "请先将压缩包完整解压到一个独立的普通文件夹（例如文档或数据盘目录），再双击 YB-Distill.exe 启动。",
+                + "请先将压缩包完整解压到一个独立的普通文件夹，再双击 YB-Distill.exe 启动。",
                 true
             );
             return 2;
         }
 
-        // 2. 写权限校验
+        // 2. Writability guard (ExitCode=2)
         try
         {
             Directory.CreateDirectory(logsDir);
+            Directory.CreateDirectory(tmpDir);
             string probe = Path.Combine(userDataDir, ".write_probe_" + Process.GetCurrentProcess().Id);
             File.WriteAllText(probe, "ok", Encoding.UTF8);
             File.Delete(probe);
         }
         catch (Exception ex)
         {
-            ShowGuide(
-                "当前目录没有写入权限，无法保存配置与知识库数据：\n" + baseDir
-                + "\n\n错误：" + ex.Message
-                + "\n请将整个 YB-Distill 文件夹移动到普通用户可写目录后再启动。",
-                true
-            );
+            ShowGuide("当前目录没有写入权限：" + userDataDir + "\n错误：" + ex.Message, true);
             return 2;
         }
 
-        // 3. 单实例防多开：已有实例在线则直接唤醒浏览器并退出
-        string existingUrl = ReadInstanceUrl(instanceFile);
-        if (!string.IsNullOrEmpty(existingUrl) && CheckHealth(existingUrl))
+        // 3. Headless pre-flight bypass: skip WebView2 check and launch server.py directly
+        string pyDir = Path.Combine(baseDir, "app", "python");
+        string pywExe = Path.Combine(pyDir, "pythonw.exe");
+        string pyConsoleExe = Path.Combine(pyDir, "python.exe");
+        if (headlessMode)
         {
-            Log("检测到已有运行中实例，直接唤醒控制台：" + existingUrl);
-            OpenConsoleUrl(existingUrl);
-            return 0;
+            if (!File.Exists(pyConsoleExe))
+            {
+                ShowGuide("缺少内置运行时：" + pyConsoleExe, true);
+                return 3;
+            }
+            var hPsi = new ProcessStartInfo
+            {
+                FileName = pyConsoleExe,
+                Arguments = "-B -m corpus_factory.server " + QuoteArgs(args),
+                WorkingDirectory = baseDir,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            hPsi.EnvironmentVariables["CF_USER_DATA_DIR"] = userDataDir;
+            hPsi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
+            hPsi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            try
+            {
+                using (var hp = Process.Start(hPsi))
+                {
+                    if (hp == null) return 4;
+                    hp.WaitForExit();
+                    return hp.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("headless launch failed: " + ex.Message);
+                return 4;
+            }
         }
 
-        bool createdNew = false;
-        string mutexName = "Local\\YBDistill_" + ComputeMutexSuffix(baseDir);
-        using (var mutex = new Mutex(true, mutexName, out createdNew))
+        // 4. WebView2 Runtime 4-segment version check >= 86.0.622.0 (ExitCode=10)
+        string wv2Ver;
+        if (!CheckWebView2Installed(out wv2Ver))
+        {
+            string msg = "未检测到可用的 Microsoft Edge WebView2 Runtime（需要 >= 86.0.622.0）。\n请安装后重新启动 YB-Distill。";
+            Log(msg);
+            ShowGuide(msg, true);
+            return 10;
+        }
+
+        // 5. Legacy / conflicting active instance check BEFORE launching or taking lock (ExitCode=11)
+        string instanceId = ComputeInstanceId(userDataDir);
+        if (File.Exists(instanceFile))
+        {
+            try
+            {
+                string rawInst = File.ReadAllText(instanceFile, Encoding.UTF8);
+                int instPid = JsonIntField(rawInst, "pid");
+                string instUrl = JsonField(rawInst, "url");
+                string instMode = JsonField(rawInst, "mode");
+                string instVer = JsonField(rawInst, "version");
+                if (IsInstanceProcessAlive(instPid))
+                {
+                    bool isV110Desktop = string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && !instVer.StartsWith("1.0.");
+                    if (isV110Desktop && !string.IsNullOrEmpty(instUrl) && TryActivateDesktop(instUrl, wakeKeyFile, instPid))
+                    {
+                        Log("唤醒运行中的桌面实例：" + instUrl);
+                        return 0;
+                    }
+                    string conflictMsg = "LEGACY_INSTANCE_ACTIVE: 检测到已有旧版或冲突实例在线 (PID=" + instPid + ", mode=" + instMode + ")，请先关闭后再启动。";
+                    Log(conflictMsg);
+                    ShowGuide(conflictMsg, true);
+                    return 11;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("读取实例文件提示：" + ex.Message);
+            }
+        }
+
+        bool createdNew;
+        using (var mutex = new Mutex(true, "Local\\YBDistill_" + instanceId, out createdNew))
         {
             if (!createdNew)
             {
-                // 等待正在启动的首实例写入健康地址
                 for (int i = 0; i < 40; i++)
                 {
-                    existingUrl = ReadInstanceUrl(instanceFile);
-                    if (!string.IsNullOrEmpty(existingUrl) && CheckHealth(existingUrl))
+                    if (File.Exists(instanceFile))
                     {
-                        Log("唤醒启动中实例：" + existingUrl);
-                        OpenConsoleUrl(existingUrl);
-                        return 0;
+                        string rawInst = File.ReadAllText(instanceFile, Encoding.UTF8);
+                        string instUrl = JsonField(rawInst, "url");
+                        string instMode = JsonField(rawInst, "mode");
+                        int instPid = JsonIntField(rawInst, "pid");
+                        if (string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && TryActivateDesktop(instUrl, wakeKeyFile, instPid))
+                        {
+                            Log("唤醒启动中桌面实例：" + instUrl);
+                            return 0;
+                        }
+                        if (!string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && IsInstanceProcessAlive(instPid))
+                        {
+                            return 11;
+                        }
                     }
                     Thread.Sleep(250);
                 }
+                return 11;
             }
 
-            string pyDir = Path.Combine(baseDir, "app", "python");
-            string pywExe = Path.Combine(pyDir, "pythonw.exe");
-            string pyExe = File.Exists(pywExe) ? pywExe : Path.Combine(pyDir, "python.exe");
-            if (!File.Exists(pyExe))
+            string targetPy = File.Exists(pywExe) ? pywExe : pyConsoleExe;
+            if (!File.Exists(targetPy))
             {
-                string msg = "缺少内置运行时：" + pyExe + "\n请确认已完整解压整个便携包，且未被杀毒软件误删文件。";
+                string msg = "缺少内置运行时：" + targetPy;
                 Log(msg);
                 ShowGuide(msg, true);
                 return 3;
             }
 
-            string appDir = Path.Combine(baseDir, "app");
-            string binDir = Path.Combine(appDir, "bin");
+            string binDir = Path.Combine(baseDir, "app", "bin");
             var psi = new ProcessStartInfo
             {
-                FileName = pyExe,
-                Arguments = "-m corpus_factory.server",
+                FileName = targetPy,
+                Arguments = "-B -m corpus_factory.desktop",
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = false,
-                RedirectStandardError = false
+                CreateNoWindow = true
             };
-            psi.EnvironmentVariables["CF_NO_BROWSER"] = "1";
             psi.EnvironmentVariables["CF_REDIRECT_STDIO_TO_LOG"] = "1";
             psi.EnvironmentVariables["CF_USER_DATA_DIR"] = userDataDir;
             psi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
             psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
-            string origPath = psi.EnvironmentVariables["PATH"] ?? "";
-            psi.EnvironmentVariables["PATH"] = binDir + ";" + origPath;
+            psi.EnvironmentVariables["PATH"] = binDir + ";" + (psi.EnvironmentVariables["PATH"] ?? "");
 
-            Log("正在拉起后台服务：" + pyExe + " -m corpus_factory.server");
+            Log("正在拉起桌面主进程：" + targetPy + " -B -m corpus_factory.desktop (wv2=" + wv2Ver + ")");
             Process proc;
             try
             {
-                proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                proc.Start();
+                proc = Process.Start(psi);
+                if (proc == null) return 4;
             }
             catch (Exception ex)
             {
-                string msg = "启动后台服务失败：" + ex.Message;
-                Log(msg);
-                ShowGuide(msg, true);
+                Log("启动桌面主进程失败：" + ex.Message);
+                ShowGuide("启动桌面主进程失败：" + ex.Message, true);
                 return 4;
             }
 
-            // 等待健康检查就绪（最长 25s）
-            for (int i = 0; i < 100; i++)
+            int exitResult = 6;
+            bool showSplash = Environment.GetEnvironmentVariable("CF_HEADLESS_LAUNCHER") != "1";
+            var sw = Stopwatch.StartNew();
+
+            if (!showSplash)
             {
-                if (proc.HasExited)
+                while (sw.Elapsed.TotalSeconds < 25.0)
                 {
-                    string msg = "后台服务异常提前退出（ExitCode=" + proc.ExitCode + "），请查看日志：\n" + LogPath;
-                    Log(msg);
-                    ShowGuide(msg, true);
-                    return 5;
+                    if (proc.HasExited)
+                    {
+                        exitResult = proc.ExitCode != 0 ? proc.ExitCode : 5;
+                        break;
+                    }
+                    if (File.Exists(instanceFile))
+                    {
+                        string raw = File.ReadAllText(instanceFile, Encoding.UTF8);
+                        string readyUrl = JsonField(raw, "url");
+                        bool winReady = JsonBoolField(raw, "window_ready");
+                        string hv;
+                        if (winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
+                        {
+                            exitResult = 0;
+                            break;
+                        }
+                    }
+                    Thread.Sleep(200);
                 }
-                string readyUrl = ReadInstanceUrl(instanceFile);
-                if (!string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl))
+                if (exitResult != 0)
                 {
-                    Log("后台服务就绪（pid=" + proc.Id + "）：" + readyUrl);
-                    OpenConsoleUrl(readyUrl);
-                    return 0;
+                    ShowGuide("桌面启动未就绪（ExitCode=" + exitResult + "），请查看日志：" + LogPath, true);
                 }
-                Thread.Sleep(250);
+                return exitResult;
             }
 
-            string timeoutMsg = "后台服务启动超时，请查看日志：" + LogPath;
-            Log(timeoutMsg);
-            ShowGuide(timeoutMsg, true);
-            return 6;
+            // Non-blocking 200ms WinForms Timer splash window (RFC G-6)
+            using (var splash = CreateSplashForm())
+            using (var timer = new System.Windows.Forms.Timer { Interval = 200 })
+            {
+                timer.Tick += (s, e) =>
+                {
+                    if (proc.HasExited)
+                    {
+                        exitResult = proc.ExitCode != 0 ? proc.ExitCode : 5;
+                        timer.Stop();
+                        splash.Close();
+                        return;
+                    }
+                    if (File.Exists(instanceFile))
+                    {
+                        try
+                        {
+                            string raw = File.ReadAllText(instanceFile, Encoding.UTF8);
+                            string readyUrl = JsonField(raw, "url");
+                            bool winReady = JsonBoolField(raw, "window_ready");
+                            string hv;
+                            if (winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
+                            {
+                                exitResult = 0;
+                                timer.Stop();
+                                splash.Close();
+                                return;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (sw.Elapsed.TotalSeconds >= 25.0)
+                    {
+                        exitResult = 6;
+                        timer.Stop();
+                        splash.Close();
+                    }
+                };
+                timer.Start();
+                Application.Run(splash);
+            }
+            if (exitResult != 0)
+            {
+                ShowGuide("桌面启动未就绪（ExitCode=" + exitResult + "），请查看日志：" + LogPath, true);
+            }
+            return exitResult;
         }
     }
 }
-'@ | Set-Content -LiteralPath $LauncherCs -Encoding UTF8
+// === LAUNCHER_CS_END ===
+'@
+    $LauncherTemplate.Replace("__ASM_VERSION__", $AsmVersion) | Set-Content -LiteralPath $LauncherCs -Encoding UTF8
 
     $LauncherOut = Join-Path $StageRoot "YB-Distill.exe"
-    & $CscExe /nologo /optimize+ /target:winexe /platform:x64 "/win32icon:$IconPath" "/out:$LauncherOut" /r:System.Windows.Forms.dll $LauncherCs
+    & $CscExe /nologo /optimize+ /target:winexe /platform:x64 "/win32icon:$IconPath" "/out:$LauncherOut" /r:System.Windows.Forms.dll /r:System.Drawing.dll $LauncherCs
     if ($LASTEXITCODE -ne 0) {
         throw "编译 YB-Distill.exe 启动器失败（ExitCode=$LASTEXITCODE）。"
     }
@@ -677,10 +1041,21 @@ if ($depMismatches.Count -gt 0) {
 $BinFfmpeg = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffmpeg.exe") -Label "app/bin/ffmpeg.exe" -ExpectedSha ([string]$BuildLock.ffmpeg_sha256)
 $BinFfprobe = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffprobe.exe") -Label "app/bin/ffprobe.exe" -ExpectedSha ([string]$BuildLock.ffprobe_sha256)
 $YtDlpVerStr = (& (Join-Path $BinOut "yt-dlp.exe") --version 2>&1 | Select-Object -First 1)
+
+# SQLite FTS5 compile-time availability probe on bundled Python (RFC slot 4)
+$Fts5Check = (& $BuiltPyExe -B -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(content)'); c.execute(\"INSERT INTO temp._fts5_probe VALUES ('yb distill')\"); print('FTS5_OK' if c.execute(\"SELECT count(*) FROM temp._fts5_probe WHERE temp._fts5_probe MATCH 'distill'\").fetchone()[0]==1 else 'FTS5_FAIL')" 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $Fts5Check -ne "FTS5_OK") {
+    throw "构建门禁失败：包内 Python SQLite FTS5 不可用（$Fts5Check）。"
+}
+
 $ManifestObj = [ordered]@{
     app_version = $Version
     lockfile_sha256 = $LockSha256
     python_version = $PyVerStr
+    webview2_min_version = [string]$BuildLock.webview2_min_version
+    desktop_bridge_sha256 = $BuildLock.desktop_bridge_sha256
+    fts5_enabled = $true
+    package_count = $lockedMap.Count
     ffmpeg_version = [string]$BinFfmpeg.VersionLine
     ffmpeg_sha256 = [string]$BinFfmpeg.Sha256
     ffmpeg_configuration = [string]$BinFfmpeg.ConfigLine

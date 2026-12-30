@@ -29,6 +29,13 @@ its own upstream license.
 | **python-docx** | Exporting Markdown + embedded images to `.docx` | MIT | https://python-docx.readthedocs.io/ |
 | **PyYAML** | YAML configuration, frontmatter, and watermark state persistence | MIT | https://pyyaml.org/ |
 | **psutil** | Cross-platform process-tree inspection and termination | BSD-3-Clause | https://github.com/giampaolo/psutil |
+| **pywebview** | Standalone Windows desktop shell hosting Microsoft Edge WebView2 (`6.1`) | BSD-3-Clause | https://pywebview.flowrl.com/ |
+| **pythonnet** | .NET Framework CLR interop bridge for WinForms & WebView2 (`3.2.1`) | MIT | https://pythonnet.github.io/ |
+| **clr_loader** | Low-level CLR runtime loader for pythonnet (`0.3.1`) | MIT | https://github.com/pythonnet/clr-loader |
+| **cffi** | Foreign function interface supporting clr_loader (`2.1.1`) | MIT-0 | https://cffi.readthedocs.io/ |
+| **pycparser** | C parser used by cffi (`3.12`) | BSD-3-Clause | https://github.com/eliben/pycparser |
+| **bottle** | Lightweight internal WSGI helper required by pywebview (`0.13.5`) | MIT | https://bottlepy.org/ |
+| **proxy_tools** | Proxy object helper required by pywebview (`0.1.0`) | MIT | https://github.com/jtushman/proxy_tools |
 
 ## Corresponding Source & Replacement Notice for FFmpeg
 

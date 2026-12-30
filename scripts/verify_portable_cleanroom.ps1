@@ -16,15 +16,20 @@
 [CmdletBinding()]
 param(
     [string]$ZipPath = "",
-    [string]$CleanRoomRoot = ""
+    [string]$CleanRoomRoot = "",
+    [string]$LegacyZipPath = "",
+    [switch]$HeadlessMode
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$InitContent = Get-Content -LiteralPath (Join-Path $RepoRoot "app\corpus_factory\__init__.py") -Raw -Encoding UTF8
+$mVer = [regex]::Match($InitContent, '__version__\s*=\s*"([^"]+)"')
+$AuthVersion = if ($mVer.Success) { $mVer.Groups[1].Value } else { "1.1.0" }
 if ([string]::IsNullOrWhiteSpace($ZipPath)) {
-    $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v1.0.2-win64-portable.zip"
+    $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v$AuthVersion-win64-portable.zip"
 }
 if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
     throw "未找到便携压缩包：$ZipPath"
@@ -86,12 +91,15 @@ function Stop-InstanceByFile([string]$InstanceFile) {
     } catch { }
 }
 
-function Run-LauncherClean([string]$ExePath, [string]$WorkDir, [switch]$CaptureErr) {
+function Run-LauncherClean([string]$ExePath, [string]$WorkDir, [switch]$CaptureErr, [string[]]$ExtraArgs = @()) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ExePath
     $psi.WorkingDirectory = $WorkDir
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    if ($ExtraArgs.Count -gt 0) {
+        $psi.Arguments = ($ExtraArgs -join " ")
+    }
     $psi.RedirectStandardOutput = [bool]$CaptureErr
     $psi.RedirectStandardError = [bool]$CaptureErr
     $psi.EnvironmentVariables["PATH"] = $MinimalPath
@@ -175,7 +183,11 @@ try {
     if ($diffs.Count -gt 0) {
         throw "净室实际 Python 依赖与 portable_build_lock.json 不一致：$($diffs -join '; ')"
     }
-    Write-Host "  PASS: BUILD_MANIFEST.json 与 portable_build_lock.json（FFmpeg/FFprobe 参数与哈希、49 个锁定包 1:1）核验通过"
+    $fts5Out = (& $pyCheckExe -B -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(content)'); c.execute(\"INSERT INTO temp._fts5_probe VALUES ('yb distill')\"); print('FTS5_OK' if c.execute(\"SELECT count(*) FROM temp._fts5_probe WHERE temp._fts5_probe MATCH 'distill'\").fetchone()[0]==1 else 'FTS5_FAIL')" 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $fts5Out -ne "FTS5_OK") {
+        throw "净室包内 Python SQLite FTS5 不可用：$fts5Out"
+    }
+    Write-Host "  PASS: BUILD_MANIFEST.json 与 portable_build_lock.json（FFmpeg/FFprobe 参数与哈希、$($lMap.Count) 个锁定包 1:1、SQLite FTS5）核验通过"
 
     Write-Host "[Gate 4] 2. 验证模拟压缩包临时目录拦截..."
     $FakeZipTemp = Join-Path $OwnedRunDir "Temp\7zO9999\YB-Distill"
@@ -187,10 +199,18 @@ try {
     }
     Write-Host "  PASS: 临时压缩包目录拦截（ExitCode=2）"
 
-    Write-Host "[Gate 4] 3. 空 PATH + 无 CUDA 冷启动 YB-Distill.exe..."
-    $startRes = Run-LauncherClean -ExePath $ExePath -WorkDir $AppRoot
+    Write-Host "[Gate 4] 3. 空 PATH + 无 CUDA 冷启动 YB-Distill.exe（双模式：默认桌面模式，-HeadlessMode 为无头模式）..."
+    $launchArgs = if ($HeadlessMode) { @("--headless-server", "--no-browser") } else { @() }
+    $startRes = Run-LauncherClean -ExePath $ExePath -WorkDir $AppRoot -ExtraArgs $launchArgs
     if ($startRes.ExitCode -ne 0) {
         throw "首次冷启动失败（ExitCode=$($startRes.ExitCode)）。"
+    }
+    if (-not $HeadlessMode) {
+        $deskInst = Get-Content -LiteralPath $InstanceFile -Raw | ConvertFrom-Json
+        if (-not [bool]$deskInst.window_ready) {
+            throw "桌面模式冷启动返回 0 但 window_ready 未置为 true！"
+        }
+        Write-Host "  PASS: 桌面模式独立窗口就绪 (window_ready=true)"
     }
 
     $inst1 = Get-Content -LiteralPath $InstanceFile -Raw | ConvertFrom-Json
@@ -334,6 +354,44 @@ db.upsert_work(w, status='completed', content_type='speech_standard', output_md_
         throw "升级覆盖 app/ 后 user_data 数据（含 SQLite 实体记录）不一致！"
     }
     Write-Host "  PASS: 覆盖替换 app/ 后重启，配置/赛道/SQLite实体记录/原片/知识库/断点 100% 完整保留"
+
+    # C26: 生成业务回退清单并核验 SQLite schema user_version == 2 与 41 列
+    $schemaOut = (& $pyEmbedded -B -c "import sqlite3, json; c=sqlite3.connect(r'$udPath\state.db'); uv=c.execute('PRAGMA user_version').fetchone()[0]; cols=len(c.execute('PRAGMA table_info(works)').fetchall()); print(json.dumps({'user_version': uv, 'works_cols': cols}))" | Out-String).Trim()
+    $schemaObj = $schemaOut | ConvertFrom-Json
+    if ([int]$schemaObj.user_version -ne 2 -or [int]$schemaObj.works_cols -ne 41) {
+        throw "C26 数据库 Schema 校验失败：$schemaOut"
+    }
+    $rollbackManifest = Join-Path $OwnedRunDir "rollback_inventory.json"
+    $invObj = [ordered]@{
+        generated_at_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        user_version = [int]$schemaObj.user_version
+        works_cols = [int]$schemaObj.works_cols
+        preserved_media_sha256 = $hMediaAfter
+        preserved_md_sha256 = $hMdAfter
+        preserved_ckpt_sha256 = $hCkptAfter
+    }
+    [System.IO.File]::WriteAllText($rollbackManifest, ($invObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "  PASS: C26 user_version=2, works=41 列, 业务回退清单已落盘"
+
+    if (-not [string]::IsNullOrWhiteSpace($LegacyZipPath) -and (Test-Path -LiteralPath $LegacyZipPath -PathType Leaf)) {
+        Write-Host "[Gate 4] 7. C26 真实旧版压缩包升级与旧版在线拦截校验..."
+        $legacyDir = Join-Path $OwnedRunDir "_legacy_upgrade"
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($LegacyZipPath, $legacyDir)
+        $legacyApp = Join-Path $legacyDir "YB-Distill"
+        $legacyInst = Join-Path $legacyApp "user_data\tmp\server_instance.json"
+        $legacyRes = Run-LauncherClean -ExePath (Join-Path $legacyApp "YB-Distill.exe") -WorkDir $legacyApp
+        if ($legacyRes.ExitCode -ne 0) { throw "旧版净室冷启动失败：$($legacyRes.ExitCode)" }
+        $newProbe = Join-Path $OwnedRunDir "_new_vs_legacy"
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $newProbe)
+        $env:CF_USER_DATA_DIR = Join-Path $legacyApp "user_data"
+        $conflictRes = Run-LauncherClean -ExePath (Join-Path $newProbe "YB-Distill\YB-Distill.exe") -WorkDir (Join-Path $newProbe "YB-Distill") -CaptureErr
+        Remove-Item Env:CF_USER_DATA_DIR -ErrorAction SilentlyContinue
+        if ($conflictRes.ExitCode -ne 11) {
+            throw "C26 旧版在线未被拦截（expected=11 actual=$($conflictRes.ExitCode)）"
+        }
+        Stop-InstanceByFile -InstanceFile $legacyInst
+        Write-Host "  PASS: C26 旧版存活拦截（ExitCode=11）验证通过"
+    }
 
     Write-Host "============================================================"
     Write-Host "GATE 4 CLEANROOM VERIFICATION: ALL PASS"

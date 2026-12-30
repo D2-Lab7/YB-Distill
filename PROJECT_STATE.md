@@ -99,4 +99,56 @@
   - `./app/corpus_factory/paths.py`：`DataDirFileLock`、`probe_legacy_active_instance()`（`LegacyInstanceActiveError`, `exit_code=11`）；
   - `./app/corpus_factory/security.py`：`bind_available_socket()`、`validate_same_origin(..., bound_port=...)`、`SessionTokenManager`、`assert_no_reparse_point()`。
 - **尚未触碰的 26 个 Slice 3B 文件**：`./app/corpus_factory/__init__.py`、`desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`、`server.py`、`./app/static/{index.html,app.js,i18n.js,styles.css}`、`requirements.txt`、`pyproject.toml`、`run_dev.bat`、`本地热测启动.bat`、`start_yb_distill.bat`、`./scripts/{build_portable.ps1,portable_build_lock.json,verify_portable_cleanroom.ps1}`、`README.md`、`README_EN.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`、`tests/test_v110_desktop_shell.py`、`tests/test_ui_playwright.py`（以及 `PROJECT_STATE.md` 后续终态刷新）。
-- **待 Stage 3B / Gate 4 补录项**：`C17`、`C24-B`（真实 C# 转发器 EOF 排空）、`C25`、`C26`（真实 `v1.0.2 -> v1.1.0` 升级与业务回退清单）、首次启动 WebView2 Profile 磁盘字节数与完整 Authenticode 报告。
+- **待 Stage 3B / Gate 4 补录项**：`C17`、`C24-B`、`C25`、`P2-08` 首启 WebView2 Profile 磁盘字节数与 11 个原生二进制完整 Authenticode 状态表已在下方 §5 实测补录；`C26` 真实 `v1.0.2 -> v1.1.0` 便携包升级净室验收待主理人解除打包冻结后执行。
+
+---
+
+## 5. `v1.1.0` Stage 3B（独立桌面壳、批次战报前端、构建/净室脚本）与 Stage 4 全量验收完成态
+
+### 5.1 交付摘要（严格 26 个 Slice 3B 文件 + 1 处旧锁断言 1 行同步，零打包 / 零外推）
+- **独立桌面程序壳（`pywebview==6.1` + WebView2）**：`./app/corpus_factory/__init__.py`（唯一版本号权威源 `1.1.0`）、`desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`、`server.py`、`requirements.txt`、`pyproject.toml`。
+  - `--headless-server` / `CF_HEADLESS_SERVER=1` 预检前分流兼容无头调试与 CI；
+  - 空白占位页初始化屏障（P2-06）：先以纯空白 HTML 建窗，待 `window.events.loaded` 后严格在 STA 线程解除默认 `NewWindowRequested` 并挂载唯一 `DesktopNavigationGuard`，随后签发单次 `<boot_ticket>`（`TTL=30s`）授权进入 `/_desktop_boot`；
+  - 两阶段关闭状态机（P0-03）：复用 WinForms STA `NotifyIcon`（硬截断 `<= 63` 字符），原子覆盖全部 6 类 `op_kind`，`DRAIN_BLOCKED` 超时不释锁、不删运行文件；关机前改用 autocommit 独立连接执行 `PRAGMA wal_checkpoint(TRUNCATE)`；
+  - 原生桥接对话框：`get_capabilities`、`get_session_token`、`pick_directory`、`pick_youtube_cookies_file`、先弹框后生成的 `save_export_file`、带重解析点校验的 `reveal_in_explorer`、`open_external_url` 与卡槽 3 `pick_local_media_files`。
+- **本地启动脚本（默认独立桌面窗口）**：`本地热测启动.bat`、`run_dev.bat`（支持 `--restart` 三要素 `app_id + instance_id + listening PID` 核验后空闲优雅停机，支持 `--headless-server`）、`start_yb_distill.bat`（支持 `--desktop` / `--headless-server`）。
+- **前端批次战报与失败补抓闭环**：`./app/static/index.html`（`?v=1.1.0`）、`app.js`、`i18n.js`、`styles.css`（`tokens.css` 严格 `0 diff`，零硬编码色号、零 Unicode Emoji、双语词典 100% 对称）。
+  - 对接 `/api/jobs/capture` 与 `/api/jobs/{job_id}` 异步轮询、5 项 KPI 批次战报摘要卡、条目明细与人话原因、暂停/继续/终止/归档/重建剩余项/补抓失败项；
+  - 「最近采集记录」状态筛选胶囊（`全部`/`可重试失败`/`已跳过受限`）、单条重试、专题级一键补抓失败项（含可选复查首映）、交付形态徽章；
+  - 顶栏 YouTube 三态健康度胶囊（`expired` / `required` 显示琥珀黄灯，不假绿灯）与顶部中断批次恢复横幅。
+- **构建/净室脚本与双语门面文档（仅落盘与静态/提取编译校验，未打包 `.zip`）**：`./scripts/portable_build_lock.json`（`schema_version: 2`，56 包）、`build_portable.ps1`（单一版本源校验、`FTS5` 必检、`proxy_tools` 离线校验、`yt_dlp_shim.cs` 全量排空至 EOF、`launcher.cs` WebView2 四段校验 + 旧版拦截 + 单实例唤醒/闪烁兜底 + 200ms 非阻塞启动提示窗）、`verify_portable_cleanroom.ps1`（双模式 + `FTS5` + `C26` 回退清单与可选旧包冲突拦截）；更新 `README.md`、`README_EN.md`（补齐 5 项专题硬约束）、`docs/ARCHITECTURE.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`。
+- **白名单外唯一 1 行外科修正登记**：`./tests/test_unit_codex_merged_r3_regressions.py:408` 将旧包锁断言 `assert len(lock_data["packages"]) == 49` 同步为 `56`（对应 RFC §4.4 锁包数量变更；Slice 3A 全部 26 个文件、`./app/static/tokens.css` 及其他全部旧测试文件严格 `0 diff`）。
+
+### 5.2 Stage 4 全量验证门禁实测结果
+
+| 门禁项 | 实测结果 |
+| --- | --- |
+| `node --check`（`i18n.js` / `app.js`） | `PASS`（ExitCode `0`） |
+| 设计令牌 / 零 Emoji / 禁词 / 双语词典对称 | **`7 passed in 0.58s`** |
+| `tests/test_v110_desktop_shell.py`（`C13` / `C14` 6 类任务+`DRAIN_BLOCKED` / `C17` 真实 `csc.exe` 启动器 / `C24-B` 真实 `csc.exe` >4.5MB EOF 排空 / `C25` 极小屏+63 字符托盘 / 50 条混合故障压测+暂停插队单条续跑+补抓 / 真实 `pywebview` WebView2 烟测 / PowerShell AST） | **`14 / 14 PASS`** |
+| `tests/test_ui_playwright.py`（Edge 真浏览器，含新版战报、筛选、失效黄灯、双语与零溢出） | **`PASS`**（`pageerror == 0`, `console.error == 0`, `http_500s == []`） |
+| 宿主机全量 `pytest -q` | **`347 passed in 136.58s (0:02:16)`**（ExitCode `0`） |
+| `git diff --check` | `PASS`（ExitCode `0`） |
+| `.pyc / .pyo` 字节码零污染检查 | 基线 `55` → 当前 `55`（净增 `0`） |
+| 残余后台进程 / `%TEMP%\yb_*` 目录 | `0` / `0` |
+| 发布冻结校验（`dist/*1.1.0*.zip`） | `0`（尚未构建 ZIP、未 `git push`、未操作 Release） |
+| 原自用参考仓隔离校验（`PROJECT_STATE.md LastWriteTime`） | `2026-12-28 19:14:41`（绝对未触碰） |
+
+### 5.3 `P2-08` 实测补录：首启 WebView2 Profile 体积与 11 个原生二进制签名表
+
+- **首次启动 WebView2 Profile 真实磁盘占用**（隔离沙盒 `test_real_pywebview_webview2_window_smoke_and_profile_bytes` 实测）：**`158 files, 8,277,099 bytes`（约 `7.89 MiB` / `8.28 MB`）**。
+- **11 个原生 `.dll/.pyd` 完整 `Get-AuthenticodeSignature` 与 SHA-256 核验表**（`corpus-factory-oss\.venv\Lib\site-packages` 实测）：
+
+| 相对路径（`site-packages/`） | 大小 (bytes) | Authenticode 状态 | 签名主体 | SHA-256 |
+| --- | ---: | --- | --- | --- |
+| `_cffi_backend.cp312-win_amd64.pyd` | `181,248` | `NotSigned` | `-` | `9af5e4f68a41f26b726f2e9424f9d58a4f5666189f6a48be95f406b257102aec` |
+| `clr_loader/ffi/dlls/amd64/ClrLoader.dll` | `10,752` | `NotSigned` | `-` | `07f62bcb1b70320f221ffb2cfc5ce6133815195f3e7cdb8d833222506188c2ac` |
+| `clr_loader/ffi/dlls/x86/ClrLoader.dll` | `10,752` | `NotSigned` | `-` | `3128381d133f4ff746add70100cfef713ce2d78f2b12c02ec24ec453c5dfab0d` |
+| `pythonnet/runtime/Python.Runtime.dll` | `451,584` | `NotSigned` | `-` | `2ebd4492e28442ef1f1af587afe5b3a090c2ebfa220758ded4f1450f2a27f13a` |
+| `webview/lib/Microsoft.Web.WebView2.Core.dll` | `603,712` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `cb8c852fcc4ef55d630b64d171dc11538bb25258041ed22cf31735982a2e09e3` |
+| `webview/lib/Microsoft.Web.WebView2.WinForms.dll` | `38,976` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `e62056bee28ab094071144b47371009a6fbc162f9aea184719f2e86ed515f7f8` |
+| `webview/lib/WebBrowserInterop.x64.dll` | `7,168` | `NotSigned` | `-` | `f6a646470f0e1058224a52e8e2e217501dca46939b30bfc9a5dd4dcdd43f088d` |
+| `webview/lib/WebBrowserInterop.x86.dll` | `7,168` | `NotSigned` | `-` | `4e527297fbea7c5a0419f3a6af307c2681787beb0bf0ef3fea849a7fd85a08dc` |
+| `webview/lib/runtimes/win-arm64/native/WebView2Loader.dll` | `139,840` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `277e84cd9474ef6302ff3bc91706ccac9bc709cd226de4dbd7dad28571b2bc05` |
+| `webview/lib/runtimes/win-x64/native/WebView2Loader.dll` | `165,960` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `271b57e3ec03c436a15d80cafeb9fd1618a43793233d8b05c9446f8de0a51be4` |
+| `webview/lib/runtimes/win-x86/native/WebView2Loader.dll` | `116,312` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `7f362fd98cc243ad620f2d0a4a6c223df80f960c4e19a2d9972f4af7938565cf` |

@@ -7,6 +7,27 @@ if "%REPO_ROOT:~-1%"=="\" set "REPO_ROOT=%REPO_ROOT:~0,-1%"
 set "USER_DATA_DIR=%REPO_ROOT%\user_data"
 set "APP_BIN_DIR=%REPO_ROOT%\app\bin"
 set "PY_EXE="
+set "MODE=desktop"
+set "DO_RESTART=0"
+set "PASS_ARGS="
+
+:parse_args
+if "%~1"=="" goto args_done
+if /I "%~1"=="--headless-server" (
+    set "MODE=headless"
+    set "PASS_ARGS=%PASS_ARGS% --headless-server"
+    shift
+    goto parse_args
+)
+if /I "%~1"=="--restart" (
+    set "DO_RESTART=1"
+    shift
+    goto parse_args
+)
+set "PASS_ARGS=%PASS_ARGS% %1"
+shift
+goto parse_args
+:args_done
 
 rem 1. Prefer local virtualenv, then bundled app\python, then usable system python
 if exist "%REPO_ROOT%\.venv\Scripts\python.exe" (
@@ -16,7 +37,7 @@ if exist "%REPO_ROOT%\.venv\Scripts\python.exe" (
 ) else (
     for /f "delims=" %%P in ('where python 2^>nul') do (
         if not defined PY_EXE (
-            "%%P" -c "import fastapi, uvicorn" >nul 2>nul
+            "%%P" -B -c "import fastapi, uvicorn" >nul 2>nul
             if not errorlevel 1 set "PY_EXE=%%P"
         )
     )
@@ -48,21 +69,34 @@ set "TMP=%USER_DATA_DIR%\tmp"
 if not exist "%USER_DATA_DIR%\tmp" mkdir "%USER_DATA_DIR%\tmp"
 if not exist "%USER_DATA_DIR%\cache\models" mkdir "%USER_DATA_DIR%\cache\models"
 
-rem 4. Smoothly restart 18765 ONLY when app_id + instance_id + listening PID all match; otherwise shift to 18766..18795
-set "TARGET_PORT=18765"
-for /f "usebackq delims=" %%R in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='SilentlyContinue'; $instFile='%USER_DATA_DIR%\tmp\server_instance.json'; $instPid=$null; $instId=''; if (Test-Path -LiteralPath $instFile) { try { $j = Get-Content -LiteralPath $instFile -Raw | ConvertFrom-Json; if ($j.pid) { $instPid = [int]$j.pid }; if ($j.instance_id) { $instId = [string]$j.instance_id } } catch {} }; $port=18765; $conns = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen; if ($conns) { $pids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique); $isYb=$false; $healthInstId=''; try { $h = Invoke-RestMethod -Uri 'http://127.0.0.1:18765/api/health' -TimeoutSec 2; if ($h.app_id -eq 'yb-distill' -and $h.instance_id) { $isYb=$true; $healthInstId=[string]$h.instance_id } } catch {}; $isVerifiedOwn = ($isYb -and $instId -and ($healthInstId -eq $instId) -and $instPid -and ($pids -contains $instPid)); if ($isVerifiedOwn) { & taskkill /PID $instPid /T /F >$null 2>$null; if (Test-Path -LiteralPath $instFile) { Remove-Item -LiteralPath $instFile -Force }; for ($i=0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen)) { break } }; Write-Output '18765' } else { $free=0; for ($p=18766; $p -le 18795; $p++) { if (-not (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $p -State Listen)) { $free=$p; break } }; if ($free -gt 0) { Write-Output $free } else { Write-Output '18765' } } } else { Write-Output '18765' }"`) do set "TARGET_PORT=%%R"
-
-set "CF_PORT=%TARGET_PORT%"
-cd /d "%REPO_ROOT%"
-if not "%TARGET_PORT%"=="18765" (
-    echo [YB-Distill] Port 18765 is occupied by another app. Leaving it untouched and using port %TARGET_PORT%.
+rem 4. Optional --restart: graceful idle-only shutdown after verifying app_id + instance_id + listening PID + wake token
+rem    Prefers port 18765 and steps upward across 18766..18794 on conflict via bind_available_socket
+if "%DO_RESTART%"=="1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $instFile='%USER_DATA_DIR%\tmp\server_instance.json'; $wakeFile='%USER_DATA_DIR%\tmp\instance_wake.key'; if (-not (Test-Path -LiteralPath $instFile)) { exit 0 }; $j = Get-Content -LiteralPath $instFile -Raw | ConvertFrom-Json; $instPid = [int]$j.pid; $instId = [string]$j.instance_id; $port = if ($j.port) { [int]$j.port } else { 18765 }; $url = ([string]$j.url).TrimEnd('/'); if (-not $url -or -not $instId) { exit 0 }; $conns = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort $port -State Listen -ErrorAction SilentlyContinue; $pids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique); try { $h = Invoke-RestMethod -Uri ($url + '/api/health') -TimeoutSec 2 } catch { exit 0 }; $healthInstId = [string]$h.instance_id; $isVerifiedOwn = ($h.app_id -eq 'yb-distill' -and $instId -and ($healthInstId -eq $instId) -and $instPid -and ($pids -contains $instPid)); if (-not $isVerifiedOwn) { exit 0 }; if ($j.mode -eq 'desktop' -and (Test-Path -LiteralPath $wakeFile)) { $wt = (Get-Content -LiteralPath $wakeFile -Raw).Trim(); try { $r = Invoke-RestMethod -Uri ($url + '/api/desktop/shutdown') -Method Post -Headers @{ 'X-YB-Wake-Token' = $wt } -TimeoutSec 5; if (-not $r.ok) { Write-Host '[YB-Distill] Active tasks are running; refusing to force-restart.'; exit 2 } } catch { Write-Host '[YB-Distill] Could not gracefully shut down running instance.'; exit 2 }; for ($i=0; $i -lt 50; $i++) { Start-Sleep -Milliseconds 200; if (-not (Get-Process -Id $instPid -ErrorAction SilentlyContinue)) { break } } } else { Write-Host '[YB-Distill] Headless or legacy instance detected; please stop it manually first.'; exit 2 }"
+    if errorlevel 2 (
+        pause
+        exit /b 2
+    )
 )
+
+cd /d "%REPO_ROOT%"
+if "%MODE%"=="headless" (
+    echo [YB-Distill] Starting headless server mode...
+    "%PY_EXE%" -B -m corpus_factory.server %PASS_ARGS%
+    if errorlevel 1 (
+        echo [ERROR] YB-Distill headless server exited with code %ERRORLEVEL%.
+        pause
+        exit /b %ERRORLEVEL%
+    )
+    exit /b 0
+)
+
 echo [YB-Distill] Python: %PY_EXE%
 echo [YB-Distill] User Data: %USER_DATA_DIR%
-echo [YB-Distill] Launching http://127.0.0.1:%CF_PORT% ...
-"%PY_EXE%" -B -m corpus_factory.server %*
+echo [YB-Distill] Launching standalone desktop window...
+"%PY_EXE%" -B -m corpus_factory.desktop %PASS_ARGS%
 if errorlevel 1 (
-    echo [ERROR] YB-Distill exited with code %ERRORLEVEL%.
+    echo [ERROR] YB-Distill desktop shell exited with code %ERRORLEVEL%.
     pause
     exit /b %ERRORLEVEL%
 )

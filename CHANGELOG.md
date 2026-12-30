@@ -2,6 +2,18 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.1.0] - 2026-12-30
+
+### 独立桌面程序化与工业级批量容错引擎重构
+- **独立 Windows 桌面窗口（`pywebview==6.1` + WebView2）**：新增 `desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`。启动默认拉起独立桌面程序窗口（不再打开系统浏览器标签页），启用 Per-Monitor V2 DPI 感知、`AppUserModelID` 任务栏独立归组与元宝图标；支持 `--headless-server` / `CF_HEADLESS_SERVER=1` 预检前分流兼容命令行与自动化测试。
+- **空白占位页初始化屏障与端口级会话令牌（P2-05 / P2-06）**：先以空白本地 HTML 建窗，待 `CoreWebView2` 就绪后在 STA 线程解除默认 `NewWindowRequested` 并挂载唯一 `DesktopNavigationGuard`（仅放行本地同源端口，外部 `http/https` 单次交系统默认浏览器，拦截 `file:/javascript:/data:` 等），再签发一次性 `<boot_ticket>`（TTL=30s）授权导航；写请求强制 `Host` 端口校验 + 内存级 `X-YB-Session-Token`。
+- **两阶段关闭状态机、系统托盘与 `DRAIN_BLOCKED` 守卫（P0-03）**：复用 WinForms STA `NotifyIcon`（文案硬截断 `<= 63` 字符）。关闭窗口时通过 `ActiveWorkRegistry.try_begin_shutdown_if_idle()` 原子覆盖全部 6 类在途作业（采集/单条/补下/单条蒸馏/批量蒸馏/融合），运行态弹中英三选一；超时未排空进入 `DRAIN_BLOCKED`，严禁提前释放锁或删除运行文件。
+- **原生桥接对话框**：实现 `pick_directory`、`pick_youtube_cookies_file`、`save_export_file`（先弹 `SaveFileDialog`，取消零开销；确认后后台生成并 `.tmp -> fsync -> os.replace` 原子落盘）、带全链路重解析点校验的 `reveal_in_explorer`、`open_external_url` 以及扩展卡槽 `pick_local_media_files`。
+- **异步两层批量采集引擎与原子数据层（Stage 3A）**：升级 SQLite `user_version = 2`（`works` 41 列 + `capture_jobs` + `capture_job_items` + `publish_journal` 全产物原子发布日志）；四分支原子迁移与提交后恢复隔离；Win32 挂起态 Job Object 进程树强杀与句柄未关前权威归零；四级错误分类与 YouTube 三态凭证健康解耦（bot 验证不污染 `cookie_health`）；启动 4 步崩溃自愈与旧 `suspended_task.json` 无损重建。
+- **批次战报与失败补抓闭环（Stage 3B UI）**：新增 5 项 KPI 批次战报摘要卡、条目明细展开与人话原因说明、暂停/继续/终止/归档/重建剩余项操作、状态筛选胶囊（全部 / 可重试失败 / 已跳过受限）、单条重试与专题级一键补抓失败项（含复查首映选项），以及明确的交付形态标签；顶栏 YouTube 状态胶囊联动真实三态健康度。
+- **构建与净室脚本升级**：版本号收口至 `app/corpus_factory/__init__.py::__version__` 单一权威源；锁定依赖从 49 升至 56 包并新增 `SQLite FTS5` 必检；C# `YB-Distill.exe` 启动器实装 WebView2 四段版本校验（`ExitCode=10`）、旧版存活拦截（`ExitCode=11`）、单实例唤醒与 200ms Timer 非阻塞启动提示窗；`yt_dlp_shim.cs` 移除 3s 盲退改为完整排空至 EOF。
+- **双语门面文档补齐**：`README.md` 与 `README_EN.md` 补齐全部 5 项专题硬约束（含「防迎合式脑补」与「`[YYYY-MM]` 时效年份锚定」）。
+
 ## [1.0.2] - 2026-12-30
 
 ### 紧急修复与稳定性加固

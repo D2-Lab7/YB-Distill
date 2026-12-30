@@ -1,0 +1,756 @@
+"""Stage 4 desktop shell verification: C13, C14, C17 (real csc.exe), C24-B (real EOF drain), C25, 50-item stress."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+import uvicorn
+
+from corpus_factory import APP_ID, __version__
+from corpus_factory.desktop import (
+    DesktopNavigationGuard,
+    WebView2ProfileLock,
+    evaluate_navigation_url,
+    parse_version_quad,
+)
+from corpus_factory.desktop_bridge import DesktopBridge, validate_external_url
+from corpus_factory.desktop_tray import CloseState, DesktopCloseCoordinator, truncate_tray_text
+from corpus_factory.engine.job_engine import ActiveWorkRegistry, CaptureJobEngine, _now
+from corpus_factory.models import SubtitleSegment, WorkMetadata
+from corpus_factory.paths import build_runtime_paths
+from corpus_factory.proc_guard import ProcessTreeManager, Win32SuspendedProcess
+from corpus_factory.web import create_app
+from corpus_factory.window_state import (
+    COORD_UNIT,
+    MonitorWorkArea,
+    SCHEMA_VERSION,
+    WindowStateStore,
+    compute_safe_window_rect,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CSC_EXE = Path(os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "") / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+
+
+def _extract_cs_block(ps1_path: Path, begin_marker: str, end_marker: str, asm_version: str = "1.1.0.0") -> str:
+    text = ps1_path.read_text(encoding="utf-8")
+    m = re.search(rf"{re.escape(begin_marker)}.*?{re.escape(end_marker)}", text, flags=re.S)
+    assert m is not None, f"Marker {begin_marker}..{end_marker} not found in {ps1_path}"
+    return m.group(0).replace("__ASM_VERSION__", asm_version)
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_version_authority_lockfile_and_ps_ast() -> None:
+    assert __version__ == "1.1.0"
+    pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{__version__}"' in pyproj
+    lock = json.loads((REPO_ROOT / "scripts" / "portable_build_lock.json").read_text(encoding="utf-8"))
+    assert lock["app_version"] == "1.1.0"
+    assert len(lock["packages"]) == 56
+    assert lock["packages"]["pywebview"] == "6.1"
+    assert lock["packages"]["pythonnet"] == "3.2.1"
+    assert lock["packages"]["clr_loader"] == "0.3.1"
+
+    # PowerShell AST parse check on both build and cleanroom scripts (NO zip build!)
+    ps_script = (
+        "$errs = @(); "
+        "foreach ($p in @('scripts/build_portable.ps1','scripts/verify_portable_cleanroom.ps1')) { "
+        "$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $p), [ref]$t, [ref]$e); "
+        "if ($e) { foreach ($x in $e) { $errs += ('{0}:{1}:{2}' -f $p, $x.Extent.StartLineNumber, $x.Message) } } }; "
+        "if ($errs.Count -gt 0) { Write-Error ($errs -join '; '); exit 1 }; Write-Output 'PS_AST_OK'"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0 and "PS_AST_OK" in proc.stdout, f"PS AST failed: {proc.stdout}\n{proc.stderr}"
+
+
+def test_c13_port_session_auth_guard_reparse_and_cancel_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CF_NO_OS_OPEN", "1")
+    port = _pick_free_port()
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    app = create_app(runtime_paths=paths, require_session_token=True, bound_port=port)
+    mgr = app.state.session_token_manager
+
+    # Seed a markdown note for export tests
+    lib_dir = app.state.config_store.get_corpus_library_dir()
+    note_rel = "coding_ai/_singles/raw/sample.md"
+    note_path = lib_dir / note_rel
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text("# Sample\n\nContent 123\n", encoding="utf-8")
+
+    # Serve real uvicorn socket for strict Host/Origin/Cookie testing
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(cfg)
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    for _ in range(50):
+        if server.started:
+            break
+        time.sleep(0.05)
+    assert server.started
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+        with httpx.Client(trust_env=False, timeout=5.0, follow_redirects=False) as client:
+            # 1. GET / without Cookie returns waiting placeholder page, not business data
+            r_wait = client.get(f"{base}/")
+            assert r_wait.status_code == 200
+            assert "正在等待桌面授权" in r_wait.text
+
+            # 2. Invalid boot ticket rejected
+            assert client.get(f"{base}/_desktop_boot?ticket=bad").status_code == 403
+
+            # 3. Valid single-use boot ticket exchanges Cookie once; reuse fails
+            ticket = mgr.issue_boot_ticket()
+            r_boot = client.get(f"{base}/_desktop_boot?ticket={ticket}")
+            assert r_boot.status_code == 302
+            assert "no-store" in r_boot.headers.get("cache-control", "")
+            assert "yb_session=" in r_boot.headers.get("set-cookie", "")
+            assert client.get(f"{base}/_desktop_boot?ticket={ticket}").status_code == 403
+
+            # 4. Read-only GET / API with Cookie succeeds (image/asset exception)
+            assert client.get(f"{base}/api/items").status_code == 200
+
+            # 5. Mutating POST with Cookie ONLY (missing X-YB-Session-Token) -> 401
+            r_no_tok = client.post(f"{base}/api/domains", json={"label": "Blocked", "slug": "blocked_x"})
+            assert r_no_tok.status_code == 401
+
+            # 6. Wrong Origin port -> 403
+            r_bad_origin = client.post(
+                f"{base}/api/domains",
+                json={"label": "Blocked", "slug": "blocked_y"},
+                headers={
+                    "Origin": f"http://127.0.0.1:{port + 1}",
+                    "X-YB-Session-Token": mgr.session_token,
+                },
+            )
+            assert r_bad_origin.status_code == 403
+
+            # 7. Wrong Host port -> 403
+            r_bad_host = client.get(
+                f"{base}/api/items",
+                headers={"Host": f"127.0.0.1:{port + 1}", "X-YB-Session-Token": mgr.session_token},
+            )
+            assert r_bad_host.status_code == 403
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+
+    # Navigation guard: allow same-origin, single-open external http/https, reject file:/javascript:/data:
+    opened_urls: list[str] = []
+    guard = DesktopNavigationGuard(bound_port=port, open_external_fn=opened_urls.append)
+    assert guard.handle_navigation_url(f"http://127.0.0.1:{port}/") is True
+    assert guard.handle_navigation_url("https://example.com/a") is False
+    assert guard.handle_navigation_url("https://example.com/a") is False  # deduped single open
+    assert opened_urls == ["https://example.com/a"]
+    for bad_url in ("file:///etc/hosts", "javascript:alert(1)", "data:text/html,hi", "http://127.0.0.1:9999/"):
+        assert guard.handle_navigation_url(bad_url) is False
+        assert evaluate_navigation_url(bad_url, port, allow_blank=False)[0] == "block"
+    assert opened_urls == ["https://example.com/a"]
+
+    # DesktopBridge: SaveFileDialog cancel creates zero files; confirm writes atomically + allowlist reveal
+    export_calls = {"count": 0}
+    target_md = tmp_path / "exports" / "pack.md"
+    target_md.parent.mkdir(parents=True, exist_ok=True)
+    bridge_cancel = DesktopBridge(
+        app=app,
+        bound_port=port,
+        get_current_url_fn=lambda: f"http://127.0.0.1:{port}/",
+        dialog_handlers={"save_file": lambda *_: ""},
+    )
+    res_cancel = bridge_cancel.save_export_file("agent_pack", {"scope": "doc", "doc": note_rel})
+    assert res_cancel["ok"] is True and res_cancel["cancelled"] is True
+    assert not target_md.exists()
+
+    bridge_save = DesktopBridge(
+        app=app,
+        bound_port=port,
+        get_current_url_fn=lambda: f"http://127.0.0.1:{port}/",
+        dialog_handlers={"save_file": lambda *_: str(target_md)},
+    )
+    res_save = bridge_save.save_export_file("agent_pack", {"scope": "doc", "doc": note_rel})
+    assert res_save["ok"] is True and res_save["cancelled"] is False
+    assert target_md.is_file() and target_md.stat().st_size > 0
+    rev = bridge_save.reveal_in_explorer("allowlist", res_save["allowlist_id"])
+    assert rev["ok"] is True and rev["opened"] is False
+    assert Path(rev["path"]) == target_md.resolve()
+
+    # Wrong origin blocks bridge session token
+    evil_bridge = DesktopBridge(
+        app=app,
+        bound_port=port,
+        get_current_url_fn=lambda: "https://evil.example/",
+    )
+    assert evil_bridge.get_session_token() == ""
+    assert evil_bridge.get_capabilities()["code"] == "ORIGIN_BLOCKED"
+
+    # Reparse point (Windows directory junction) rejected by reveal_in_explorer
+    real_ext = tmp_path / "outside_dir"
+    real_ext.mkdir()
+    (real_ext / "secret.txt").write_text("x", encoding="utf-8")
+    junction = lib_dir / "bad_junction"
+    mkj = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(real_ext)], capture_output=True)
+    if mkj.returncode == 0:
+        try:
+            rj = bridge_save.reveal_in_explorer("corpus_library", "bad_junction/secret.txt")
+            assert rj["ok"] is False and rj["code"] == "REPARSE_POINT_BLOCKED"
+        finally:
+            subprocess.run(["cmd", "/c", "rmdir", str(junction)], capture_output=True)
+
+    # Window state off-screen reset
+    mon = MonitorWorkArea(0, 0, 1920, 1080, dpi_scale=1.0, device_name="MON1", is_primary=True)
+    saved_off = {
+        "schema_version": SCHEMA_VERSION,
+        "coord_unit": COORD_UNIT,
+        "x": 9000,
+        "y": 9000,
+        "width": 1200,
+        "height": 800,
+        "dpi_scale": 1.0,
+        "monitor_device": "GONE",
+    }
+    rect = compute_safe_window_rect(saved_off, [mon])
+    assert rect["reset_reason"] == "offscreen_or_low_overlap"
+    assert 0 <= rect["x"] < 1920 and 0 <= rect["y"] < 1080
+    store = WindowStateStore(tmp_path / "window_state.json")
+    assert store.save(rect, minimized=True) is False
+    assert not store.path.exists()
+    assert store.save(rect, maximized=True, restore_bounds={"x": 100, "y": 80, "width": 1200, "height": 760}) is True
+    loaded = store.load()
+    assert loaded is not None and loaded["width"] == 1200 and loaded["maximized"] is True
+
+    # External URL validator
+    with pytest.raises(ValueError):
+        validate_external_url("http://127.0.0.1:8080/")
+    assert validate_external_url("https://github.com/D2-Lab7/YB-Distill").startswith("https://")
+
+
+@pytest.mark.parametrize(
+    "op_kind",
+    ["capture_job", "single_capture", "redownload_media", "distill_single", "distill_batched", "distill_fusion"],
+)
+def test_c14_two_phase_close_protects_all_six_op_kinds(op_kind: str, tmp_path: Path) -> None:
+    reg = ActiveWorkRegistry()
+    ev = threading.Event()
+    assert reg.try_register(f"op_{op_kind}", op_kind, "coding_ai", ev) is True
+    prompted: list[dict] = []
+    finalized = threading.Event()
+
+    def _prompt(ops, lang, on_choice):
+        prompted.extend(ops)
+        on_choice("stop_and_exit")
+
+    coord = DesktopCloseCoordinator(
+        active_work_registry=reg,
+        prompt_close_choice_fn=_prompt,
+        finalize_sta_close_fn=finalized.set,
+        drain_timeout_sec=2.0,
+        shutdown_budget_sec=3.0,
+    )
+    # First closing always returns False
+    assert coord.handle_closing_event() is False
+    assert len(prompted) == 1 and prompted[0]["op_kind"] == op_kind
+    assert ev.is_set()
+    # Simulate cooperative completion
+    reg.unregister(f"op_{op_kind}")
+    assert finalized.wait(timeout=3.0)
+    assert coord.state == CloseState.READY_TO_DESTROY
+    assert coord.can_release_process_locks() is True
+    assert coord.handle_closing_event() is True
+
+
+def test_c14_drain_blocked_never_releases_locks_and_profile_lock(tmp_path: Path) -> None:
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    paths.ensure_dirs()
+    paths.instance_file_path.write_text(json.dumps({"pid": os.getpid(), "mode": "desktop"}), encoding="utf-8")
+    paths.wake_key_path.write_text("wake_secret", encoding="utf-8")
+
+    reg = ActiveWorkRegistry()
+    assert reg.try_register("stuck_op", "distill_fusion", "coding_ai", threading.Event()) is True
+    blocked_evt = threading.Event()
+    coord = DesktopCloseCoordinator(
+        active_work_registry=reg,
+        paths=paths,
+        prompt_close_choice_fn=lambda _ops, _lang, cb: cb("stop_and_exit"),
+        prompt_drain_blocked_fn=lambda _ops, _pids, _lang, _cb: blocked_evt.set(),
+        drain_timeout_sec=0.25,
+        shutdown_budget_sec=0.5,
+    )
+    assert coord.handle_closing_event() is False
+    assert blocked_evt.wait(timeout=3.0)
+    assert coord.state == CloseState.DRAIN_BLOCKED
+    assert coord.can_release_process_locks() is False
+    assert paths.instance_file_path.is_file()
+    assert paths.wake_key_path.is_file()
+
+    # Profile lock conflict & reopen retention
+    wv_dir = paths.profile_dir / "webview2"
+    sentinel = wv_dir / "Default" / "keep.txt"
+    sentinel.parent.mkdir(parents=True, exist_ok=True)
+    sentinel.write_text("persist", encoding="utf-8")
+    lk1 = WebView2ProfileLock(wv_dir)
+    lk1.acquire()
+    lk2 = WebView2ProfileLock(wv_dir)
+    with pytest.raises(OSError):
+        lk2.acquire()
+    lk1.release()
+    lk2.acquire()
+    lk2.release()
+    assert sentinel.read_text(encoding="utf-8") == "persist"
+
+
+def test_c17_real_csharp_launcher_exit_codes_and_wakeup(tmp_path: Path) -> None:
+    assert CSC_EXE.is_file(), f"Missing csc.exe at {CSC_EXE}"
+    cs_src = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === LAUNCHER_CS_BEGIN ===",
+        "// === LAUNCHER_CS_END ===",
+    )
+    cs_file = tmp_path / "launcher.cs"
+    exe_file = tmp_path / "YB-Distill.exe"
+    cs_file.write_text(cs_src, encoding="utf-8")
+    comp = subprocess.run(
+        [
+            str(CSC_EXE),
+            "/nologo",
+            "/optimize+",
+            "/target:winexe",
+            "/platform:x64",
+            f"/out:{exe_file}",
+            "/r:System.Windows.Forms.dll",
+            "/r:System.Drawing.dll",
+            str(cs_file),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert comp.returncode == 0, f"csc launcher compile failed: {comp.stdout}\n{comp.stderr}"
+
+    base_env = {**os.environ, "CF_HEADLESS_LAUNCHER": "1", "CF_NO_BROWSER": "1"}
+
+    # 1. Temp archive path -> ExitCode=2
+    fake_zip_dir = tmp_path / "Temp" / "7zTest123" / "YB-Distill"
+    fake_zip_dir.mkdir(parents=True)
+    zip_exe = fake_zip_dir / "YB-Distill.exe"
+    zip_exe.write_bytes(exe_file.read_bytes())
+    r2 = subprocess.run([str(zip_exe)], cwd=str(fake_zip_dir), env=base_env, capture_output=True, timeout=15)
+    assert r2.returncode == 2
+
+    # 2. Missing WebView2 -> ExitCode=10
+    r10 = subprocess.run(
+        [str(exe_file)],
+        cwd=str(tmp_path),
+        env={**base_env, "CF_FORCE_WEBVIEW2_MISSING": "1", "CF_USER_DATA_DIR": str(tmp_path / "ud10")},
+        capture_output=True,
+        timeout=15,
+    )
+    assert r10.returncode == 10
+
+    # 3. --headless-server bypasses WebView2 check (fails with ExitCode=3 missing python.exe, NOT 10)
+    r_hl = subprocess.run(
+        [str(exe_file), "--headless-server"],
+        cwd=str(tmp_path),
+        env={**base_env, "CF_FORCE_WEBVIEW2_MISSING": "1", "CF_USER_DATA_DIR": str(tmp_path / "ud_hl")},
+        capture_output=True,
+        timeout=15,
+    )
+    assert r_hl.returncode == 3
+
+    # 4. Alive legacy v1.0.2 instance -> ExitCode=11
+    ud_leg = tmp_path / "ud_legacy"
+    (ud_leg / "tmp").mkdir(parents=True)
+    (ud_leg / "tmp" / "server_instance.json").write_text(
+        json.dumps({"app_id": APP_ID, "version": "1.0.2", "mode": "headless", "pid": os.getpid(), "url": "http://127.0.0.1:1"}),
+        encoding="utf-8",
+    )
+    r11_leg = subprocess.run(
+        [str(exe_file)],
+        cwd=str(tmp_path),
+        env={**base_env, "CF_USER_DATA_DIR": str(ud_leg)},
+        capture_output=True,
+        timeout=15,
+    )
+    assert r11_leg.returncode == 11
+
+    # 5. Alive v1.1.0 headless instance vs desktop launch -> ExitCode=11
+    ud_hl_conf = tmp_path / "ud_headless_conflict"
+    (ud_hl_conf / "tmp").mkdir(parents=True)
+    (ud_hl_conf / "tmp" / "server_instance.json").write_text(
+        json.dumps({"app_id": APP_ID, "version": "1.1.0", "mode": "headless", "pid": os.getpid(), "url": "http://127.0.0.1:1"}),
+        encoding="utf-8",
+    )
+    r11_hl = subprocess.run(
+        [str(exe_file)],
+        cwd=str(tmp_path),
+        env={**base_env, "CF_USER_DATA_DIR": str(ud_hl_conf)},
+        capture_output=True,
+        timeout=15,
+    )
+    assert r11_hl.returncode == 11
+
+    # 6. Alive v1.1.0 desktop instance -> wake POST /api/desktop/activate with X-YB-Wake-Token -> ExitCode=0
+    ud_wake = tmp_path / "ud_wake"
+    wake_paths = build_runtime_paths(user_data_dir=ud_wake)
+    wake_paths.ensure_dirs()
+    activated = threading.Event()
+    port = _pick_free_port()
+    app = create_app(
+        runtime_paths=wake_paths,
+        require_session_token=True,
+        bound_port=port,
+        desktop_hooks={"activate": lambda: (activated.set(), {"ok": True})[1]},
+    )
+    wake_paths.wake_key_path.write_text(app.state.session_token_manager.wake_token, encoding="utf-8")
+    wake_paths.instance_file_path.write_text(
+        json.dumps({
+            "app_id": APP_ID,
+            "version": "1.1.0",
+            "instance_id": wake_paths.instance_id,
+            "mode": "desktop",
+            "pid": os.getpid(),
+            "port": port,
+            "url": f"http://127.0.0.1:{port}",
+            "server_ready": True,
+            "window_ready": True,
+        }),
+        encoding="utf-8",
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    for _ in range(50):
+        if server.started:
+            break
+        time.sleep(0.05)
+    try:
+        r_wake = subprocess.run(
+            [str(exe_file)],
+            cwd=str(tmp_path),
+            env={**base_env, "CF_USER_DATA_DIR": str(ud_wake)},
+            capture_output=True,
+            timeout=15,
+        )
+        assert r_wake.returncode == 0
+        assert activated.wait(timeout=2.0)
+    finally:
+        server.should_exit = True
+        th.join(timeout=5)
+
+
+def test_c24b_real_yt_dlp_shim_drains_over_4mb_stdout_eof(tmp_path: Path) -> None:
+    assert CSC_EXE.is_file()
+    cs_src = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === YT_DLP_SHIM_CS_BEGIN ===",
+        "// === YT_DLP_SHIM_CS_END ===",
+    )
+    cs_file = tmp_path / "yt_dlp_shim.cs"
+    shim_exe = tmp_path / "yt-dlp.exe"
+    cs_file.write_text(cs_src, encoding="utf-8")
+    comp = subprocess.run(
+        [str(CSC_EXE), "/nologo", "/optimize+", "/target:exe", "/platform:x64", f"/out:{shim_exe}", str(cs_file)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert comp.returncode == 0, f"csc shim compile failed: {comp.stdout}\n{comp.stderr}"
+
+    producer = tmp_path / "big_producer.py"
+    payload_bytes = 4 * 1024 * 1024 + 512 * 1024
+    producer.write_text(
+        "import json, sys\n"
+        f"data = {{'blob': 'A' * {payload_bytes}, 'tail': 'EOF_SENTINEL'}}\n"
+        "sys.stdout.write(json.dumps(data))\n"
+        "sys.stdout.flush()\n"
+        "sys.stderr.write('diag-warn\\n')\n"
+        "sys.stderr.flush()\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [str(shim_exe), str(producer)],
+        env={**os.environ, "CF_YTDLP_SHIM_PYTHON": sys.executable},
+        capture_output=True,
+        timeout=30,
+    )
+    assert res.returncode == 0
+    assert len(res.stdout) > 4 * 1024 * 1024
+    parsed = json.loads(res.stdout.decode("utf-8"))
+    assert parsed["tail"] == "EOF_SENTINEL" and len(parsed["blob"]) == payload_bytes
+    assert b"diag-warn" in res.stderr
+
+
+def test_c25_tiny_screen_clamp_and_tray_63_chars() -> None:
+    tiny = MonitorWorkArea(0, 0, 600, 400, dpi_scale=1.0, device_name="RDP_TINY", is_primary=True)
+    rect = compute_safe_window_rect(None, [tiny])
+    assert rect["eff_min_w"] <= tiny.width and rect["eff_min_h"] <= tiny.height
+    assert rect["eff_min_w"] <= rect["width"] <= tiny.width
+    assert rect["eff_min_h"] <= rect["height"] <= tiny.height
+    assert parse_version_quad("86.0.622.0") == (86, 0, 622, 0)
+    assert parse_version_quad("bad") is None
+
+    long_text = "YB-Distill · " + "超长状态提示" * 20
+    clamped = truncate_tray_text(long_text)
+    assert len(clamped) <= 63
+    # Real .NET NotifyIcon.Text assignment check
+    import clr  # type: ignore
+
+    clr.AddReference("System.Windows.Forms")
+    import System.Windows.Forms as WinForms  # type: ignore
+
+    ni = WinForms.NotifyIcon()
+    try:
+        ni.Text = clamped
+        assert len(ni.Text) <= 63
+    finally:
+        ni.Dispose()
+
+
+def test_50_item_mixed_fault_batch_stress_and_pause_resume(tmp_path: Path) -> None:
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    app = create_app(runtime_paths=paths)
+    engine: CaptureJobEngine = app.state.job_engine
+    db = app.state.db
+    lib_dir = engine.library
+    (lib_dir / "coding_ai").mkdir(parents=True, exist_ok=True)
+
+    # Build 50 mixed items:
+    # 0..34: subtitle_direct success (35)
+    # 35..38: YT_MEMBERS_ONLY skip (4)
+    # 39..41: YT_AGE_RESTRICTED skip (3)
+    # 42..43: YT_PREMIERE_UPCOMING skip (2)
+    # 44..45: hang subprocess killed -> PROC_HARD_TIMEOUT retryable (2)
+    # 46..49: transient timeout initially -> retried via retry_failed to success (4)
+    total = 50
+    works = [
+        WorkMetadata(
+            platform="youtube",
+            item_id=f"vid_{i:03d}",
+            domain="coding_ai",
+            creator_slug="stress_creator",
+            work_type="video",
+            canonical_url=f"https://www.youtube.com/watch?v=stress{i:05d}",
+            title=f"Stress Video {i}",
+            subtitles=[SubtitleSegment(0.0, 2.0, "hello")],
+        )
+        for i in range(total)
+    ]
+    job = engine.create_job(
+        job_id="stress_50",
+        job_kind="creator_harvest",
+        target_kind="creator",
+        platform="youtube",
+        domain="coding_ai",
+        target_url="https://www.youtube.com/@stress_creator/videos",
+        creator_slug="stress_creator",
+        options={"auto_consume": True},
+        items=works,
+    )
+    pm = ProcessTreeManager()
+    retried_mode = {"on": False}
+    paused_once = {"done": False}
+    seen_calls = {"n": 0}
+
+    def processor(row, token):
+        token.check()
+        idx = int(row["item_id"].split("_")[1])
+        is_stress = token.job_id == "stress_50"
+        if is_stress:
+            seen_calls["n"] += 1
+        # Pause mid-batch once, verify single capture slot is unblocked, then resume
+        if is_stress and not paused_once["done"] and seen_calls["n"] == 10:
+            paused_once["done"] = True
+            engine.pause("stress_50")
+            token.check()
+        if is_stress and not retried_mode["on"]:
+            if 35 <= idx <= 38:
+                raise RuntimeError("Join this channel to get access to members-only content")
+            if 39 <= idx <= 41:
+                raise RuntimeError("Sign in to confirm your age (age-restricted)")
+            if 42 <= idx <= 43:
+                raise RuntimeError("Premiere will begin in 3 hours")
+            if idx in (44, 45):
+                # Real Win32 suspended child killed on timeout
+                proc = pm.spawn_suspended([sys.executable, "-c", "import time; time.sleep(30)"])
+                res = proc.stop(stop_deadline=time.monotonic() + 3.0)
+                pm.unregister(proc)
+                assert res.stopped and not res.still_alive
+                raise RuntimeError("hard timeout killed hung child")
+            if 46 <= idx <= 49:
+                raise RuntimeError("NET_TIMEOUT: connection timed out")
+
+        work = WorkMetadata(
+            platform="youtube",
+            item_id=row["item_id"],
+            domain="coding_ai",
+            creator_slug=row["creator_slug"],
+            harvest_scope=row["harvest_scope"],
+            work_type="video",
+            canonical_url=row["canonical_url"],
+            title=row["title"],
+        )
+        folder = "_singles" if row["harvest_scope"] == "single" else row["creator_slug"]
+        md_rel = f"coding_ai/{folder}/raw/{row['item_id']}.md"
+        md_path = lib_dir / md_rel
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = lib_dir / "coding_ai" / f".staged.{row['item_id']}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        staged_md = stage_dir / f"{row['item_id']}.md"
+        staged_md.write_text(f"---\nwork_uid: {row['work_uid']}\n---\n# {row['title']}\n", encoding="utf-8")
+        return {
+            "work": work,
+            "work_fields": {
+                "output_md_path": md_rel,
+                "content_type": "speech_standard",
+                "subtitle_source": "youtube_auto",
+                "delivery_mode": "subtitle_direct",
+            },
+            "artifacts": [{"kind": "raw_markdown", "target_path": md_path, "staged_path": staged_md}],
+            "journal_id": f"j_{row['item_id']}_{int(retried_mode['on'])}",
+        }
+
+    # First pass hits pause mid-batch
+    j_paused = engine.run_job("stress_50", processor=processor)
+    assert j_paused["status"] == "paused_user", f"unexpected status={j_paused['status']} err={j_paused.get('error_code')} {j_paused.get('error_summary')}"
+    # While paused, execute an intervening single_capture job to verify preemption & slot release
+    single_work = WorkMetadata(
+        platform="youtube",
+        item_id="preempt_001",
+        domain="coding_ai",
+        creator_slug="_singles",
+        work_type="video",
+        canonical_url="https://www.youtube.com/watch?v=preempt0001",
+        title="Preempt Single",
+        harvest_scope="single",
+    )
+    preempt_job = engine.create_job(
+        job_id="preempt_single_1",
+        job_kind="single_capture",
+        target_kind="single",
+        platform="youtube",
+        domain="coding_ai",
+        target_url=single_work.canonical_url,
+        creator_slug="_singles",
+        options={"auto_consume": True},
+        items=[single_work],
+    )
+    j_single = engine.run_job(preempt_job["job_id"], processor=processor)
+    assert j_single["status"] == "completed" and j_single["succeeded_count"] == 1
+    # While paused, YouTube auth cookie health must stay untouched (not expired)
+    assert app.state.youtube_auth_store.snapshot()["cookie_health"] != "expired"
+
+    # Resume and finish first pass (note: 44..49 trigger circuit breaker on 3rd consecutive failure)
+    engine.resume("stress_50")
+    j_cb = engine.run_job("stress_50", processor=processor)
+    assert j_cb["status"] == "paused_circuit_breaker", f"got={j_cb['status']} err={j_cb.get('error_code')} {j_cb.get('error_summary')}"
+    engine.resume("stress_50")
+    j_end = engine.run_job("stress_50", processor=processor)
+    assert j_end["status"] == "completed_with_issues"
+    assert j_end["total_discovered"] == 50
+    assert j_end["succeeded_count"] == 35
+    assert j_end["skipped_permanent_count"] == 9
+    assert j_end["failed_retryable_count"] == 6
+    assert (
+        j_end["succeeded_count"]
+        + j_end["skipped_existing_count"]
+        + j_end["skipped_permanent_count"]
+        + j_end["failed_retryable_count"]
+        + j_end["failed_fatal_count"]
+        + j_end["cancelled_count"]
+        + j_end["pending_count"]
+        + j_end["running_count"]
+        + j_end["paused_auth_count"]
+        + j_end["interrupted_count"]
+        + j_end["skipped_unselected_count"]
+        == 50
+    )
+
+    # One-click retry_failed recovers all 6 retryable items cleanly
+    retried_mode["on"] = True
+    child = engine.retry_failed("stress_50")
+    j_retry = engine.run_job(child["job_id"], processor=processor)
+    assert j_retry["status"] == "completed"
+    assert j_retry["succeeded_count"] == 6
+    assert pm.active_pids() == []
+    assert app.state.youtube_auth_store.snapshot()["cookie_health"] != "expired"
+
+
+def test_real_pywebview_webview2_window_smoke_and_profile_bytes(tmp_path: Path) -> None:
+    """Launch real pywebview WebView2 window in isolated tmp user_data, measure profile size, exit cleanly."""
+    ud_dir = tmp_path / "wv2_smoke_ud"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT / "app"),
+        "CF_USER_DATA_DIR": str(ud_dir),
+        "CF_HEADLESS_LAUNCHER": "1",
+        "CF_NO_OS_OPEN": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-m", "corpus_factory.desktop"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    inst_file = ud_dir / "tmp" / "server_instance.json"
+    wake_file = ud_dir / "tmp" / "instance_wake.key"
+    try:
+        deadline = time.monotonic() + 25.0
+        ready_info = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise AssertionError(
+                    f"desktop exited early: rc={proc.returncode} stdout={out.decode('utf-8','replace')[-500:]} stderr={err.decode('utf-8','replace')[-800:]}"
+                )
+            if inst_file.is_file():
+                info = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+                if info.get("window_ready") is True:
+                    ready_info = info
+                    break
+            time.sleep(0.2)
+        assert ready_info is not None, "window_ready did not become True within 25s"
+
+        url = ready_info["url"].rstrip("/")
+        wake_tok = wake_file.read_text(encoding="utf-8").strip()
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            assert client.get(f"{url}/api/health").json()["version"] == "1.1.0"
+            r_sd = client.post(f"{url}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wake_tok})
+            assert r_sd.status_code == 200 and r_sd.json()["ok"] is True
+
+        rc = proc.wait(timeout=15.0)
+        assert rc == 0, f"desktop exited with {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+
+    wv2_dir = ud_dir / ".local_profile" / "webview2"
+    assert wv2_dir.is_dir()
+    files = [p for p in wv2_dir.rglob("*") if p.is_file()]
+    total_bytes = sum(p.stat().st_size for p in files)
+    assert len(files) > 0 and total_bytes > 0
+    print(f"\n[P2-08] WebView2 first-launch profile: {len(files)} files, {total_bytes} bytes")

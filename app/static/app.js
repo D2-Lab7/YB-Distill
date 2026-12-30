@@ -31,7 +31,20 @@
     _lastLlmTest: null,
     _lastVlmTest: null,
     _lastYtTest: null,
+    isDesktop: false,
+    desktopCaps: null,
+    activeJobId: "",
+    activeJob: null,
+    activeJobItems: [],
+    jobPollTimer: null,
+    jobDetailFilter: "all",
+    jobDetailExpanded: false,
+    itemStatusFilter: "all",
+    interruptedJobs: [],
   };
+
+  // In-memory only session token for desktop mode (never persisted to localStorage)
+  let desktopSessionToken = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -104,6 +117,10 @@
     updateYoutubeCapsuleUi(state._lastYtAuth || { has_cookies: false, cookies_count: 0, updated_at: "" });
     if (state._lastHardware) renderGpuChip(state._lastHardware);
     if (state._lastTask) renderTaskProgressFromRuntime(state._lastTask);
+    if (state.activeJob) renderJobReport(state.activeJob);
+    if (state.interruptedJobs && state.interruptedJobs.length > 0 && $("recoveryAlertText")) {
+      $("recoveryAlertText").textContent = t("recovery.interrupted_banner", { n: state.interruptedJobs.length });
+    }
     if (state.currentSuspendedTask) updateSuspendedBanner(state.currentSuspendedTask);
     if (state.currentDoc) {
       $("readerTitle").textContent = state.currentDoc.name;
@@ -154,10 +171,95 @@
     return String((err && err.message) || err || "");
   }
 
+  async function initDesktopBridge() {
+    const hasWv = Boolean(window.pywebview || (window.chrome && window.chrome.webview));
+    if (!hasWv) return;
+    if (!(window.pywebview && window.pywebview.api)) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 4000);
+        window.addEventListener("pywebviewready", () => {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+    }
+    if (!(window.pywebview && window.pywebview.api)) return;
+    try {
+      const api = window.pywebview.api;
+      const caps = await api.get_capabilities();
+      if (caps && caps.desktop) {
+        state.isDesktop = true;
+        state.desktopCaps = caps;
+        const tok = await api.get_session_token();
+        if (tok) desktopSessionToken = String(tok);
+        document.querySelectorAll(".desktop-only").forEach((el) => el.classList.remove("hidden"));
+      }
+    } catch (_) {}
+  }
+
+  function showToastWithReveal(msg, allowlistId) {
+    const el = $("toast");
+    el.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    el.appendChild(span);
+    if (state.isDesktop && allowlistId && window.pywebview && window.pywebview.api) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action-btn";
+      btn.textContent = t("desktop.reveal_folder");
+      btn.addEventListener("click", () => {
+        window.pywebview.api.reveal_in_explorer("allowlist", allowlistId).catch(() => {});
+      });
+      el.appendChild(btn);
+    }
+    el.className = "toast";
+    el.classList.remove("hidden");
+    clearTimeout(showToast._timer);
+    showToast._timer = setTimeout(() => el.classList.add("hidden"), 7000);
+  }
+
+  function formatErrorReason(errCode, fallbackMsg = "") {
+    if (errCode) {
+      const key = `err.${errCode}`;
+      const dict = (window.YB_I18N && window.YB_I18N[state.lang]) || {};
+      if (dict[key]) return t(key);
+    }
+    return String(fallbackMsg || errCode || "");
+  }
+
+  function formatDeliveryBadge(item) {
+    const st = String((item && item.status) || "");
+    if (st === "skipped_permanent") {
+      return { text: t("delivery.skipped_permanent"), cls: "delivery-badge warn" };
+    }
+    if (st === "failed_retryable" || st === "failed_fatal" || st === "failed") {
+      return { text: t("delivery.failed_retryable"), cls: "delivery-badge danger" };
+    }
+    const mode = String((item && item.delivery_mode) || "");
+    if (mode === "media_retained" || (item && item.media_exists)) {
+      return { text: t("delivery.media_retained"), cls: "delivery-badge ok" };
+    }
+    if (mode === "subtitle_direct") {
+      return { text: t("delivery.subtitle_direct"), cls: "delivery-badge ok" };
+    }
+    if (mode === "image_carousel_only" || mode === "visual_frames_only") {
+      return { text: t(`delivery.${mode}`), cls: "delivery-badge" };
+    }
+    if (mode === "whisper_text_only") {
+      return { text: t("delivery.whisper_text_only"), cls: "delivery-badge" };
+    }
+    return { text: t("delivery.legacy_unknown"), cls: "delivery-badge" };
+  }
+
   async function apiFetch(url, options = {}) {
     const opts = { ...options };
+    opts.headers = { ...(opts.headers || {}) };
+    if (desktopSessionToken) {
+      opts.headers["X-YB-Session-Token"] = desktopSessionToken;
+    }
     if (opts.body && typeof opts.body !== "string" && !(opts.body instanceof FormData)) {
-      opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+      opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
     const resp = await fetch(url, opts);
@@ -169,6 +271,13 @@
         payload = j;
         detail = j.error || j.message || detail;
       } catch (_) {}
+      if (resp.status === 503 && payload && payload.code === "DB_RECOVERY_REQUIRED") {
+        const rb = $("recoveryAlertBanner");
+        if (rb) {
+          $("recoveryAlertText").textContent = t("recovery.db_recovery_required");
+          rb.classList.remove("hidden");
+        }
+      }
       const err = new Error(detail);
       err.status = resp.status;
       err.payload = payload;
@@ -481,6 +590,27 @@
     const cDot = $("ytCookiesDot");
     const cTxt = $("ytCookiesStatusText");
     const clearBtn = $("btnClearYtCookies");
+    const health = String((data && data.cookie_health) || "unknown");
+    const verify = String((data && data.platform_verification_state) || "clear");
+
+    if (health === "expired") {
+      cap.classList.remove("is-ok");
+      dot.className = "status-dot dot-warn";
+      txt.textContent = t("topbar.youtube_warn_expired");
+      if (cDot) cDot.className = "status-dot dot-warn";
+      if (cTxt) cTxt.textContent = t("modal.yt_cookies_expired");
+      if (clearBtn) clearBtn.disabled = !(data && data.has_cookies);
+      return;
+    }
+    if (verify === "required") {
+      cap.classList.remove("is-ok");
+      dot.className = "status-dot dot-warn";
+      txt.textContent = t("topbar.youtube_warn_verify");
+      if (cDot) cDot.className = "status-dot dot-warn";
+      if (cTxt) cTxt.textContent = t("modal.yt_verify_required");
+      if (clearBtn) clearBtn.disabled = !(data && data.has_cookies);
+      return;
+    }
     if (data && data.has_cookies) {
       cap.classList.add("is-ok");
       dot.className = "status-dot dot-ok";
@@ -921,10 +1051,208 @@
     }
   }
 
+  const TERMINAL_JOB_STATUSES = new Set(["completed", "completed_with_issues", "failed_fatal", "cancelled"]);
+
+  function renderJobReport(job, items = null) {
+    const card = $("batchReportCard");
+    if (!card || !job) return;
+    state.activeJobId = job.job_id;
+    state.activeJob = job;
+    if (Array.isArray(items)) state.activeJobItems = items;
+    card.classList.remove("hidden");
+    $("creatorProgressBox").classList.remove("hidden");
+
+    const st = String(job.status || "queued");
+    const badge = $("batchReportStatusBadge");
+    badge.textContent = t(`batch.status_${st}`);
+    badge.className = st === "completed"
+      ? "badge ok"
+      : (st === "failed_fatal" || st === "paused_circuit_breaker" ? "badge danger" : "badge pending");
+
+    const tot = Number(job.total_discovered || 0);
+    const okN = Number(job.succeeded_count || 0);
+    const skipEx = Number(job.skipped_existing_count || 0);
+    const skipPerm = Number(job.skipped_permanent_count || 0);
+    const failRet = Number(job.failed_retryable_count || 0);
+    const done = okN + skipEx + skipPerm + failRet + Number(job.failed_fatal_count || 0) + Number(job.cancelled_count || 0);
+
+    $("kpiTotalDiscovered").textContent = String(tot);
+    $("kpiSucceeded").textContent = String(okN);
+    $("kpiSkippedExisting").textContent = String(skipEx);
+    $("kpiSkippedPermanent").textContent = String(skipPerm);
+    $("kpiFailedRetryable").textContent = String(failRet);
+
+    if (st === "discovering" || st === "queued") {
+      $("creatorProgressStats").textContent = `${tot}`;
+      $("creatorProgressFill").style.width = tot > 0 ? "25%" : "10%";
+      $("creatorProgressDetail").textContent = t("batch.progress_discovering", {
+        tot,
+        ins: Number(job.page_inserted_count || 0),
+        dup: Number(job.page_duplicate_count || 0),
+      });
+    } else {
+      const pct = tot > 0 ? Math.min(100, Math.round((done / tot) * 100)) : (TERMINAL_JOB_STATUSES.has(st) ? 100 : 15);
+      $("creatorProgressStats").textContent = `${done} / ${tot}`;
+      $("creatorProgressFill").style.width = `${pct}%`;
+      $("creatorProgressDetail").textContent = t("batch.progress_running", {
+        done,
+        tot,
+        ok: okN,
+        skip: skipEx + skipPerm,
+        fail: failRet + Number(job.failed_fatal_count || 0),
+      });
+    }
+
+    const active = !TERMINAL_JOB_STATUSES.has(st);
+    $("btnJobPause").classList.toggle("hidden", !(st === "running" || st === "discovering" || st === "queued"));
+    $("btnJobResume").classList.toggle("hidden", !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(st));
+    $("btnJobCancel").classList.toggle("hidden", !active);
+    $("btnJobArchive").classList.toggle("hidden", active || Boolean(job.archived));
+    $("btnJobRetryFailed").classList.toggle("hidden", active || failRet <= 0);
+    $("btnJobRebuildRemaining").classList.toggle("hidden", !["failed_fatal", "completed_with_issues"].includes(st));
+
+    const alertBar = $("batchAlertBanner");
+    const alertTxt = $("batchAlertText");
+    if (st === "paused_circuit_breaker") {
+      alertTxt.textContent = t("batch.alert_cb");
+      alertBar.classList.remove("hidden");
+    } else if (st === "paused_auth") {
+      alertTxt.textContent = t("batch.alert_auth");
+      alertBar.classList.remove("hidden");
+    } else if (st === "interrupted") {
+      alertTxt.textContent = t("batch.alert_interrupted");
+      alertBar.classList.remove("hidden");
+    } else if (st === "failed_fatal") {
+      alertTxt.textContent = t("batch.alert_fatal");
+      alertBar.classList.remove("hidden");
+    } else {
+      alertBar.classList.add("hidden");
+    }
+
+    const toggleBtn = $("btnBatchToggleDetail");
+    if (toggleBtn) {
+      toggleBtn.textContent = state.jobDetailExpanded ? t("batch.btn_collapse_detail") : t("batch.btn_expand_detail");
+    }
+    if (state.jobDetailExpanded) renderBatchItemsDetail();
+  }
+
+  function renderBatchItemsDetail() {
+    const panel = $("batchItemsDetailPanel");
+    const tbody = $("batchItemsTableBody");
+    const toggleBtn = $("btnBatchToggleDetail");
+    if (!panel || !tbody) return;
+    panel.classList.toggle("hidden", !state.jobDetailExpanded);
+    if (toggleBtn) {
+      toggleBtn.textContent = state.jobDetailExpanded ? t("batch.btn_collapse_detail") : t("batch.btn_expand_detail");
+    }
+    if (!state.jobDetailExpanded) return;
+    const filt = state.jobDetailFilter || "all";
+    const rows = (state.activeJobItems || []).filter((r) => filt === "all" || r.status === filt);
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-row">${escapeHtml(t("batch.empty_detail"))}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map((r) => {
+      const dbadge = formatDeliveryBadge(r);
+      const reason = formatErrorReason(r.error_code, r.error_message);
+      const canRetry = ["failed_retryable", "failed_fatal", "interrupted"].includes(r.status);
+      return `
+        <tr>
+          <td>${escapeHtml(r.title || r.item_id)}</td>
+          <td><span class="badge">${escapeHtml(t(`batch.item_${r.status}`))}</span></td>
+          <td><span class="${dbadge.cls}">${escapeHtml(dbadge.text)}</span></td>
+          <td class="muted">${escapeHtml(reason || "-")}</td>
+          <td>${canRetry ? `<button class="btn btn-secondary btn-sm" data-batch-retry-uid="${escapeHtml(r.work_uid)}" type="button">${escapeHtml(t("capture.action_retry"))}</button>` : "-"}</td>
+        </tr>
+      `;
+    }).join("");
+    tbody.querySelectorAll("[data-batch-retry-uid]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = btn.getAttribute("data-batch-retry-uid");
+        await triggerRetrySingleItem(uid);
+      });
+    });
+  }
+
+  function stopJobPolling() {
+    if (state.jobPollTimer) {
+      clearTimeout(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+  }
+
+  async function pollJobStatus(jobId) {
+    stopJobPolling();
+    if (!jobId) return;
+    try {
+      const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}?limit=200`)).json();
+      const job = data.job;
+      renderJobReport(job, data.items || []);
+      if (job && !TERMINAL_JOB_STATUSES.has(job.status) && !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
+        state.jobPollTimer = setTimeout(() => pollJobStatus(jobId), 1000);
+      } else {
+        await loadItems();
+        await loadDistillOverview();
+        if (job && job.status === "completed") {
+          $("creatorHarvestStatus").textContent = t("capture.harvest_done", { n: job.succeeded_count || 0 });
+        } else if (job && ["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
+          $("creatorHarvestStatus").textContent = t("capture.harvest_paused", { msg: t(`batch.status_${job.status}`) });
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function triggerRetrySingleItem(workUid) {
+    if (!workUid) return;
+    try {
+      const resp = await apiFetch(`/api/items/${encodeURIComponent(workUid)}/retry`, { method: "POST" });
+      const data = await resp.json();
+      showToast(t("batch.item_retry_started"));
+      if (data.job && data.job.job_id) {
+        setCapturePane("creator");
+        renderJobReport(data.job, []);
+        pollJobStatus(data.job.job_id);
+      }
+    } catch (err) {
+      showToast(formatErr(err), true);
+    }
+  }
+
+  async function loadRecentJobsForBanner() {
+    try {
+      const intData = await (await apiFetch("/api/jobs?status=interrupted&include_archived=false&limit=10")).json();
+      state.interruptedJobs = intData.jobs || [];
+      const banner = $("recoveryAlertBanner");
+      if (banner && state.interruptedJobs.length > 0) {
+        $("recoveryAlertText").textContent = t("recovery.interrupted_banner", { n: state.interruptedJobs.length });
+        banner.classList.remove("hidden");
+      }
+      if (!state.activeJobId) {
+        const allData = await (await apiFetch("/api/jobs?include_archived=false&limit=5")).json();
+        const jobs = allData.jobs || [];
+        if (jobs.length > 0) {
+          const latest = jobs[0];
+          const detail = await (await apiFetch(`/api/jobs/${encodeURIComponent(latest.job_id)}?limit=200`)).json();
+          renderJobReport(detail.job, detail.items || []);
+        }
+      }
+    } catch (_) {}
+  }
+
   async function loadItems() {
     const data = await (await apiFetch("/api/items")).json();
     const tbody = $("itemsTableBody");
-    const items = data.items || [];
+    const allItems = data.items || [];
+    const filt = state.itemStatusFilter || "all";
+    const items = allItems.filter((it) => {
+      if (filt === "failed_retryable") {
+        return ["failed_retryable", "failed_fatal", "failed"].includes(it.status);
+      }
+      if (filt === "skipped_permanent") {
+        return it.status === "skipped_permanent";
+      }
+      return true;
+    });
     if (!items.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-row">${escapeHtml(t("capture.empty_items"))}</td></tr>`;
       return;
@@ -934,15 +1262,18 @@
       const cName = t(`ctype.${it.content_type || "speech_standard"}`);
       const domName = domainLabelBySlug(it.domain);
       const hasMd = Boolean(it.output_md_path);
+      const dbadge = formatDeliveryBadge(it);
+      const isFailed = ["failed_retryable", "failed_fatal", "failed"].includes(it.status);
       return `
         <tr>
-          <td><strong>${escapeHtml(it.title || it.item_id)}</strong></td>
+          <td><strong>${escapeHtml(it.title || it.item_id)}</strong>${it.error_code ? `<div class="muted">${escapeHtml(formatErrorReason(it.error_code, it.error_message))}</div>` : ""}</td>
           <td><span class="badge">${escapeHtml(domName)}</span></td>
           <td>${escapeHtml(pName)}</td>
           <td><span class="badge pending">${escapeHtml(cName)}</span></td>
-          <td>${it.media_exists ? `<span class="badge ok">${escapeHtml(t("capture.media_saved"))}</span>` : `<span class="badge">${escapeHtml(t("capture.media_text_only"))}</span>`}</td>
+          <td><span class="${dbadge.cls}">${escapeHtml(dbadge.text)}</span></td>
           <td>
             <div class="row-actions">
+              ${isFailed ? `<button class="btn btn-primary btn-sm" data-retry-uid="${escapeHtml(it.work_uid)}" type="button">${escapeHtml(t("capture.action_retry"))}</button>` : ""}
               <button class="btn btn-secondary btn-sm" data-redownload="${escapeHtml(it.item_id)}" data-work-uid="${escapeHtml(it.work_uid)}" data-has-media="${it.media_exists ? "1" : "0"}" type="button">
                 ${escapeHtml(it.media_exists ? t("capture.action_open_media") : t("capture.action_redownload"))}
               </button>
@@ -957,6 +1288,12 @@
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll("[data-retry-uid]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await triggerRetrySingleItem(btn.getAttribute("data-retry-uid"));
+      });
+    });
 
     tbody.querySelectorAll("[data-redownload]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -1649,7 +1986,24 @@
         btn.disabled = false;
       }
     });
-    $("btnUploadYtCookies").addEventListener("click", () => $("ytCookiesFileInput").click());
+    $("btnUploadYtCookies").addEventListener("click", async () => {
+      if (state.isDesktop && window.pywebview && window.pywebview.api) {
+        try {
+          const res = await window.pywebview.api.pick_youtube_cookies_file();
+          if (res && res.cancelled) return;
+          if (!res || res.ok === false) {
+            showToast((res && res.error) || "Import failed", true);
+            return;
+          }
+          await refreshYoutubeAuthStatus();
+          showToast(t("desktop.cookies_imported", { count: res.cookies_count || 0 }));
+        } catch (err) {
+          showToast(formatErr(err), true);
+        }
+        return;
+      }
+      $("ytCookiesFileInput").click();
+    });
     $("ytCookiesFileInput").addEventListener("change", async () => {
       const file = $("ytCookiesFileInput").files && $("ytCookiesFileInput").files[0];
       if (!file) return;
@@ -1967,44 +2321,199 @@
       }
     });
 
-    // Capture creator batch
+    // Capture creator batch (v1.1.0 async two-layer job engine)
     $("btnHarvestCreator").addEventListener("click", async () => {
       const maxVal = $("creatorMaxItems").value.trim();
+      const targetUrl = $("creatorUrlInput").value.trim();
+      if (!targetUrl) {
+        showToast(t("capture.creator_url_placeholder"), true);
+        return;
+      }
       $("creatorHarvestStatus").textContent = t("capture.harvest_scanning");
       $("creatorProgressBox").classList.remove("hidden");
-      startTaskPolling();
+      const reqId = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
       try {
-        const resp = await apiFetch("/api/creators/harvest", {
+        const resp = await apiFetch("/api/jobs/capture", {
           method: "POST",
           body: {
-            url: $("creatorUrlInput").value.trim(),
+            target_url: targetUrl,
             domain: $("activeDomainSelect").value,
             creator_name: $("creatorNameInput").value.trim(),
             since_date: $("creatorSinceDate").value.trim(),
             max_items: maxVal ? parseInt(maxVal, 10) : null,
             force_full_rescan: $("chkCreatorForceRescan").checked,
             visual_demo: $("chkCreatorVisualDemo").checked,
+            client_request_id: reqId,
           },
         });
         const res = await resp.json();
-        if (resp.status === 202 || res.status === "waiting_verification") {
-          $("creatorHarvestStatus").textContent = t("capture.harvest_paused", { msg: res.message || "" });
-          showToast(res.message || t("capture.banner_verify"), true);
-        } else {
-          $("creatorHarvestStatus").textContent = t("capture.harvest_done", { n: res.processed_count || 0 });
-          $("creatorProgressFill").style.width = "100%";
-          showToast(t("capture.harvest_done", { n: res.processed_count || 0 }));
+        if (res.job && res.job.job_id) {
+          renderJobReport(res.job, []);
+          pollJobStatus(res.job.job_id);
         }
-        await loadItems();
-        await loadDistillOverview();
       } catch (err) {
         const msg = formatErr(err);
         $("creatorHarvestStatus").textContent = t("capture.harvest_failed", { msg });
         showToast(msg, true);
-      } finally {
-        stopTaskPolling();
-        $("creatorWhisperDlAlert").classList.add("hidden");
-        await refreshStatus().catch(() => {});
+      }
+    });
+
+    // Batch report controls
+    $("btnJobPause").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/pause`, { method: "POST" })).json();
+        renderJobReport(data.job);
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnJobResume").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/resume`, { method: "POST" })).json();
+        renderJobReport(data.job);
+        pollJobStatus(data.job.job_id);
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnJobCancel").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" })).json();
+        stopJobPolling();
+        renderJobReport(data.job);
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnJobArchive").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/archive`, { method: "POST" });
+        stopJobPolling();
+        $("batchReportCard").classList.add("hidden");
+        state.activeJobId = "";
+        state.activeJob = null;
+        showToast(t("batch.archived_ok"));
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnJobRetryFailed").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      try {
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/retry_failed`, { method: "POST" })).json();
+        showToast(t("batch.retry_started"));
+        if (data.job) {
+          renderJobReport(data.job, []);
+          pollJobStatus(data.job.job_id);
+        }
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnJobRebuildRemaining").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      const includeUpcoming = Boolean($("chkIncludeUpcoming") && $("chkIncludeUpcoming").checked);
+      const scope = includeUpcoming ? "include_upcoming" : "unfinished_all";
+      const resumeDiscovery = Boolean(state.activeJob && !state.activeJob.discovery_complete);
+      try {
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/rebuild_remaining`, {
+          method: "POST",
+          body: { scope, resume_discovery: resumeDiscovery },
+        })).json();
+        showToast(t("batch.retry_started"));
+        if (data.job) {
+          renderJobReport(data.job, []);
+          pollJobStatus(data.job.job_id);
+        }
+      } catch (err) { showToast(formatErr(err), true); }
+    });
+    $("btnBatchToggleDetail").addEventListener("click", () => {
+      state.jobDetailExpanded = !state.jobDetailExpanded;
+      renderBatchItemsDetail();
+    });
+    document.querySelectorAll("[data-kpi-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.jobDetailFilter = btn.getAttribute("data-kpi-filter") || "all";
+        state.jobDetailExpanded = true;
+        renderBatchItemsDetail();
+      });
+    });
+
+    // Recent items filter pills & topic retry pool
+    document.querySelectorAll("[data-item-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.itemStatusFilter = btn.getAttribute("data-item-filter") || "all";
+        document.querySelectorAll("[data-item-filter]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadItems();
+      });
+    });
+    $("btnTopicRetryFailed").addEventListener("click", async () => {
+      const domain = $("activeDomainSelect").value;
+      const includeUpcoming = Boolean($("chkIncludeUpcoming") && $("chkIncludeUpcoming").checked);
+      try {
+        const jobsData = await (await apiFetch(`/api/jobs?domain=${encodeURIComponent(domain)}&include_archived=false&limit=20`)).json();
+        const candidate = (jobsData.jobs || []).find((j) =>
+          ["completed_with_issues", "failed_fatal", "cancelled"].includes(j.status) &&
+          (Number(j.failed_retryable_count || 0) > 0 || (includeUpcoming && Number(j.skipped_permanent_count || 0) > 0))
+        );
+        if (!candidate) {
+          showToast(t("batch.no_retryable_items"), true);
+          return;
+        }
+        const endpoint = includeUpcoming
+          ? `/api/jobs/${encodeURIComponent(candidate.job_id)}/rebuild_remaining`
+          : `/api/jobs/${encodeURIComponent(candidate.job_id)}/retry_failed`;
+        const opts = includeUpcoming ? { method: "POST", body: { scope: "include_upcoming" } } : { method: "POST" };
+        const data = await (await apiFetch(endpoint, opts)).json();
+        showToast(t("batch.retry_started"));
+        if (data.job) {
+          setCapturePane("creator");
+          renderJobReport(data.job, []);
+          pollJobStatus(data.job.job_id);
+        }
+      } catch (err) {
+        showToast(formatErr(err), true);
+      }
+    });
+
+    // Recovery alert banner buttons
+    $("btnRecoveryJump").addEventListener("click", async () => {
+      switchTab("capture");
+      setCapturePane("creator");
+      if (state.interruptedJobs && state.interruptedJobs.length > 0) {
+        const target = state.interruptedJobs[0];
+        const detail = await (await apiFetch(`/api/jobs/${encodeURIComponent(target.job_id)}?limit=200`)).json();
+        renderJobReport(detail.job, detail.items || []);
+      }
+      $("recoveryAlertBanner").classList.add("hidden");
+    });
+    $("btnRecoveryDismiss").addEventListener("click", () => {
+      $("recoveryAlertBanner").classList.add("hidden");
+    });
+
+    // Native directory pickers (desktop mode only)
+    document.querySelectorAll("[data-pick-dir]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!(state.isDesktop && window.pywebview && window.pywebview.api)) return;
+        const purpose = btn.getAttribute("data-pick-dir");
+        const targetId = btn.getAttribute("data-pick-target");
+        const curVal = targetId && $(targetId) ? $(targetId).value.trim() : "";
+        try {
+          const res = await window.pywebview.api.pick_directory(purpose, curVal);
+          if (res && !res.cancelled && res.ok && res.path && $(targetId)) {
+            $(targetId).value = res.path;
+          }
+        } catch (err) {
+          showToast(formatErr(err), true);
+        }
+      });
+    });
+
+    // Intercept external links inside desktop WebView2 shell
+    document.addEventListener("click", (ev) => {
+      if (!(state.isDesktop && window.pywebview && window.pywebview.api)) return;
+      const anchor = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+      if (!anchor) return;
+      const href = anchor.getAttribute("href") || "";
+      if (/^https?:\/\//i.test(href) && !href.startsWith(window.location.origin)) {
+        ev.preventDefault();
+        window.pywebview.api.open_external_url(href).catch(() => {});
       }
     });
 
@@ -2278,6 +2787,26 @@
         return;
       }
       const [scope, tier] = rawScope.startsWith("topic:") ? rawScope.split(":") : ["doc", "full"];
+      if (state.isDesktop && window.pywebview && window.pywebview.api) {
+        try {
+          const res = await window.pywebview.api.save_export_file("agent_pack", {
+            domain,
+            scope,
+            tier: tier || "full",
+            doc: scope === "doc" && state.currentDoc ? state.currentDoc.rel_path : "",
+          });
+          if (res && res.cancelled) {
+            showToast(t("desktop.export_cancelled"));
+          } else if (res && res.ok) {
+            showToastWithReveal(t("desktop.export_saved", { name: res.filename || "Agent_Knowledge_Pack.md" }), res.allowlist_id);
+          } else {
+            showToast((res && res.error) || "Export failed", true);
+          }
+        } catch (err) {
+          showToast(formatErr(err), true);
+        }
+        return;
+      }
       const qs = scope === "doc"
         ? `scope=doc&doc=${encodeURIComponent(state.currentDoc.rel_path)}`
         : `scope=topic&tier=${encodeURIComponent(tier || "full")}&domain=${encodeURIComponent(domain)}`;
@@ -2321,8 +2850,23 @@
       showToast("OK");
     });
 
-    $("btnExportDocx").addEventListener("click", () => {
+    $("btnExportDocx").addEventListener("click", async () => {
       if (!state.currentDoc) return;
+      if (state.isDesktop && window.pywebview && window.pywebview.api) {
+        try {
+          const res = await window.pywebview.api.save_export_file("docx", { doc: state.currentDoc.rel_path });
+          if (res && res.cancelled) {
+            showToast(t("desktop.export_cancelled"));
+          } else if (res && res.ok) {
+            showToastWithReveal(t("desktop.export_saved", { name: res.filename || "export.docx" }), res.allowlist_id);
+          } else {
+            showToast((res && res.error) || "Export failed", true);
+          }
+        } catch (err) {
+          showToast(formatErr(err), true);
+        }
+        return;
+      }
       const a = document.createElement("a");
       a.href = `/api/library/export_docx?doc=${encodeURIComponent(state.currentDoc.rel_path)}`;
       a.download = `${state.currentDoc.name.replace(/\.md$/i, "")}.docx`;
@@ -2471,6 +3015,7 @@
   }
 
   async function init() {
+    await initDesktopBridge();
     bindTabs();
     bindEvents();
     try {
@@ -2482,6 +3027,7 @@
         loadItems(),
         loadDistillOverview(),
         loadLibraryTree(),
+        loadRecentJobsForBanner(),
       ]);
     } catch (err) {
       showToast(formatErr(err), true);

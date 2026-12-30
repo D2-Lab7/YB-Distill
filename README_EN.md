@@ -4,7 +4,7 @@
   <p><strong><a href="./README.md">简体中文</a> | English</strong></p>
   <p><strong>Turn hours of Douyin &amp; YouTube videos into crisp, citation-backed Markdown knowledge packs—for fast human reading and AI Agents.</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.0.2-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.0-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-Local--First%20·%20Zero%20Telemetry-177A48?style=flat-square" />
@@ -63,10 +63,12 @@ All three workspace tabs share one synced active topic. It ships with **11 bilin
 10. Fitness, Rehab &amp; Health
 11. Humanities &amp; Deep Podcasts
 
-Every built-in rule sheet enforces three hard constraints instead of vague chapter summaries:
+Every built-in rule sheet enforces **5 hard constraints** instead of vague chapter summaries:
 - **Preserve quantitative &amp; concrete anchors**: CLI flags, versions, financial metric formulas/thresholds, gram weights/temps/seconds, SKUs, price bands—no empty filler like "configure appropriately" or "manage risk carefully."
 - **Hard fact vs. opinion separation**: split demonstrated results/data from creator theses, and explicitly record preconditions and failure boundaries.
 - **Executable `Scenario -> Action -> Pitfall Redline` format**: structured so exported Agent packs drop directly into vertical Agent decision rules.
+- **Anti-hallucination grounding (`Not provided in source`)**: whenever a video omits parameters, prerequisites, or outcomes, explicitly mark them as `Not provided in source` instead of guessing or fabricating.
+- **`[YYYY-MM]` temporal anchoring**: time-sensitive conclusions (model versions, pricing, platform rules, policies) must carry a `[YYYY-MM]` publication year-month anchor.
 
 Click **Manage** next to the topic selector to **rename** (display metadata only—slugs, files, and SQLite links never break), **pin/reorder**, **hide** unused built-in topics, or safely **delete** custom topics. Inside **Edit Rules**, built-in topics include a **Restore Default Rules** button.
 
@@ -75,14 +77,14 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 ## 4-Step Quick Start
 
 ### Step 1: Launch &amp; Platform Connections
-- **Portable zip**: grab the latest archive from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), extract completely to a regular folder (do **not** double-click inside the archive preview window), and run `YB-Distill.exe`.
-- **Source hot-test**: double-click `本地热测启动.bat` at the repo root. It resolves your local Python environment, mounts `app\bin` onto the process `PATH`, smoothly restarts any old dev server on port `18765`, keeps your existing `user_data/`, and opens `http://127.0.0.1:18765`.
+- **Portable zip (Standalone Windows Desktop App)**: grab the latest archive from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), extract completely to a regular folder (do **not** double-click inside the archive preview window), and launch `YB-Distill.exe`. It opens a native desktop window powered by `pywebview + WebView2` with system tray background mode and native Save As / folder dialogs—no browser tab sprawl.
+- **Source hot-test**: double-click `本地热测启动.bat` (or run `.\run_dev.bat`) at the repo root. It opens the standalone desktop window directly (or brings the existing instance to front). Pass `--restart` to gracefully restart when idle, or `--headless-server` for CLI/headless debugging.
 - Two status capsules sit on the top right:
   - **Douyin capsule** (`Signed in` / `Guest`): single videos usually work logged-out; use the modal to open an isolated browser for QR login when batch-harvesting channels or hitting frequent captchas.
   - **YouTube capsule** (`Cookies` / `Direct`): configure your proxy, auto-detect Windows system proxy, run a live connectivity probe, and optionally import a browser-exported Netscape `cookies.txt` (stored strictly in local `user_data/.local_profile/`, excluded from diagnostics).
 
 ### Step 2: Capture &amp; Organize
-- Paste a Douyin or YouTube URL (auto-detected). Toggle keyframe screenshots for software demos and slides. Use the channel batch tab for creator backlogs with live `X / N` progress bars and explicit one-time Whisper model download notices.
+- Paste a Douyin or YouTube URL (auto-detected). Toggle keyframe screenshots for software demos and slides. Channel batch capture runs on an **async two-layer fault-tolerant job engine (v1.1.0)** with **Pause / Resume / Cancel / Archive**, a **5-KPI Batch Report Card** (Discovered / Succeeded / Existing Skipped / Restricted Skipped / Retryable Failed), plain-language skip/failure reasons (members-only, age-restricted, upcoming premiere, subprocess timeout), status filter pills, single-item retry, one-click topic retry pool (with optional upcoming premiere recheck), and explicit delivery mode tags (`Direct Subtitle · No Video`, `Images & Frames · No Video`, `Whisper ASR · No Video`, `Local Video Saved`).
 - **Move or Delete items** directly from Recent Captures or the Library toolbar. Moving atomically migrates raw Markdown, keyframes, single breakdown notes, archived media paths, `index.csv`, and SQLite records (blocked cleanly if a distillation job is active on either topic). Deleting lets you choose whether to also remove the archived video in `media_archive/`.
 
 ### Step 3: Distill (Zero-API or API Auto-Distill)

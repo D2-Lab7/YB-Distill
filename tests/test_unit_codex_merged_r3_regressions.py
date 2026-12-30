@@ -405,7 +405,7 @@ def test_m3_01_to_07_remaining_round3_regressions(tmp_path: Path, monkeypatch) -
 
     # M3-07: Lockfile & scripts enforce ffprobe flags + 1:1 locked packages
     lock_data = json.loads(Path("scripts/portable_build_lock.json").read_text(encoding="utf-8"))
-    assert len(lock_data["packages"]) == 49
+    assert len(lock_data["packages"]) == 56
     assert "--enable-nonfree" in lock_data["forbidden_media_flags"]
     bp = Path("scripts/build_portable.ps1").read_text(encoding="utf-8")
     vp = Path("scripts/verify_portable_cleanroom.ps1").read_text(encoding="utf-8")

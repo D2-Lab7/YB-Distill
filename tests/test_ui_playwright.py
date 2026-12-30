@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.0.2', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.1.0', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
@@ -595,6 +595,124 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert "高信噪比规则" in pack_txt
             assert "## 增量更新日志" not in pack_txt
             assert "冗长历史过程流水" not in pack_txt
+
+            # 7. v1.1.0 batch report card, filter pills, delivery badges, and YouTube expired amber lamp
+            page.click('button.tab[data-tab="capture"]')
+            page.click("#segCaptureCreator")
+            eng = app.state.job_engine
+            v110_works = [
+                WorkMetadata(
+                    platform="youtube",
+                    item_id="v110_ok_1",
+                    domain="coding_ai",
+                    creator_slug="demo_v110",
+                    work_type="video",
+                    canonical_url="https://www.youtube.com/watch?v=v110ok00001",
+                    title="Subtitle Direct Demo",
+                ),
+                WorkMetadata(
+                    platform="youtube",
+                    item_id="v110_mem_1",
+                    domain="coding_ai",
+                    creator_slug="demo_v110",
+                    work_type="video",
+                    canonical_url="https://www.youtube.com/watch?v=v110mem0001",
+                    title="Members Only Video",
+                ),
+                WorkMetadata(
+                    platform="youtube",
+                    item_id="v110_fail_1",
+                    domain="coding_ai",
+                    creator_slug="demo_v110",
+                    work_type="video",
+                    canonical_url="https://www.youtube.com/watch?v=v110fail001",
+                    title="Timeout Video",
+                ),
+            ]
+            j_ui = eng.create_job(
+                job_id="ui_v110_job",
+                job_kind="creator_harvest",
+                target_kind="creator",
+                platform="youtube",
+                domain="coding_ai",
+                target_url="https://www.youtube.com/@demo_v110/videos",
+                creator_slug="demo_v110",
+                items=v110_works,
+            )
+            with app.state.db.transaction() as con:
+                con.execute(
+                    "UPDATE capture_job_items SET status='succeeded', delivery_mode='subtitle_direct' WHERE job_id='ui_v110_job' AND item_id='v110_ok_1'"
+                )
+                con.execute(
+                    "UPDATE capture_job_items SET status='skipped_permanent', error_class='PERMANENT_UNAVAILABLE', error_code='YT_MEMBERS_ONLY' WHERE job_id='ui_v110_job' AND item_id='v110_mem_1'"
+                )
+                con.execute(
+                    "UPDATE capture_job_items SET status='failed_retryable', error_class='TRANSIENT_RETRYABLE', error_code='PROC_HARD_TIMEOUT' WHERE job_id='ui_v110_job' AND item_id='v110_fail_1'"
+                )
+                app.state.db.update_job_in_tx(
+                    con,
+                    j_ui["job_id"],
+                    j_ui["execution_gen"],
+                    status="completed_with_issues",
+                    discovery_complete=1,
+                    succeeded_count=1,
+                    skipped_permanent_count=1,
+                    failed_retryable_count=1,
+                    pending_count=0,
+                )
+                app.state.db.upsert_work_in_tx(
+                    con,
+                    v110_works[2],
+                    status="failed_retryable",
+                    error_class="TRANSIENT_RETRYABLE",
+                    error_code="PROC_HARD_TIMEOUT",
+                )
+                app.state.db.upsert_work_in_tx(
+                    con,
+                    v110_works[1],
+                    status="skipped_permanent",
+                    error_class="PERMANENT_UNAVAILABLE",
+                    error_code="YT_MEMBERS_ONLY",
+                )
+            page.reload(wait_until="networkidle")
+            page.click("#segCaptureCreator")
+            page.wait_for_selector("#batchReportCard:not(.hidden)")
+            assert page.inner_text("#kpiTotalDiscovered") == "3"
+            assert page.inner_text("#kpiSucceeded") == "1"
+            assert page.inner_text("#kpiSkippedPermanent") == "1"
+            assert page.inner_text("#kpiFailedRetryable") == "1"
+            page.click("#btnBatchToggleDetail")
+            page.wait_for_selector("#batchItemsDetailPanel:not(.hidden)")
+            detail_txt = page.inner_text("#batchItemsTableBody")
+            assert "会员专享" in detail_txt and "超时" in detail_txt
+            assert "字幕直通" in detail_txt
+            _assert_no_horiz_overflow("#batchReportCard", "batchReportCard")
+
+            # Filter pills on recent items table
+            page.click("#pillFilterRetryable")
+            page.wait_for_timeout(200)
+            assert "Timeout Video" in page.inner_text("#itemsTableBody")
+            page.click("#pillFilterSkipped")
+            page.wait_for_timeout(200)
+            assert "Members Only Video" in page.inner_text("#itemsTableBody")
+            page.click("#pillFilterAll")
+            page.wait_for_timeout(200)
+
+            # YouTube three-state health lamp: expired cookies MUST show amber warning, NOT fake green
+            auth_snap = app.state.youtube_auth_store.upload("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tUI_EXP_COOKIE\n")
+            app.state.youtube_auth_store.mark_expired(auth_snap["cookies_sha256"], auth_snap["cookies_generation"])
+            page.reload(wait_until="networkidle")
+            assert "dot-warn" in (page.locator("#youtubeCapsuleDot").get_attribute("class") or "")
+            assert "失效" in page.inner_text("#youtubeCapsuleText")
+
+            # Verify EN mode clean on batch report & alignment
+            page.click("#btnLangToggle")
+            page.wait_for_timeout(200)
+            page.click("#segCaptureCreator")
+            assert "Batch Report" in page.inner_text("#batchReportTitle")
+            _assert_topbar_clean("en-v110")
+            page.click("#btnLangToggle")
+            page.wait_for_timeout(150)
 
             browser.close()
     finally:
