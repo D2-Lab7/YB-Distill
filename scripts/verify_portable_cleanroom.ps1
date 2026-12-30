@@ -523,6 +523,7 @@ dbp = Path(sys.argv[1])
 ud = Path(sys.argv[2])
 c = sqlite3.connect(str(dbp))
 uv = c.execute("PRAGMA user_version").fetchone()[0]
+ic = c.execute("PRAGMA integrity_check").fetchone()[0]
 cols = len(c.execute("PRAGMA table_info(works)").fetchall())
 w = c.execute(
     "SELECT work_uid, title, status, output_md_path, media_archive_rel_path, keyframe_count, media_retained FROM works WHERE item_id=?",
@@ -532,6 +533,7 @@ jobs = c.execute("SELECT count(*) FROM capture_jobs WHERE legacy_task_id=?", ("s
 mig_row = c.execute("SELECT backup_path FROM schema_migrations WHERE version=2 ORDER BY rowid DESC LIMIT 1").fetchone()
 c.close()
 assert uv == 2, f"unexpected user_version={uv}"
+assert ic == "ok", f"unexpected integrity_check={ic}"
 assert cols == 41, f"unexpected works_cols={cols}"
 assert mig_row is not None and str(mig_row[0] or "").strip(), "missing schema_migrations v2 backup_path"
 bp = Path(str(mig_row[0]))
@@ -565,6 +567,7 @@ assert media_p.is_file() and media_p.stat().st_size > 0, "missing archived media
 assert jobs == 1, f"expected migrated_jobs=1 got {jobs}"
 print(json.dumps({
     "user_version": uv,
+    "integrity_check": ic,
     "works_cols": cols,
     "work": list(w),
     "migrated_jobs": jobs,
@@ -614,6 +617,7 @@ print(json.dumps({
         package_count = $lMap.Count
         fts5_enabled = $true
         c26_user_version_after = [int]$c26Obj.user_version
+        c26_integrity_check = [string]$c26Obj.integrity_check
         c26_works_cols_after = [int]$c26Obj.works_cols
         c26_migrated_legacy_jobs = [int]$c26Obj.migrated_jobs
         rollback_inventory = [ordered]@{

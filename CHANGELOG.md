@@ -2,10 +2,11 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
-## [1.1.0] - 2026-12-30
+## [1.1.0] - 2026-12-31
 
 ### 独立桌面程序化与工业级批量容错引擎重构
 - **独立 Windows 桌面窗口（`pywebview==6.1` + WebView2）**：新增 `desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`。启动默认拉起独立桌面程序窗口（不再打开系统浏览器标签页），启用 Per-Monitor V2 DPI 感知、`AppUserModelID` 任务栏独立归组与元宝图标；支持 `--headless-server` / `CF_HEADLESS_SERVER=1` 预检前分流兼容命令行与自动化测试。
+- **黄金 `1400×920` DPI 自适应窗口与首屏零废滚动条桌面壳**：`window_state.py` 升级至 `SCHEMA_VERSION = 3`（自动淘汰旧版偏小窗口并按工作区 `rcWork` 居中重算，兼容 `pywebview==6.1` DIP 预补偿），固定顶栏与页签栏并由 `.workspace-scroll` 独立承载内容滚动，配套极简 6px 桌面滚动条与紧凑表单布局。
 - **空白占位页初始化屏障与端口级会话令牌（P2-05 / P2-06）**：先以空白本地 HTML 建窗，待 `CoreWebView2` 就绪后在 STA 线程解除默认 `NewWindowRequested` 并挂载唯一 `DesktopNavigationGuard`（仅放行本地同源端口，外部 `http/https` 单次交系统默认浏览器，拦截 `file:/javascript:/data:` 等），再签发一次性 `<boot_ticket>`（TTL=30s）授权导航；写请求强制 `Host` 端口校验 + 内存级 `X-YB-Session-Token`。
 - **两阶段关闭状态机、系统托盘与 `DRAIN_BLOCKED` 守卫（P0-03）**：复用 WinForms STA `NotifyIcon`（文案硬截断 `<= 63` 字符）。关闭窗口时通过 `ActiveWorkRegistry.try_begin_shutdown_if_idle()` 原子覆盖全部 6 类在途作业（采集/单条/补下/单条蒸馏/批量蒸馏/融合），运行态弹中英三选一；超时未排空进入 `DRAIN_BLOCKED`，严禁提前释放锁或删除运行文件。
 - **原生桥接对话框**：实现 `pick_directory`、`pick_youtube_cookies_file`、`save_export_file`（先弹 `SaveFileDialog`，取消零开销；确认后后台生成并 `.tmp -> fsync -> os.replace` 原子落盘）、带全链路重解析点校验的 `reveal_in_explorer`、`open_external_url` 以及扩展卡槽 `pick_local_media_files`。

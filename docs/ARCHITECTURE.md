@@ -6,7 +6,7 @@
 
 ## 0. v1.1.0 独立桌面程序壳与引擎关键升级
 
-1. **单主进程独立桌面壳**：`desktop.py` 在 Python 主线程运行 `webview.start(gui="edgechromium", private_mode=False, storage_path=user_data/.local_profile/webview2)`，与抖音隔离浏览器 `.local_profile/douyin` 物理分离；`--headless-server` / `CF_HEADLESS_SERVER=1` 在导入任何桌面依赖前先行分流至 `server.py`。
+1. **单主进程独立桌面壳**：`desktop.py` 在 Python 主线程运行 `webview.start(gui="edgechromium", private_mode=False, storage_path=user_data/.local_profile/webview2)`，与抖音隔离浏览器 `.local_profile/douyin` 物理分离；`window_state.py`（`SCHEMA_VERSION = 3`）提供 `1400×920` DIPs DPI 自适应居中窗口（含 `pywebview==6.1` DIP 预补偿），配合固定顶栏/页签栏与 `.workspace-scroll` 首屏零废滚动条桌面壳；`--headless-server` / `CF_HEADLESS_SERVER=1` 在导入任何桌面依赖前先行分流至 `server.py`。
 2. **空白占位页初始化屏障与端口级会话令牌**：先用纯空白 HTML 建窗，待 `CoreWebView2` 就绪后在 STA 线程解除默认 `NewWindowRequested` 并挂载唯一 `DesktopNavigationGuard`，随后签发单次 `<boot_ticket>`（TTL=30s）授权进入 `/_desktop_boot`。业务写请求强制校验 `Host` 端口与内存级 `X-YB-Session-Token`。
 3. **两阶段关窗与 `DRAIN_BLOCKED` 守卫**：`desktop_tray.py` 复用 WinForms STA `NotifyIcon`（文本截断 `<= 63` 字符）；`ActiveWorkRegistry.try_begin_shutdown_if_idle()` 原子判定并关闭 6 类在途作业入口；后台协调线程在 `20.0s` 预算内执行 `15.0s` 排空、`proc_manager.stop_all`、`uvicorn` 停机与 `wal_checkpoint(TRUNCATE)`，未收敛进入 `DRAIN_BLOCKED` 且严禁释锁。
 4. **原子数据层与全产物发布日志**：`state.db` 升级至 `PRAGMA user_version = 2`（`works` 41 列、`capture_jobs`、`capture_job_items`、`publish_journal`、`schema_migrations`），配合 Win32 挂起态 Job Object（`Win32SuspendedProcess`）进程树强杀与 4 步启动崩溃自愈。

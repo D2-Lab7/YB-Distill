@@ -37,11 +37,11 @@ It supports **Douyin** and **YouTube** (single video, image post, or full creato
 
 ## Screenshots
 
-| 1. Capture (dual platform capsules + single / channel switch) | 2. Visual demo draft (keyframes inline with transcript) |
+| 1. Capture (dual capsules + 5-KPI report + filters & delivery tags) | 2. Visual demo draft (aligned keyframes & structured metrics) |
 | :---: | :---: |
 | ![Capture](docs/assets/ui_overview.png) | ![Visual Demo](docs/assets/ui_visual_demo.png) |
 
-| 3. Distill (Zero-API local Agent list / API status bar) | 4. Library reader &amp; Agent Knowledge Pack export |
+| 3. Distill (Zero-API / API dual mode & live progress panel) | 4. Library reader & dual-tier Agent Pack token estimator |
 | :---: | :---: |
 | ![Distill](docs/assets/ui_dual_mode_distill.png) | ![Library](docs/assets/ui_library_reader.png) |
 
@@ -124,7 +124,7 @@ YB-Distill/
     └── Corpus_Library/    # Distilled Markdown notes & keyframes
 ```
 
-   Quit the app, overwrite `app/` (and the launcher) with the new version, and leave `user_data/` untouched.
+   Quit the running old version completely before upgrading. Overwrite only `YB-Distill.exe` and `app/` with the new release, and leave `user_data/` untouched. First launch automatically backs up the legacy database (`user_data/backups/state_pre_v110_*.db`) and migrates all history and settings losslessly.
 
 ---
 
