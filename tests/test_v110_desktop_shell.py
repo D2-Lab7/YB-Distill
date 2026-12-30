@@ -1064,7 +1064,7 @@ def test_bat_launchers_ascii_crlf_and_cp936_double_click_boot(tmp_path: Path) ->
         "CF_SUPPRESS_BOOT_DIALOG": "1",
         "CF_HEADLESS_LAUNCHER": "1",
         "CF_NO_OS_OPEN": "1",
-        "CF_BOOT_WAIT_SEC": "20",
+        "CF_BOOT_WAIT_SEC": "25",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     inst_file = ud_dir / "tmp" / "server_instance.json"
@@ -1076,7 +1076,7 @@ def test_bat_launchers_ascii_crlf_and_cp936_double_click_boot(tmp_path: Path) ->
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
-            timeout=30,
+            timeout=35,
         )
         assert res.returncode == 0, (
             f"bat failed rc={res.returncode}\n"
@@ -1089,7 +1089,312 @@ def test_bat_launchers_ascii_crlf_and_cp936_double_click_boot(tmp_path: Path) ->
         assert boot_log.is_file()
         log_txt = boot_log.read_text(encoding="utf-8", errors="replace")
         assert "Traceback" not in log_txt
+        assert "awaiting UI ready" in log_txt or "window_ready=True" in log_txt
 
+        wt = wake_file.read_text(encoding="utf-8").strip()
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            assert client.post(f"{inst['url']}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wt}).status_code == 200
+        deadline = time.monotonic() + 15.0
+        while inst_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not inst_file.exists()
+    finally:
+        if inst_file.is_file():
+            try:
+                info = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+                subprocess.run(["taskkill", "/PID", str(info["pid"]), "/T", "/F"], capture_output=True)
+            except Exception:
+                pass
+
+
+def test_stage5_r3_c26_ps51_stdin_migration_and_rollback_manifest(tmp_path: Path) -> None:
+    """H01 & P3-1: Extracted C26 seed/verify Python scripts execute cleanly via PS 5.1 stdin pipe."""
+    ps_script = REPO_ROOT / "scripts" / "verify_portable_cleanroom.ps1"
+    ps_txt = ps_script.read_text(encoding="utf-8")
+    assert "$AllowSyntheticLegacy" in ps_txt
+    assert "BLOCKED_MISSING_LEGACY_ZIP" in ps_txt
+    assert "PARTIAL_SYNTHETIC_C26" in ps_txt
+    assert "state_db_before_sha256" in ps_txt
+    assert "index_csv_sha256" in ps_txt
+    assert "image_sha256" in ps_txt
+    assert "fusion_state_sha256" in ps_txt
+    assert "stale_state_sha256" in ps_txt
+    assert "new_files_after_upgrade" in ps_txt
+
+    m_seed = re.search(r"\$seedLegacyDb\s*=\s*@'\r?\n(.*?)\r?\n'@", ps_txt, re.S)
+    m_ver = re.search(r"\$verifyScript\s*=\s*@'\r?\n(.*?)\r?\n'@", ps_txt, re.S)
+    assert m_seed and m_ver
+
+    ud = tmp_path / "c26_ud"
+    dbp = ud / "state.db"
+    md_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "raw" / "20260101_c26_001.md"
+    media_p = ud / "media_archive" / "youtube" / "cleanroom_upgrade_lab" / "single" / "c26_001" / "c26_001.mp4"
+    md_p.parent.mkdir(parents=True, exist_ok=True)
+    media_p.parent.mkdir(parents=True, exist_ok=True)
+    md_p.write_text("# raw\n", encoding="utf-8")
+    media_p.write_bytes(b"MP4")
+
+    seed_run = subprocess.run(
+        [sys.executable, "-B", "-", str(dbp)],
+        input=m_seed.group(1),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert seed_run.returncode == 0 and "SEED_OK" in seed_run.stdout, seed_run.stderr
+
+    # Trigger real StateDB v2 migration & insert migrated legacy job row
+    from corpus_factory.db import StateDB
+    sdb = StateDB(dbp)
+    sdb.create_job(platform="youtube", domain="cleanroom_upgrade_lab", job_kind="single_capture", target_kind="single", legacy_task_id="sus_c26_legacy", status="paused_auth")
+
+    ver_run = subprocess.run(
+        [sys.executable, "-B", "-", str(dbp), str(ud)],
+        input=m_ver.group(1),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert ver_run.returncode == 0, f"stdout={ver_run.stdout}\nstderr={ver_run.stderr}"
+    parsed = json.loads(ver_run.stdout.strip())
+    assert parsed["user_version"] == 2 and parsed["works_cols"] == 41 and parsed["migrated_jobs"] == 1
+
+
+def test_stage5_r3_ui_ready_barrier_and_activate_503(tmp_path: Path) -> None:
+    """H04 & M12: NavigationCompleted alone must not unlock activate or fake readiness; form=None -> 503."""
+    from fastapi.testclient import TestClient
+    from corpus_factory.desktop_bridge import DesktopBridge
+    from corpus_factory.paths import build_runtime_paths
+    from corpus_factory.web.app import create_app
+
+    rt = build_runtime_paths(user_data_dir=tmp_path / "ud_h04")
+    app = create_app(
+        runtime_paths=rt,
+        require_session_token=True,
+        bound_port=18765,
+        desktop_hooks={"activate": lambda: {"ok": False, "code": "DESKTOP_WINDOW_NOT_READY", "status_code": 503}},
+    )
+    tokens = app.state.session_token_manager
+    with TestClient(app, base_url="http://127.0.0.1:18765") as client:
+        r_act = client.post("/api/desktop/activate", headers={"X-YB-Wake-Token": tokens.wake_token})
+        assert r_act.status_code == 503 and r_act.json()["ok"] is False
+        assert r_act.json()["code"] == "DESKTOP_WINDOW_NOT_READY"
+
+    flags = {"ready": False, "failed": ""}
+    br = DesktopBridge(
+        app=app,
+        bound_port=18765,
+        get_current_url_fn=lambda: "http://127.0.0.1:18765/",
+        on_ui_ready_fn=lambda _d: flags.__setitem__("ready", True),
+        on_ui_boot_failed_fn=lambda r: flags.__setitem__("failed", r),
+    )
+    assert br.notify_ui_ready({"url": "http://127.0.0.1:18765/"})["ok"] is True
+    assert flags["ready"] is True
+    assert br.notify_ui_boot_failed("caps_timeout")["ok"] is True
+    assert flags["failed"] == "caps_timeout"
+
+    # Reject notify_ui_ready from untrusted origin
+    br_bad = DesktopBridge(
+        app=app,
+        bound_port=18765,
+        get_current_url_fn=lambda: "https://evil.example/",
+        on_ui_ready_fn=lambda _d: flags.__setitem__("ready", False),
+    )
+    assert br_bad.notify_ui_ready()["code"] == "ORIGIN_BLOCKED"
+    assert flags["ready"] is True
+
+    # Confirm run_dev.bat aligns default waitSec to RFC 25s and uses :run_headless outside paren block
+    rd_txt = (REPO_ROOT / "run_dev.bat").read_text(encoding="ascii")
+    assert "$waitSec=25;" in rd_txt
+    assert "goto run_headless" in rd_txt
+    assert ":run_headless" in rd_txt
+
+
+def test_stage5_r3_degraded_process_stays_unsettled_on_stop_failure(monkeypatch) -> None:
+    """H05: DegradedManagedProcess stop failure must remain in proc_manager.unsettled_pids() after run_observed."""
+    from corpus_factory.media.ffmpeg_tools import run_observed
+    from corpus_factory.proc_guard import DegradedManagedProcess, ProcessTreeManager, StopResult, _UNSETTLED
+
+    pm = ProcessTreeManager()
+    pm.job_object_mode = "degraded"
+    pm.job_isolation_mode = "degraded_psutil_taskkill"
+
+    class _StubDegraded(DegradedManagedProcess):
+        def __init__(self):
+            self.pid = 999888777
+            self.hProcess = None
+            self.hJob = None
+            self.stdout_spill_path = None
+            self.returncode = None
+            self._stdout = bytearray()
+            self._stderr = bytearray()
+            self.last_result = None
+
+        def wait(self, timeout=180.0):
+            self.last_result = StopResult(False, True, 1, False, ("WAIT_TIMEOUT",), (self.pid,))
+            return self.last_result
+
+        def stop(self, timeout=5.0, *, stop_deadline=None):
+            self.last_result = StopResult(False, True, 1, False, ("STILL_ALIVE",), (self.pid,))
+            _UNSETTLED[self.pid] = self
+            return self.last_result
+
+    stub = _StubDegraded()
+    monkeypatch.setattr(pm, "spawn_suspended", lambda *a, **kw: (pm._active.__setitem__(stub.pid, stub) or stub))
+    try:
+        with pytest.raises(RuntimeError, match="子进程未收敛"):
+            run_observed(pm, ["fake"], timeout=1.0)
+        assert stub.pid in pm.unsettled_pids()
+        assert stub.pid in pm.active_pids()
+    finally:
+        _UNSETTLED.pop(stub.pid, None)
+        pm._unsettled.pop(stub.pid, None)
+        pm._active.pop(stub.pid, None)
+
+
+def test_stage5_r3_drain_retry_never_strands_worker() -> None:
+    """M01: Retrying close immediately before old drain worker exits re-runs drain inside live worker."""
+    from corpus_factory.desktop_tray import CloseState, DesktopCloseCoordinator
+    from corpus_factory.engine.job_engine import ActiveWorkRegistry
+
+    reg = ActiveWorkRegistry()
+    ev_entered = threading.Event()
+    ev_release = threading.Event()
+    runs = {"n": 0}
+
+    def _slow_stop_dy(_t):
+        runs["n"] += 1
+        if runs["n"] == 1:
+            ev_entered.set()
+            ev_release.wait(3.0)
+            return False
+        return True
+
+    def _wait_for_blocked(*_a):
+        pass
+
+    coord = DesktopCloseCoordinator(
+        active_work_registry=reg,
+        douyin_stop_fn=_slow_stop_dy,
+        prompt_drain_blocked_fn=_wait_for_blocked,
+        drain_timeout_sec=0.2,
+        shutdown_budget_sec=2.0,
+    )
+    assert coord.handle_closing_event() is False
+    assert ev_entered.wait(2.0)
+    # Wait until first drain sets DRAIN_BLOCKED inside the worker, then simulate immediate retry while worker is still running
+    blocked_ev = threading.Event()
+    orig_blocked = coord._enter_drain_blocked
+
+    def _hook_blocked(*a, **kw):
+        orig_blocked(*a, **kw)
+        blocked_ev.set()
+
+    coord._enter_drain_blocked = _hook_blocked
+    ev_release.set()
+    assert blocked_ev.wait(3.0)
+    assert coord.handle_closing_event() is False
+    deadline = time.monotonic() + 5.0
+    while coord.state != CloseState.READY_TO_DESTROY and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert coord.state == CloseState.READY_TO_DESTROY
+    assert runs["n"] >= 2
+
+
+def test_stage5_r3_boot_log_write_failed_observable(tmp_path: Path) -> None:
+    """P3-4 & P3-3: BootLogWriter exposes write_failed on OSError; .gitattributes enforces CRLF for .bat."""
+    from corpus_factory.security import BootLogWriter
+
+    # Use an existing regular file as the parent directory to force OSError portably
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    bw = BootLogWriter(blocker / "desktop_boot.log")
+    bw.write("hello")
+    assert bw.write_failed is True
+    assert bw.last_error
+
+    ga = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "*.bat text eol=crlf" in ga
+    eol = subprocess.run(["git", "ls-files", "--eol", "--", "*.bat"], cwd=str(REPO_ROOT), capture_output=True, text=True)
+    assert eol.returncode == 0
+    lines = [ln for ln in eol.stdout.splitlines() if ln.strip()]
+    assert len(lines) >= 3
+    for ln in lines:
+        assert "w/crlf" in ln, ln
+        assert "attr/text eol=crlf" in ln, ln
+
+
+def test_stage5_r3_yt_dlp_shim_broken_pipe_exits_nonzero(tmp_path: Path) -> None:
+    """M10: Compiled yt_dlp_shim.cs does not deadlock and exits non-zero when downstream stdout closes early."""
+    if not CSC_EXE.is_file():
+        pytest.skip("csc.exe not available")
+    cs_src = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === YT_DLP_SHIM_CS_BEGIN ===",
+        "// === YT_DLP_SHIM_CS_END ===",
+    )
+    cs_file = tmp_path / "yt_dlp_shim.cs"
+    exe_file = tmp_path / "yt-dlp.exe"
+    cs_file.write_text(cs_src, encoding="utf-8")
+    c_res = subprocess.run([str(CSC_EXE), "/nologo", "/optimize+", "/target:exe", "/platform:x64", f"/out:{exe_file}", str(cs_file)], capture_output=True, text=True)
+    assert c_res.returncode == 0, c_res.stdout + c_res.stderr
+
+    spam = tmp_path / "spam.py"
+    spam.write_text(
+        "import sys, time\nfor _ in range(40):\n    sys.stdout.write('X' * 65536)\n    sys.stdout.flush()\n    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "CF_YTDLP_SHIM_PYTHON": sys.executable}
+    p = subprocess.Popen([str(exe_file), str(spam)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    # Read 1 byte then close stdout immediately to trigger write IO error in shim pump thread
+    _ = p.stdout.read(1)
+    p.stdout.close()
+    try:
+        rc = p.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise AssertionError("yt-dlp shim deadlocked on broken downstream stdout pipe")
+    assert rc == 74 or rc != 0
+
+
+def test_stage5_r3_all_three_bats_cp936_headless_and_desktop_delegation(tmp_path: Path) -> None:
+    """M11 & CP936 3-entry coverage: run_dev.bat & start_yb_distill.bat propagate headless exit code and delegate --desktop."""
+    ud_dir = tmp_path / "bat3_ud"
+    env = {
+        **os.environ,
+        "CF_USER_DATA_DIR": str(ud_dir),
+        "CF_SUPPRESS_BOOT_DIALOG": "1",
+        "CF_HEADLESS_LAUNCHER": "1",
+        "CF_NO_OS_OPEN": "1",
+        "CF_BOOT_WAIT_SEC": "25",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    r1 = subprocess.run(
+        ["cmd.exe", "/d", "/c", "chcp 936 >nul & call run_dev.bat --headless-server --no-pause --definitely-invalid-flag"],
+        cwd=str(REPO_ROOT), env=env, capture_output=True, timeout=20,
+    )
+    assert r1.returncode != 0, f"run_dev headless should propagate non-zero exit code, got {r1.returncode}"
+
+    r2 = subprocess.run(
+        ["cmd.exe", "/d", "/c", "chcp 936 >nul & call start_yb_distill.bat --headless-server --no-pause --definitely-invalid-flag"],
+        cwd=str(REPO_ROOT), env=env, capture_output=True, timeout=20,
+    )
+    assert r2.returncode != 0, f"start_yb_distill headless should propagate non-zero exit code, got {r2.returncode}"
+
+    inst_file = ud_dir / "tmp" / "server_instance.json"
+    wake_file = ud_dir / "tmp" / "instance_wake.key"
+    try:
+        r3 = subprocess.run(
+            ["cmd.exe", "/d", "/c", "chcp 936 >nul & call start_yb_distill.bat --desktop --no-pause"],
+            cwd=str(REPO_ROOT), env=env, capture_output=True, timeout=35,
+        )
+        assert r3.returncode == 0, (
+            f"start_yb_distill --desktop failed rc={r3.returncode}\n"
+            f"stdout={r3.stdout.decode('utf-8','replace')}\n"
+            f"stderr={r3.stderr.decode('utf-8','replace')}"
+        )
+        inst = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+        assert inst["window_ready"] is True and inst["mode"] == "desktop"
         wt = wake_file.read_text(encoding="utf-8").strip()
         with httpx.Client(trust_env=False, timeout=5.0) as client:
             assert client.post(f"{inst['url']}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wt}).status_code == 200

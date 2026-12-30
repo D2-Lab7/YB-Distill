@@ -455,7 +455,11 @@ def _try_wake_existing_desktop(paths: RuntimePaths, budget_sec: float = _WAKE_BU
                             headers={"X-YB-Wake-Token": wake_token},
                         )
                     if resp.status_code == 200:
-                        return 0
+                        try:
+                            if bool(resp.json().get("ok")):
+                                return 0
+                        except Exception:
+                            pass
             except Exception:
                 pass
         time.sleep(0.2)
@@ -738,6 +742,10 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
         "display_changed_handler": None,
         "boot_failed_reason": "",
         "boot_exit_code": 0,
+        "nav_completed": False,
+        "nav_source": "",
+        "ui_ready": False,
+        "window_ready": False,
         "barrier_ready_event": threading.Event(),
     }
 
@@ -790,8 +798,13 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
 
     def _show_and_activate() -> dict[str, Any]:
         form = runtime_ref.get("form")
-        if form is None:
-            return {"ok": True, "foreground_restricted": False}
+        if form is None or getattr(form, "IsDisposed", False) or not runtime_ref.get("window_ready"):
+            return {
+                "ok": False,
+                "code": "DESKTOP_WINDOW_NOT_READY",
+                "status_code": 503,
+                "foreground_restricted": False,
+            }
         restricted = False
 
         def _do() -> None:
@@ -924,7 +937,9 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
     runtime_ref["server_thread"] = srv_thread
     srv_thread.start()
 
-    start_deadline = time.monotonic() + _COLD_START_BUDGET_SEC
+    cold_budget = float(os.environ.get("CF_COLD_START_BUDGET_SEC") or _COLD_START_BUDGET_SEC)
+    boot_deadline = time.monotonic() + max(5.0, cold_budget)
+    start_deadline = boot_deadline
     while not server.started and time.monotonic() < start_deadline:
         if not srv_thread.is_alive():
             break
@@ -1067,6 +1082,28 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
     )
     runtime_ref["coordinator"] = coordinator
 
+    def _maybe_publish_window_ready() -> None:
+        if runtime_ref["boot_failed_reason"] or runtime_ref["window_ready"]:
+            return
+        if not (runtime_ref.get("nav_completed") and runtime_ref.get("ui_ready")):
+            return
+        if not bridge._origin_ok():
+            _abort_boot_and_exit(f"桥接来源校验未通过：{runtime_ref.get('nav_source')}", 5)
+            return
+        runtime_ref["window_ready"] = True
+        instance_payload["window_ready"] = True
+        _atomic_write_json(paths.instance_file_path, instance_payload)
+        _append_launcher_log(log_path, "桌面窗口屏障与前端业务初始化全部就绪 window_ready=True")
+        append_boot_log(boot_log_path, "desktop", f"window_ready=True source={runtime_ref.get('nav_source')}")
+        runtime_ref["barrier_ready_event"].set()
+
+    def _on_ui_ready(_detail: dict[str, Any]) -> None:
+        runtime_ref["ui_ready"] = True
+        _maybe_publish_window_ready()
+
+    def _on_ui_boot_failed(reason: str) -> None:
+        _abort_boot_and_exit(f"前端桥接初始化失败：{reason}", 5)
+
     bridge = DesktopBridge(
         app=app,
         bound_port=bound_port,
@@ -1074,6 +1111,8 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
         get_current_url_fn=lambda: str(window.get_current_url() or ""),
         allows_dialogs_fn=coordinator.allows_native_dialogs,
         sta_call_fn=_sta_invoke_sync,
+        on_ui_ready_fn=_on_ui_ready,
+        on_ui_boot_failed_fn=_on_ui_boot_failed,
     )
     guard = DesktopNavigationGuard(bound_port=bound_port, open_external_fn=bridge.open_external_url)
     runtime_ref["guard"] = guard
@@ -1151,11 +1190,14 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
         runtime_ref["boot_exit_code"] = int(exit_code)
         _append_launcher_log(log_path, f"桌面启动屏障失败 ExitCode={exit_code}: {reason}")
         append_boot_log(boot_log_path, "desktop", f"boot barrier failed ExitCode={exit_code}: {reason}")
+        log_note_zh = "Logs: user_data\\logs\\desktop_boot.log"
+        if getattr(boot_writer, "write_failed", False):
+            log_note_zh = f"注意：启动日志未能写入（{boot_writer.last_error}）"
         _show_native_message(
             "YB-Distill 启动失败 / Launch Failed",
             f"独立桌面窗口初始化失败，已中止启动：\n{reason}\n\n"
             f"Desktop initialization failed:\n{reason}\n"
-            "Logs: user_data\\logs\\desktop_boot.log",
+            f"{log_note_zh}",
             is_error=True,
         )
         runtime_ref["barrier_ready_event"].set()
@@ -1177,7 +1219,28 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
                 except Exception:
                     pass
                 form.Close()
-        _sta_invoke_async(_force_close_form)
+        if runtime_ref.get("form") is not None:
+            _sta_invoke_async(_force_close_form)
+        else:
+            # Blank placeholder timeout fallback: destroy pywebview window & exit open WinForms loop
+            try:
+                window.events.closing -= coordinator.handle_closing_event
+            except Exception:
+                pass
+            try:
+                window.destroy()
+            except Exception:
+                pass
+            try:
+                import System.Windows.Forms as WinForms  # type: ignore
+                for f in list(WinForms.Application.OpenForms):
+                    try:
+                        f.Close()
+                    except Exception:
+                        pass
+                WinForms.Application.Exit()
+            except Exception:
+                pass
 
     def _on_boot_page_ready(src_url: str) -> None:
         if runtime_ref["boot_failed_reason"]:
@@ -1185,11 +1248,10 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
         if not bridge._origin_ok():
             _abort_boot_and_exit(f"桥接来源校验未通过：{src_url}", 5)
             return
-        instance_payload["window_ready"] = True
-        _atomic_write_json(paths.instance_file_path, instance_payload)
-        _append_launcher_log(log_path, "桌面窗口屏障就绪并完成授权导航 window_ready=True")
-        append_boot_log(boot_log_path, "desktop", f"window_ready=True source={src_url}")
-        runtime_ref["barrier_ready_event"].set()
+        runtime_ref["nav_completed"] = True
+        runtime_ref["nav_source"] = src_url
+        append_boot_log(boot_log_path, "desktop", f"navigation completed source={src_url}, awaiting UI ready")
+        _maybe_publish_window_ready()
 
     def _install_barrier_and_navigate() -> None:
         if runtime_ref.get("navigated"):
@@ -1267,7 +1329,8 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
     # Never access WinForms/WebView2 COM properties from this background thread!
     def _startup_func() -> None:
         try:
-            loaded_ok = window.events.loaded.wait(timeout=_COLD_START_BUDGET_SEC)
+            rem_loaded = max(0.05, boot_deadline - time.monotonic())
+            loaded_ok = window.events.loaded.wait(timeout=rem_loaded)
             if not loaded_ok:
                 _abort_boot_and_exit("等待空白占位页 loaded 事件超时。", 5)
                 return
@@ -1277,8 +1340,9 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
                 return
             runtime_ref["form"] = native_form
             _sta_invoke_sync(_install_barrier_and_navigate)
-            if not runtime_ref["barrier_ready_event"].wait(timeout=_COLD_START_BUDGET_SEC):
-                _abort_boot_and_exit("等待受信任启动页 NavigationCompleted 超时。", 5)
+            rem_ready = max(0.05, boot_deadline - time.monotonic())
+            if not runtime_ref["barrier_ready_event"].wait(timeout=rem_ready):
+                _abort_boot_and_exit("等待受信任启动页与前端业务初始化就绪超时。", 5)
         except Exception as exc:
             _append_launcher_log(log_path, f"空白占位页屏障异常：\n{traceback.format_exc()}")
             append_boot_log(boot_log_path, "desktop", f"barrier exception:\n{traceback.format_exc()}")

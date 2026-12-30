@@ -775,6 +775,129 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.unroute("**/api/jobs/capture", _mock_capture)
             page.unroute("**/api/jobs/ui_blank_max_job*", _mock_job_detail)
 
+            # Stage 5 R3: M06 state-button parity (queued hides pause; interrupted hides per-item retry)
+            # and M02 pagination race guard (slow Job A page-2 response never overwrites Job B items)
+            def _make_job(jid: str, st: str, total: int = 1, fail_ret: int = 0) -> dict:
+                return {
+                    "job_id": jid,
+                    "status": st,
+                    "total_discovered": total,
+                    "succeeded_count": 0,
+                    "skipped_existing_count": 0,
+                    "skipped_permanent_count": 0,
+                    "failed_retryable_count": fail_ret,
+                    "failed_fatal_count": 0,
+                    "cancelled_count": 0,
+                    "archived": 0,
+                    "discovery_complete": 1,
+                }
+
+            page.evaluate(
+                """() => {
+                    window.__r3_job_state = { active: 'queued' };
+                }"""
+            )
+            def _mock_r3_jobs(route):
+                u = route.request.url
+                if "job_r3_a" in u and "page=2" in u:
+                    time.sleep(0.35)
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_r3_a", "completed", total=100),
+                            "items": [{"work_uid": "u_a2", "item_id": "item_A2", "title": "ITEM_A2_STALE", "status": "succeeded", "delivery_mode": "subtitle_direct"}],
+                            "total": 100, "filtered_total": 100, "offset": 50, "limit": 50,
+                        }),
+                    )
+                    return
+                if "job_r3_a" in u:
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_r3_a", "completed", total=100),
+                            "items": [{"work_uid": "u_a1", "item_id": "item_A1", "title": "ITEM_A1", "status": "succeeded", "delivery_mode": "subtitle_direct"}],
+                            "total": 100, "filtered_total": 100, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                if "job_r3_b" in u:
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_r3_b", "completed", total=1),
+                            "items": [{"work_uid": "u_b1", "item_id": "item_B1", "title": "ITEM_B1_FRESH", "status": "succeeded", "delivery_mode": "subtitle_direct"}],
+                            "total": 1, "filtered_total": 1, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                if "job_r3_int" in u:
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_r3_int", "interrupted", total=1, fail_ret=1),
+                            "items": [{"work_uid": "u_i1", "item_id": "item_I1", "title": "ITEM_I1", "status": "failed_retryable", "error_code": "NET_TIMEOUT"}],
+                            "total": 1, "filtered_total": 1, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                if "job_r3_q" in u:
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_r3_q", "queued", total=1),
+                            "items": [], "total": 1, "filtered_total": 1, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                route.continue_()
+
+            def _mock_r3_retry_switch(route):
+                target = route.request.headers.get("x-test-switch") or "job_r3_q"
+                route.fulfill(
+                    status=202, content_type="application/json",
+                    body=_json.dumps({"ok": True, "job": _make_job(target, "queued" if target == "job_r3_q" else "completed", total=100 if target == "job_r3_a" else 1)}),
+                )
+
+            page.route("**/api/jobs/job_r3_*", _mock_r3_jobs)
+            page.route("**/api/domains/*/retry_failed", _mock_r3_retry_switch)
+
+            # Trigger queued job via domain retry mock
+            page.click("#btnTopicRetryFailed")
+            page.wait_for_timeout(200)
+            assert page.locator("#btnJobPause").is_hidden(), "M06: queued job must hide Pause button"
+
+            # Trigger Job A (total=100), expand detail, click next page (delayed 350ms), immediately switch to Job B
+            page.unroute("**/api/domains/*/retry_failed", _mock_r3_retry_switch)
+            page.route("**/api/domains/*/retry_failed", lambda rt: rt.fulfill(status=202, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_r3_a", "completed", total=100)})))
+            page.click("#btnTopicRetryFailed")
+            page.wait_for_timeout(200)
+            if page.locator("#batchItemsDetailPanel").is_hidden():
+                page.click("#btnBatchToggleDetail")
+                page.wait_for_timeout(200)
+            page.click("#btnBatchNextPage")
+            page.unroute("**/api/domains/*/retry_failed")
+            page.route("**/api/domains/*/retry_failed", lambda rt: rt.fulfill(status=202, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_r3_b", "completed", total=1)})))
+            page.click("#btnTopicRetryFailed")
+            page.wait_for_timeout(600)
+            tbody_txt = page.locator("#batchItemsTableBody").inner_text()
+            assert "ITEM_B1_FRESH" in tbody_txt and "ITEM_A2_STALE" not in tbody_txt, f"M02 race failed: {tbody_txt}"
+
+            # M06: interrupted batch must hide per-item retry buttons and show Resume button
+            page.unroute("**/api/domains/*/retry_failed")
+            page.route("**/api/domains/*/retry_failed", lambda rt: rt.fulfill(status=202, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_r3_int", "interrupted", total=1, fail_ret=1)})))
+            page.click("#btnTopicRetryFailed")
+            page.wait_for_timeout(250)
+            assert page.locator("#btnJobResume").is_visible(), "M06: interrupted job must show Resume button"
+            assert page.locator("[data-batch-retry-uid]").count() == 0, "M06: interrupted job must not show per-item retry buttons"
+
+            page.unroute("**/api/jobs/job_r3_*", _mock_r3_jobs)
+            page.unroute("**/api/domains/*/retry_failed")
+
             browser.close()
     finally:
         server.should_exit = True

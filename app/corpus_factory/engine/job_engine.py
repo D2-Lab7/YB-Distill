@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from ..db import ClientRequestConflictError, StaleExecutionGenError
-from ..security import assert_no_reparse_point, scrub_sensitive_text, validate_safe_slug
+from ..db import ClientRequestConflictError, DatabaseRecoveryRequiredError, StaleExecutionGenError
+from ..security import assert_no_reparse_point, sanitize_persisted_options, scrub_sensitive_text, validate_safe_slug
 from .error_classifier import classify_error, ErrorClass
 from .recovery import (commit_payload, encode, item_fields, metadata,
                        publish_artifacts_with_journal, uid_of)
@@ -212,6 +212,7 @@ class CaptureJobEngine:
         self._slot_worker = None
         self._last_results = {}
         self._last_errors = {}
+        self._last_callback_errors = {}
 
     def has_active_job_conflict(self, **filters):
         return has_active_job_conflict(self.db, **filters)
@@ -232,6 +233,7 @@ class CaptureJobEngine:
             import hashlib
             opts["initial_items_sha256"] = hashlib.sha256(encode(rows).encode()).hexdigest()
             fields.setdefault("discovery_complete", 1)
+        opts = sanitize_persisted_options(opts)
         fields["options_json"] = encode(opts)
         jid = fields.setdefault("job_id", uuid4().hex)
         with self.db.transaction() as con:
@@ -394,6 +396,11 @@ class CaptureJobEngine:
                 if uid not in latest_by_uid:
                     latest_by_uid[uid] = row
             groups = {}
+            exec_opt_keys = (
+                "retain_raw_media", "visual_demo", "user_note", "perspective", "local_media_path",
+                "whisper_model", "device_mode", "asr_language", "output_language", "model_mirror",
+                "min_free_disk_gb", "max_keyframes", "sample_fps",
+            )
             for uid, row in latest_by_uid.items():
                 if uid in active_uids or uid in done_uids:
                     continue
@@ -402,12 +409,15 @@ class CaptureJobEngine:
                 )
                 if not hit:
                     continue
-                gkey = (row["platform"], row["creator_slug"])
-                groups.setdefault(gkey, []).append(row)
+                raw_opts = sanitize_persisted_options(json.loads(row.get("options_json") or "{}"))
+                norm_opts = {k: raw_opts[k] for k in exec_opt_keys if k in raw_opts}
+                norm_key = encode(norm_opts)
+                gkey = (row["platform"], row["creator_slug"], norm_key)
+                groups.setdefault(gkey, (raw_opts, []))[1].append(row)
             if not groups:
                 raise JobConflictError("NO_RETRYABLE_ITEMS")
             created_jobs = []
-            for (plat, slug), items in groups.items():
+            for (plat, slug, _norm_key), (clean_opts, items) in groups.items():
                 sample = items[0]
                 child = self.db.create_job_in_tx(
                     con,
@@ -416,7 +426,7 @@ class CaptureJobEngine:
                     creator_slug=slug,
                     creator_name=sample.get("creator_name", ""),
                     target_url=sample.get("target_url", ""),
-                    options_json=sample.get("options_json", "{}"),
+                    options_json=encode(clean_opts),
                     parent_job_id=sample["job_id"],
                     job_kind="retry_failed_pool",
                     target_kind="retry_batch",
@@ -475,46 +485,83 @@ class CaptureJobEngine:
             return self._last_results.get(job_id), self._last_errors.get(job_id)
 
     def _slot_worker_loop(self):
-        while True:
-            with self._queue_lock:
-                if not self._pending_queue:
-                    self._slot_worker = None
-                    return
-                entry = self._pending_queue.popleft()
-                self._queued_handles.pop(entry["job_id"], None)
-            jid = entry["job_id"]
-            res_ev = entry["res_event"]
-            ext_cancel = entry["ext_cancel"]
-            result = None
-            err = None
-            try:
-                if res_ev.is_set() or (ext_cancel is not None and ext_cancel.is_set()):
-                    result = self.cancel(jid)
-                else:
-                    cur = self.db.get_job(jid)
-                    if cur and cur["status"] in ("queued", "discovering", "running"):
-                        result = self.run_job(jid, processor=entry["processor"], fetch_page=entry["fetch_page"])
-                    else:
-                        result = cur
-            except BaseException as exc:
-                err = exc
-            finally:
+        import logging as _logging
+
+        def _drain_remaining(reason_exc):
+            while True:
                 with self._queue_lock:
-                    self._last_results[jid] = result
-                    if err is not None:
-                        self._last_errors[jid] = err
-                    else:
-                        self._last_errors.pop(jid, None)
-                    if len(self._last_results) > 256:
-                        oldest = next(iter(self._last_results))
-                        self._last_results.pop(oldest, None)
-                        self._last_errors.pop(oldest, None)
+                    if not self._pending_queue:
+                        self._slot_worker = None
+                        return
+                    rem = self._pending_queue.popleft()
+                    self._queued_handles.pop(rem["job_id"], None)
+                    self._last_errors[rem["job_id"]] = reason_exc
                 try:
-                    if entry["on_complete"] is not None:
-                        entry["on_complete"](jid, result, err)
+                    self.cancel(rem["job_id"])
+                except Exception:
+                    pass
+                self.registry.unregister(rem["reservation"])
+                rem["done_ev"].set()
+
+        fatal_exc = None
+        try:
+            while True:
+                with self._queue_lock:
+                    if not self._pending_queue:
+                        self._slot_worker = None
+                        return
+                    entry = self._pending_queue.popleft()
+                    self._queued_handles.pop(entry["job_id"], None)
+                jid = entry["job_id"]
+                res_ev = entry["res_event"]
+                ext_cancel = entry["ext_cancel"]
+                result = None
+                err = None
+                try:
+                    if res_ev.is_set() or (ext_cancel is not None and ext_cancel.is_set()):
+                        result = self.cancel(jid)
+                    else:
+                        cur = self.db.get_job(jid)
+                        if cur and cur["status"] in ("queued", "discovering", "running"):
+                            result = self.run_job(jid, processor=entry["processor"], fetch_page=entry["fetch_page"])
+                        else:
+                            result = cur
+                except BaseException as exc:
+                    err = exc
                 finally:
+                    with self._queue_lock:
+                        self._last_results[jid] = result
+                        if err is not None:
+                            self._last_errors[jid] = err
+                        else:
+                            self._last_errors.pop(jid, None)
+                        if len(self._last_results) > 256:
+                            oldest = next(iter(self._last_results))
+                            self._last_results.pop(oldest, None)
+                            self._last_errors.pop(oldest, None)
+                    if entry["on_complete"] is not None:
+                        try:
+                            entry["on_complete"](jid, result, err)
+                        except BaseException as cb_exc:
+                            _logging.exception("FIFO 完成回调异常 job_id=%s", jid, exc_info=cb_exc)
+                            with self._queue_lock:
+                                self._last_callback_errors[jid] = cb_exc
+                            if isinstance(cb_exc, DatabaseRecoveryRequiredError):
+                                fatal_exc = cb_exc
+                                with self.registry.active_work_registry_lock:
+                                    self.registry._accepting_new_work = False
                     self.registry.unregister(entry["reservation"])
                     entry["done_ev"].set()
+                if fatal_exc is not None:
+                    _drain_remaining(fatal_exc)
+                    return
+        except BaseException as loop_exc:
+            _logging.exception("FIFO Worker 未预期异常退出", exc_info=loop_exc)
+            _drain_remaining(loop_exc)
+        finally:
+            with self._queue_lock:
+                if not self._pending_queue and self._slot_worker is threading.current_thread():
+                    self._slot_worker = None
 
     def insert_discovery_page(self, token, works, cursor, *, complete=False, stop_reason="", rejected_count=0):
         rows = [item_fields(w) for w in works]
@@ -550,23 +597,15 @@ class CaptureJobEngine:
                 WHERE job_id IN (?,?) UNION SELECT work_uid FROM works WHERE domain=?""",
                 (token.job_id, job["parent_job_id"], job["domain"]))}
 
-        def scan(index, probe=False):
-            token.check()
-            try:
-                page = fetch_page(index, token)
-            except Exception as exc:
-                if getattr(exc, "partial_works", None):
-                    cursor.update(getattr(exc, "cursor", {}))
-                    self.insert_discovery_page(token, exc.partial_works, cursor)
-                raise
+        def _apply_works_to_tracker(works, *, probe=False):
             rows, ids, hit = [], [], False
-            for work in page.works:
+            for work in works:
                 key = item_fields(work)["work_uid"]
                 hit |= key in known
                 ids.append(work.item_id)
                 old = self.db.get_by_uid(key) if key in known else None
                 already_done = bool(old and old["status"] == "completed")
-                # P2-05: Never exceed max_items during resume head probe; separate anchor scan from enqueue quota.
+                # P2-05 / M03: Never exceed max_items during probe OR partial_works exception recovery.
                 at_cap_before = (
                     tracker.max_items is not None
                     and tracker.new_eligible_count >= tracker.max_items
@@ -582,6 +621,30 @@ class CaptureJobEngine:
                 if stop and (not probe or tracker.stop_reason == "max_items"):
                     break
             max_items_hit = tracker.stopped_early and tracker.stop_reason == "max_items"
+            return rows, ids, hit, max_items_hit
+
+        def scan(index, probe=False):
+            token.check()
+            try:
+                page = fetch_page(index, token)
+            except Exception as exc:
+                partial = getattr(exc, "partial_works", None)
+                if partial:
+                    cursor.update(getattr(exc, "cursor", {}))
+                    p_rows, p_ids, _p_hit, p_cap = _apply_works_to_tracker(partial, probe=probe)
+                    cursor["tracker"] = tracker.to_state_dict()
+                    for rw in p_rows:
+                        known.add(item_fields(rw)["work_uid"])
+                    self.insert_discovery_page(
+                        token, p_rows, cursor,
+                        complete=p_cap,
+                        stop_reason="max_items" if p_cap else "",
+                        rejected_count=max(0, len(p_ids) - len(p_rows)),
+                    )
+                raise
+            rows, ids, hit, max_items_hit = _apply_works_to_tracker(page.works, probe=probe)
+            for rw in rows:
+                known.add(item_fields(rw)["work_uid"])
             done = page.discovery_complete or max_items_hit or (tracker.stopped_early and not probe)
             reason = tracker.stop_reason or page.stop_reason
             if not probe or done:
@@ -821,7 +884,7 @@ class CaptureJobEngine:
         return disc
 
     def _effective_options(self, job):
-        opts = dict(json.loads(job.get("options_json") or "{}"))
+        opts = sanitize_persisted_options(json.loads(job.get("options_json") or "{}"))
         if self.config_store is not None:
             cfg = self.config_store.get_internal()
             compute = cfg.get("compute") or {}
@@ -832,8 +895,9 @@ class CaptureJobEngine:
             opts.setdefault("asr_language", str(compute.get("asr_language") or "auto"))
             opts.setdefault("output_language", str(compute.get("output_language") or "zh-CN"))
             opts.setdefault("model_mirror", str(network.get("model_mirror") or "hf-mirror"))
-            opts.setdefault("youtube_proxy", str(network.get("youtube_proxy") or ""))
-            opts.setdefault("min_free_disk_gb", float(server_cfg.get("min_free_disk_gb") or 2.0))
+            raw_min = server_cfg.get("min_free_disk_gb")
+            min_gb = 2.0 if (raw_min is None or (isinstance(raw_min, str) and not raw_min.strip())) else float(raw_min)
+            opts.setdefault("min_free_disk_gb", min_gb)
         return opts
 
     def _effective_archive_dir(self, opts):
@@ -936,10 +1000,12 @@ class CaptureJobEngine:
             dst_p = tmp / f"{item_id}{src_p.suffix or '.mp4'}"
             shutil.copy2(src_p, dst_p)
             video_file = dst_p
-        elif platform == "youtube" and resolved.video_url.startswith(("http://", "https://")):
+        elif platform == "youtube":
             video_file = _call_compatible(
                 adapter.download_media, canonical_url, tmp, item_id=item_id, cancel_event=event
             )
+            if not video_file or not Path(video_file).is_file():
+                raise ValueError("MEDIA_UNAVAILABLE: 未获取到可归档的真实原视频文件。")
         elif platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
             video_file = adapter.download_media(resolved, tmp, stop_event=event)
         else:

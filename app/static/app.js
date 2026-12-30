@@ -46,6 +46,8 @@
     jobDetailPage: 1,
     jobDetailLimit: 50,
     jobDetailTotal: 0,
+    jobDetailReqGen: 0,
+    jobDetailAbort: null,
     itemStatusFilter: "all",
     interruptedJobs: [],
   };
@@ -178,12 +180,34 @@
     return String((err && err.message) || err || "");
   }
 
+  function withTimeout(promise, ms, label) {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label}_timeout`)), Math.max(100, ms));
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
   async function initDesktopBridge() {
     const hasWv = Boolean(window.pywebview || (window.chrome && window.chrome.webview));
     if (!hasWv) return true;
+    const deadline = Date.now() + 6000;
+    const remaining = () => Math.max(100, deadline - Date.now());
+    const reportFail = async (reason) => {
+      state.desktopBridgeFailed = true;
+      showToast(t("desktop.bridge_init_failed"), true);
+      try {
+        if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_boot_failed === "function") {
+          await window.pywebview.api.notify_ui_boot_failed(String(reason || "bridge_init_failed"));
+        }
+      } catch (_) {}
+      return false;
+    };
     if (!(window.pywebview && window.pywebview.api)) {
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 6000);
+        const timer = setTimeout(resolve, remaining());
         window.addEventListener("pywebviewready", () => {
           clearTimeout(timer);
           resolve();
@@ -191,35 +215,27 @@
       });
     }
     if (!(window.pywebview && window.pywebview.api)) {
-      state.desktopBridgeFailed = true;
-      showToast(t("desktop.bridge_init_failed"), true);
-      return false;
+      return reportFail("pywebview_api_missing");
     }
     try {
       const api = window.pywebview.api;
-      const caps = await api.get_capabilities();
+      const caps = await withTimeout(Promise.resolve(api.get_capabilities()), remaining(), "get_capabilities");
       if (!caps || caps.ok === false) {
-        state.desktopBridgeFailed = true;
-        showToast(t("desktop.bridge_init_failed"), true);
-        return false;
+        return reportFail("get_capabilities_failed");
       }
       if (caps.desktop) {
         state.isDesktop = true;
         state.desktopCaps = caps;
-        const tok = await api.get_session_token();
+        const tok = await withTimeout(Promise.resolve(api.get_session_token()), remaining(), "get_session_token");
         if (!tok) {
-          state.desktopBridgeFailed = true;
-          showToast(t("desktop.bridge_init_failed"), true);
-          return false;
+          return reportFail("get_session_token_empty");
         }
         desktopSessionToken = String(tok);
         document.querySelectorAll(".desktop-only").forEach((el) => el.classList.remove("hidden"));
       }
       return true;
-    } catch (_) {
-      state.desktopBridgeFailed = true;
-      showToast(t("desktop.bridge_init_failed"), true);
-      return false;
+    } catch (err) {
+      return reportFail(err && err.message ? err.message : "bridge_exception");
     }
   }
 
@@ -1086,6 +1102,16 @@
   function renderJobReport(job, items = null) {
     const card = $("batchReportCard");
     if (!card || !job) return;
+    const prevJobId = state.activeJobId;
+    if (prevJobId && prevJobId !== job.job_id) {
+      // M02: Invalidate any in-flight detail/pagination/filter request from the previous batch
+      state.jobDetailReqGen += 1;
+      if (state.jobDetailAbort) {
+        try { state.jobDetailAbort.abort(); } catch (_) {}
+        state.jobDetailAbort = null;
+      }
+      state.jobDetailPage = 1;
+    }
     state.activeJobId = job.job_id;
     state.activeJob = job;
     if (Array.isArray(items)) state.activeJobItems = items;
@@ -1134,7 +1160,8 @@
     }
 
     const active = !TERMINAL_JOB_STATUSES.has(st);
-    $("btnJobPause").classList.toggle("hidden", !(st === "running" || st === "discovering" || st === "queued"));
+    // M06: Match backend JOB_ALLOWED_TRANSITIONS (queued cannot pause directly)
+    $("btnJobPause").classList.toggle("hidden", !(st === "running" || st === "discovering"));
     $("btnJobResume").classList.toggle("hidden", !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(st));
     $("btnJobCancel").classList.toggle("hidden", !active);
     $("btnJobArchive").classList.toggle("hidden", active || Boolean(job.archived));
@@ -1191,10 +1218,11 @@
       tbody.innerHTML = `<tr><td colspan="5" class="empty-row">${escapeHtml(t("batch.empty_detail"))}</td></tr>`;
       return;
     }
+    const parentTerminal = Boolean(state.activeJob && TERMINAL_JOB_STATUSES.has(state.activeJob.status));
     tbody.innerHTML = rows.map((r) => {
       const dbadge = formatDeliveryBadge(r);
       const reason = formatErrorReason(r.error_code, r.error_message);
-      const canRetry = ["failed_retryable", "failed_fatal", "interrupted"].includes(r.status);
+      const canRetry = parentTerminal && ["failed_retryable", "failed_fatal", "interrupted"].includes(r.status);
       return `
         <tr>
           <td>${escapeHtml(r.title || r.item_id)}</td>
@@ -1233,6 +1261,39 @@
       signal ? { signal } : {}
     );
     return resp.json();
+  }
+
+  async function fetchAndApplyActiveJobDetail(jobId, page, filter) {
+    if (!jobId) return;
+    state.jobDetailReqGen += 1;
+    const myGen = state.jobDetailReqGen;
+    if (state.jobDetailAbort) {
+      try { state.jobDetailAbort.abort(); } catch (_) {}
+      state.jobDetailAbort = null;
+    }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.jobDetailAbort = ctrl;
+    const targetPage = Math.max(1, Number(page || 1));
+    const targetFilter = filter || "all";
+    try {
+      const detail = await fetchJobDetailPage(jobId, targetPage, targetFilter, ctrl ? ctrl.signal : undefined);
+      if (
+        myGen !== state.jobDetailReqGen ||
+        state.activeJobId !== jobId ||
+        Number(state.jobDetailPage || 1) !== targetPage ||
+        (state.jobDetailFilter || "all") !== targetFilter
+      ) {
+        return;
+      }
+      state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
+      state.activeJobItems = detail.items || [];
+      renderBatchItemsDetail();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (myGen === state.jobDetailReqGen) showToast(formatErr(err), true);
+    } finally {
+      if (state.jobDetailAbort === ctrl) state.jobDetailAbort = null;
+    }
   }
 
   async function pollJobStatus(jobId) {
@@ -1308,6 +1369,7 @@
           const latest = activeOne || jobs[0];
           state.jobDetailPage = 1;
           const detail = await fetchJobDetailPage(latest.job_id, 1, state.jobDetailFilter || "all");
+          if (state.activeJobId) return;
           state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
           renderJobReport(detail.job, detail.items || []);
           if (activeOne) {
@@ -2521,11 +2583,8 @@
     $("btnBatchToggleDetail").addEventListener("click", async () => {
       state.jobDetailExpanded = !state.jobDetailExpanded;
       if (state.jobDetailExpanded && state.activeJobId) {
-        try {
-          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage || 1, state.jobDetailFilter || "all");
-          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
-          state.activeJobItems = detail.items || [];
-        } catch (err) { showToast(formatErr(err), true); }
+        await fetchAndApplyActiveJobDetail(state.activeJobId, state.jobDetailPage || 1, state.jobDetailFilter || "all");
+        return;
       }
       renderBatchItemsDetail();
     });
@@ -2533,12 +2592,7 @@
       $("btnBatchPrevPage").addEventListener("click", async () => {
         if (!state.activeJobId || (state.jobDetailPage || 1) <= 1) return;
         state.jobDetailPage -= 1;
-        try {
-          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
-          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
-          state.activeJobItems = detail.items || [];
-          renderBatchItemsDetail();
-        } catch (err) { showToast(formatErr(err), true); }
+        await fetchAndApplyActiveJobDetail(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
       });
     }
     if ($("btnBatchNextPage")) {
@@ -2547,12 +2601,7 @@
         const totalPages = Math.max(1, Math.ceil((state.jobDetailTotal || 0) / state.jobDetailLimit));
         if ((state.jobDetailPage || 1) >= totalPages) return;
         state.jobDetailPage += 1;
-        try {
-          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
-          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
-          state.activeJobItems = detail.items || [];
-          renderBatchItemsDetail();
-        } catch (err) { showToast(formatErr(err), true); }
+        await fetchAndApplyActiveJobDetail(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
       });
     }
     document.querySelectorAll("[data-kpi-filter]").forEach((btn) => {
@@ -2561,11 +2610,8 @@
         state.jobDetailPage = 1;
         state.jobDetailExpanded = true;
         if (state.activeJobId) {
-          try {
-            const detail = await fetchJobDetailPage(state.activeJobId, 1, state.jobDetailFilter);
-            state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
-            state.activeJobItems = detail.items || [];
-          } catch (err) { showToast(formatErr(err), true); }
+          await fetchAndApplyActiveJobDetail(state.activeJobId, 1, state.jobDetailFilter);
+          return;
         }
         renderBatchItemsDetail();
       });
@@ -2591,7 +2637,9 @@
           body: { include_upcoming: includeUpcoming },
         });
         const data = await resp.json();
-        showToast(t("batch.retry_started"));
+        const jobList = Array.isArray(data.jobs) ? data.jobs : (data.job ? [data.job] : []);
+        const suffix = jobList.length > 1 ? ` (${jobList.length} / ${data.total_items || 0})` : "";
+        showToast(t("batch.retry_started") + suffix);
         if (data.job) {
           setCapturePane("creator");
           state.jobDetailPage = 1;
@@ -3159,6 +3207,9 @@
     try {
       await loadSettings();
       await refreshStatus();
+      if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_ready === "function") {
+        await window.pywebview.api.notify_ui_ready({ url: location.href });
+      }
       await Promise.all([
         refreshDouyinAuthStatus({ quiet: true }),
         refreshYoutubeAuthStatus(),
@@ -3168,6 +3219,12 @@
         loadRecentJobsForBanner(),
       ]);
     } catch (err) {
+      if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_boot_failed === "function") {
+        state.desktopBridgeFailed = true;
+        try {
+          await window.pywebview.api.notify_ui_boot_failed(String(err && err.message ? err.message : err));
+        } catch (_) {}
+      }
       showToast(formatErr(err), true);
     }
   }

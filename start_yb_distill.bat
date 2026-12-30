@@ -66,6 +66,14 @@ if not exist "%VENV_PY%" (
 )
 
 cd /d "%REPO_ROOT%"
+if /I "%ENTRY_MOD%"=="corpus_factory.desktop" (
+    if "%NO_PAUSE%"=="1" (
+        call "%~dp0run_dev.bat" --no-pause %PASS_ARGS%
+    ) else (
+        call "%~dp0run_dev.bat" %PASS_ARGS%
+    )
+    exit /b %ERRORLEVEL%
+)
 "%VENV_PY%" -B -m %ENTRY_MOD% %PASS_ARGS%
 set "EXIT_RC=%ERRORLEVEL%"
 if not "%EXIT_RC%"=="0" (

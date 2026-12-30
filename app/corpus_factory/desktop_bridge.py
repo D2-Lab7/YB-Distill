@@ -144,6 +144,8 @@ class DesktopBridge:
         allows_dialogs_fn: Callable[[], bool] | None = None,
         sta_call_fn: Callable[[Callable[[], Any]], Any] | None = None,
         dialog_handlers: dict[str, Callable[..., Any]] | None = None,
+        on_ui_ready_fn: Callable[[dict[str, Any]], Any] | None = None,
+        on_ui_boot_failed_fn: Callable[[str], Any] | None = None,
     ) -> None:
         self._app = app
         self._bound_port = int(bound_port)
@@ -154,6 +156,8 @@ class DesktopBridge:
         self._allows_dialogs_fn = allows_dialogs_fn or (lambda: True)
         self._sta_call_fn = sta_call_fn
         self._dialog_handlers = dict(dialog_handlers or {})
+        self._on_ui_ready_fn = on_ui_ready_fn
+        self._on_ui_boot_failed_fn = on_ui_boot_failed_fn
         self._allowlist_lock = threading.Lock()
         self._revealed_allowlist: dict[str, Path] = {}
         self._local_media_tokens: dict[str, Path] = {}
@@ -206,6 +210,22 @@ class DesktopBridge:
             return ""
         mgr = getattr(self._app.state, "session_token_manager", None)
         return str(mgr.session_token) if mgr is not None else ""
+
+    def notify_ui_ready(self, detail: dict[str, Any] | None = None) -> dict[str, Any]:
+        ok, code = self._assert_trusted(check_shutdown=False)
+        if not ok:
+            return {"ok": False, "code": code}
+        if callable(self._on_ui_ready_fn):
+            self._on_ui_ready_fn(dict(detail or {}))
+        return {"ok": True}
+
+    def notify_ui_boot_failed(self, reason: str = "") -> dict[str, Any]:
+        ok, code = self._assert_trusted(check_shutdown=False)
+        if not ok:
+            return {"ok": False, "code": code}
+        if callable(self._on_ui_boot_failed_fn):
+            self._on_ui_boot_failed_fn(str(reason or "ui_boot_failed"))
+        return {"ok": True}
 
     def pick_directory(self, purpose: str, initial_dir: str = "") -> dict[str, Any]:
         ok, code = self._assert_trusted(check_shutdown=True)

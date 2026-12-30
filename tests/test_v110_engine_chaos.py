@@ -1056,3 +1056,182 @@ def test_stage5_r2_multivolume_staging_and_rollback(runtime, tmp_path):
     finally:
         if alt_base is not None and alt_base.exists():
             shutil.rmtree(alt_base, ignore_errors=True)
+
+
+def test_stage5_r3_fifo_worker_survives_callback_error_and_drains_on_recovery(runtime):
+    """H02: Ordinary on_complete error keeps FIFO worker alive; DatabaseRecoveryRequiredError drains queue."""
+    from corpus_factory.db import DatabaseRecoveryRequiredError
+
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    engine._process_adapter = lambda *a: {}
+    j1 = engine.create_job(platform="youtube", domain="d", items=[work(1)], client_request_id="cb1")
+    j2 = engine.create_job(platform="youtube", domain="d", items=[work(2)], client_request_id="cb2")
+
+    def _boom_cb(*_a):
+        raise OSError("transient projection error")
+
+    e1 = engine.submit_job(j1["job_id"], on_complete=_boom_cb)
+    e2 = engine.submit_job(j2["job_id"])
+    assert e1.wait(5) and e2.wait(5)
+    assert engine.db.get_job(j1["job_id"])["status"] == "completed"
+    assert engine.db.get_job(j2["job_id"])["status"] == "completed"
+    assert j1["job_id"] in engine._last_callback_errors
+    assert not engine.registry.has_active_work()
+
+    j3 = engine.create_job(platform="youtube", domain="d", items=[work(3)], client_request_id="cb3")
+    j4 = engine.create_job(platform="youtube", domain="d", items=[work(4)], client_request_id="cb4")
+    entered3 = threading.Event()
+    release3 = threading.Event()
+
+    def _slow3(*_a):
+        entered3.set()
+        release3.wait(5)
+        return {}
+
+    def _fatal_cb(*_a):
+        raise DatabaseRecoveryRequiredError("DB_RECOVERY_REQUIRED")
+
+    e3 = engine.submit_job(j3["job_id"], processor=lambda r, t: _slow3(r, t), on_complete=_fatal_cb)
+    assert entered3.wait(3)
+    e4 = engine.submit_job(j4["job_id"])
+    release3.set()
+    assert e3.wait(5) and e4.wait(5)
+    assert not engine.registry.accepting_new_work
+    assert not engine.registry.has_active_work()
+
+
+def test_stage5_r3_sync_wait_timeout_returns_202_not_completed(runtime, monkeypatch):
+    """H03: Sync compatibility endpoints return 202 SYNC_WAIT_TIMEOUT instead of fake 200 completed."""
+    app = create_app(runtime_paths=runtime)
+    app.state.sync_wait_timeout_sec = 0.15
+    engine = app.state.job_engine
+    release = threading.Event()
+    monkeypatch.setattr(engine.adapters["youtube"], "discover_page", lambda *a, **kw: DiscoveryResult([work(1)]))
+
+    def _hang(*_a):
+        release.wait(5.0)
+        return {}
+
+    monkeypatch.setattr(engine, "_process_adapter", _hang)
+    client = TestClient(app, base_url="http://localhost")
+    try:
+        r = client.post("/api/creators/harvest", json={"url": "https://www.youtube.com/@demo", "domain": "d", "creator_slug": "c"})
+        assert r.status_code == 202
+        body = r.json()
+        assert body["ok"] is False and body["code"] == "SYNC_WAIT_TIMEOUT"
+    finally:
+        release.set()
+        wait_idle(engine.registry)
+
+
+def test_stage5_r3_retry_domain_failed_preserves_distinct_configs(runtime, monkeypatch):
+    """H06: Heterogeneous historical jobs in the same creator_slug MUST NOT share options_json."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    engine.create_job(
+        job_id="het_1", platform="youtube", domain="d", creator_slug="c",
+        options={"user_note": "note1", "retain_raw_media": True},
+        items=[work(1)],
+    )
+    engine.create_job(
+        job_id="het_2", platform="youtube", domain="d", creator_slug="c",
+        options={"user_note": "note2", "retain_raw_media": False},
+        items=[work(2)],
+    )
+    with engine.db.transaction() as con:
+        for jid in ("het_1", "het_2"):
+            con.execute("UPDATE capture_job_items SET status='failed_retryable', error_code='NET_TIMEOUT' WHERE job_id=?", (jid,))
+            engine.db.update_job_in_tx(con, jid, 0, status="completed_with_issues", failed_retryable_count=1, pending_count=0)
+    monkeypatch.setattr(engine, "_process_adapter", lambda *a: {})
+    client = TestClient(app, base_url="http://localhost")
+    r = client.post("/api/domains/d/retry_failed", json={})
+    assert r.status_code == 202
+    jobs = r.json()["jobs"]
+    assert len(jobs) == 2
+    by_note = {json.loads(j["options_json"])["user_note"]: json.loads(j["options_json"]) for j in jobs}
+    assert by_note["note1"]["retain_raw_media"] is True
+    assert by_note["note2"]["retain_raw_media"] is False
+    wait_idle(engine.registry)
+
+
+def test_stage5_r3_no_proxy_secret_in_jobs_or_projection_and_zero_disk_preserved(runtime, monkeypatch):
+    """H07 & M07: Proxy auth never leaks into options_json/suspended_task; min_free_disk_gb=0.0 is preserved."""
+    fake_proxy = "http://sample-user:sample-pass@proxy.example.invalid:8080"
+    app = create_app(runtime_paths=runtime)
+    app.state.config_store.update({
+        "network": {"youtube_proxy": fake_proxy},
+        "server": {"min_free_disk_gb": 0.0},
+    })
+    engine = app.state.job_engine
+    monkeypatch.setattr(engine.adapters["youtube"], "discover_page", lambda *a, **kw: DiscoveryResult([work(1)]))
+    monkeypatch.setattr(engine, "_process_adapter", lambda *a: {})
+    client = TestClient(app, base_url="http://localhost")
+    r = client.post("/api/jobs/capture", json={"url": "https://www.youtube.com/@demo", "domain": "d"})
+    assert r.status_code == 202
+    jid = r.json()["job"]["job_id"]
+    raw_opts = engine.db.get_job(jid)["options_json"]
+    assert "sample-pass" not in raw_opts and "youtube_proxy" not in raw_opts
+    assert json.loads(raw_opts)["min_free_disk_gb"] == 0.0
+    assert "sample-pass" not in client.get(f"/api/jobs/{jid}").text
+    wait_idle(engine.registry)
+
+
+def test_stage5_r3_partial_works_exception_respects_max_items(runtime):
+    """M03: VerificationRequiredError(partial_works=...) uses tracker cap so max_items=1 never enqueues 2."""
+    from corpus_factory.adapters.base import VerificationRequiredError
+
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    engine.create_job(
+        job_id="part_cap", platform="youtube", domain="d", creator_slug="c",
+        options={"max_items": 1, "auto_consume": False}, discovery_complete=0,
+    )
+    engine.db.update_job("part_cap", 0, status="discovering")
+    tok1 = JobRunToken("part_cap", 0)
+
+    def _p1(_idx, _tok):
+        raise VerificationRequiredError("captcha", partial_works=[work(1), work(2)], cursor={"next_page_index": 1})
+
+    with pytest.raises(VerificationRequiredError):
+        engine.discover_pages(tok1, _p1)
+    assert engine.db.get_job("part_cap")["total_discovered"] == 1
+    assert engine.db.get_job("part_cap")["discovery_stop_reason"] == "max_items"
+
+
+def test_stage5_r3_cancel_failure_preserves_projection_and_yt_split_redownload(runtime, monkeypatch):
+    """M04 & M08: Cancel failure returns 500 & keeps projection; YouTube split-format redownload ignores empty video_url."""
+    from types import SimpleNamespace
+
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    engine.create_job(job_id="p_keep", platform="youtube", domain="d", creator_slug="c", items=[work(1)])
+    engine.db.update_job("p_keep", 0, status="paused_auth")
+    app.state.suspended_store.sync_from_jobs([engine.db.get_job("p_keep")])
+
+    def _fail_cancel(_jid):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(engine, "cancel", _fail_cancel)
+    client = TestClient(app, base_url="http://localhost")
+    r_fail = client.delete("/api/tasks/suspended?task_id=p_keep")
+    assert r_fail.status_code == 500 and r_fail.json()["code"] == "CANCEL_FAILED"
+    assert app.state.suspended_store.load("p_keep") is not None
+
+    # M08: YouTube resolve_single returns video_url="" (split formats), download_media still invoked by canonical_url
+    w = WorkMetadata(platform="youtube", item_id="ytSplit0001", domain="d", creator_slug="_singles",
+                     work_type="video", canonical_url="https://www.youtube.com/watch?v=ytSplit0001", harvest_scope="single")
+    uid = app.state.db.upsert_work(w, status="completed")
+    dl_file = runtime.tmp_dir / "yt_split_dl.mp4"
+    dl_file.parent.mkdir(parents=True, exist_ok=True)
+    dl_file.write_bytes(b"FAKE_SPLIT_MP4")
+    called = {"dl": 0}
+    monkeypatch.setattr(engine.adapters["youtube"], "resolve_single", lambda *a, **kw: replace(w, video_url=""))
+    monkeypatch.setattr(engine.adapters["youtube"], "download_media", lambda url, tmp, **kw: (called.__setitem__("dl", called["dl"] + 1) or dl_file))
+    monkeypatch.setattr("corpus_factory.media.ffmpeg_tools.probe_media_info", lambda *a, **kw: SimpleNamespace(streams={"video", "audio"}, duration_sec=5.0, width=1280, height=720))
+
+    r_rd = client.post(f"/api/items/{uid}/redownload_media", json={"async_mode": True})
+    assert r_rd.status_code == 202
+    wait_idle(engine.registry)
+    assert called["dl"] == 1, engine.db.list_items(r_rd.json()["job"]["job_id"])[0]["error_message"]
+    assert engine.db.get_job(r_rd.json()["job"]["job_id"])["status"] == "completed"

@@ -93,23 +93,26 @@ if "%DO_RESTART%"=="1" (
 )
 
 cd /d "%REPO_ROOT%"
-if "%MODE%"=="headless" (
-    echo [YB-Distill] Starting headless server mode...
-    "%PY_EXE%" -B -m corpus_factory.server %PASS_ARGS%
-    set "HEADLESS_RC=%ERRORLEVEL%"
-    if not "%HEADLESS_RC%"=="0" (
-        echo [ERROR] YB-Distill headless server exited with code %HEADLESS_RC%.
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ud=$env:CF_USER_DATA_DIR; $lp=Join-Path $ud 'logs\desktop_boot.log'; if (-not (Test-Path -LiteralPath $lp)) { $lp=Join-Path $ud 'logs\launcher.log' }; if (Test-Path -LiteralPath $lp) { Write-Host '--- Last 40 log lines ---'; Get-Content -LiteralPath $lp -Tail 40 -Encoding UTF8 }"
-        if "%NO_PAUSE%"=="0" pause
-        exit /b %HEADLESS_RC%
-    )
-    exit /b 0
-)
+if "%MODE%"=="headless" goto run_headless
+goto run_desktop
 
+:run_headless
+echo [YB-Distill] Starting headless server mode...
+"%PY_EXE%" -B -m corpus_factory.server %PASS_ARGS%
+set "HEADLESS_RC=%ERRORLEVEL%"
+if not "%HEADLESS_RC%"=="0" (
+    echo [ERROR] YB-Distill headless server exited with code %HEADLESS_RC%.
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$ud=$env:CF_USER_DATA_DIR; $lp=Join-Path $ud 'logs\desktop_boot.log'; if (-not (Test-Path -LiteralPath $lp)) { $lp=Join-Path $ud 'logs\launcher.log' }; if (Test-Path -LiteralPath $lp) { Write-Host '--- Last 40 log lines ---'; Get-Content -LiteralPath $lp -Tail 40 -Encoding UTF8 }"
+    if "%NO_PAUSE%"=="0" pause
+    exit /b %HEADLESS_RC%
+)
+exit /b 0
+
+:run_desktop
 set "LAUNCH_PY=%PY_EXE%"
 if defined PYW_EXE set "LAUNCH_PY=%PYW_EXE%"
 set "CF_REDIRECT_STDIO_TO_LOG=1"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ud=$env:CF_USER_DATA_DIR; $py=$env:LAUNCH_PY; $repo=$env:REPO_ROOT; $pass=($env:PASS_ARGS -split '\s+' | Where-Object { $_ }); $instFile=Join-Path $ud 'tmp\server_instance.json'; $bootLog=Join-Path $ud 'logs\desktop_boot.log'; $oldLog=Join-Path $ud 'logs\launcher.log'; $waitSec=15; if ($env:CF_BOOT_WAIT_SEC) { [void][int]::TryParse($env:CF_BOOT_WAIT_SEC, [ref]$waitSec) }; if ($waitSec -lt 5) { $waitSec=15 }; $nonce=[Guid]::NewGuid().ToString('N'); $env:CF_LAUNCH_NONCE=$nonce; $argList=@('-B','-m','corpus_factory.desktop') + $pass; Write-Host ('[YB-Distill] Launching desktop shell: ' + $py); $proc=Start-Process -FilePath $py -ArgumentList $argList -WorkingDirectory $repo -WindowStyle Hidden -PassThru; if ($null -eq $proc) { Write-Host '[ERROR] Failed to start Python desktop process.'; exit 4 }; $sw=[System.Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $waitSec) { if (Test-Path -LiteralPath $instFile) { try { $j=Get-Content -LiteralPath $instFile -Raw | ConvertFrom-Json; $matchProc=(([string]$j.launch_nonce -eq $nonce) -or ([int]$j.pid -eq $proc.Id)); if ($matchProc -and ([string]$j.mode -eq 'desktop') -and ([bool]$j.window_ready)) { Write-Host ('[YB-Distill] Desktop window ready at ' + $j.url); exit 0 } } catch { } }; $proc.Refresh(); if ($proc.HasExited) { $rc=$proc.ExitCode; if ($rc -eq 0) { Write-Host '[YB-Distill] Existing desktop window activated.'; exit 0 }; Write-Host ('[ERROR] Desktop process exited early with code ' + $rc); if (Test-Path -LiteralPath $bootLog) { Write-Host '--- desktop_boot.log (tail 40) ---'; Get-Content -LiteralPath $bootLog -Tail 40 -Encoding UTF8 } elseif (Test-Path -LiteralPath $oldLog) { Write-Host '--- launcher.log (tail 40) ---'; Get-Content -LiteralPath $oldLog -Tail 40 -Encoding UTF8 }; exit $rc }; Start-Sleep -Milliseconds 200 }; Write-Host ('[ERROR] Desktop window did not report window_ready within ' + $waitSec + 's.'); if (Test-Path -LiteralPath $bootLog) { Write-Host '--- desktop_boot.log (tail 40) ---'; Get-Content -LiteralPath $bootLog -Tail 40 -Encoding UTF8 } elseif (Test-Path -LiteralPath $oldLog) { Write-Host '--- launcher.log (tail 40) ---'; Get-Content -LiteralPath $oldLog -Tail 40 -Encoding UTF8 }; exit 6"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ud=$env:CF_USER_DATA_DIR; $py=$env:LAUNCH_PY; $repo=$env:REPO_ROOT; $pass=($env:PASS_ARGS -split '\s+' | Where-Object { $_ }); $instFile=Join-Path $ud 'tmp\server_instance.json'; $bootLog=Join-Path $ud 'logs\desktop_boot.log'; $oldLog=Join-Path $ud 'logs\launcher.log'; $waitSec=25; if ($env:CF_BOOT_WAIT_SEC) { [void][int]::TryParse($env:CF_BOOT_WAIT_SEC, [ref]$waitSec) }; if ($waitSec -lt 5) { $waitSec=25 }; $nonce=[Guid]::NewGuid().ToString('N'); $env:CF_LAUNCH_NONCE=$nonce; $argList=@('-B','-m','corpus_factory.desktop') + $pass; Write-Host ('[YB-Distill] Launching desktop shell: ' + $py); $proc=Start-Process -FilePath $py -ArgumentList $argList -WorkingDirectory $repo -WindowStyle Hidden -PassThru; if ($null -eq $proc) { Write-Host '[ERROR] Failed to start Python desktop process.'; exit 4 }; $sw=[System.Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalSeconds -lt $waitSec) { if (Test-Path -LiteralPath $instFile) { try { $j=Get-Content -LiteralPath $instFile -Raw | ConvertFrom-Json; $matchProc=(([string]$j.launch_nonce -eq $nonce) -or ([int]$j.pid -eq $proc.Id)); if ($matchProc -and ([string]$j.mode -eq 'desktop') -and ([bool]$j.window_ready)) { Write-Host ('[YB-Distill] Desktop window ready at ' + $j.url); exit 0 } } catch { } }; $proc.Refresh(); if ($proc.HasExited) { $rc=$proc.ExitCode; if ($rc -eq 0) { Write-Host '[YB-Distill] Existing desktop window activated.'; exit 0 }; Write-Host ('[ERROR] Desktop process exited early with code ' + $rc); if (Test-Path -LiteralPath $bootLog) { Write-Host '--- desktop_boot.log (tail 40) ---'; Get-Content -LiteralPath $bootLog -Tail 40 -Encoding UTF8 } elseif (Test-Path -LiteralPath $oldLog) { Write-Host '--- launcher.log (tail 40) ---'; Get-Content -LiteralPath $oldLog -Tail 40 -Encoding UTF8 }; exit $rc }; Start-Sleep -Milliseconds 200 }; Write-Host ('[ERROR] Desktop window did not report window_ready within ' + $waitSec + 's.'); if (Test-Path -LiteralPath $bootLog) { Write-Host '--- desktop_boot.log (tail 40) ---'; Get-Content -LiteralPath $bootLog -Tail 40 -Encoding UTF8 } elseif (Test-Path -LiteralPath $oldLog) { Write-Host '--- launcher.log (tail 40) ---'; Get-Content -LiteralPath $oldLog -Tail 40 -Encoding UTF8 }; exit 6"
 set "BOOT_RC=%ERRORLEVEL%"
 if not "%BOOT_RC%"=="0" (
     echo [ERROR] YB-Distill desktop launch failed with code %BOOT_RC%.

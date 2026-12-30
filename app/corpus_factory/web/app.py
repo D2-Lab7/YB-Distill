@@ -90,6 +90,7 @@ from corpus_factory.security import (
     PathTraversalError,
     export_diagnostics_zip,
     resolve_safe_subpath,
+    sanitize_persisted_options,
     validate_safe_slug,
     validate_same_origin,
 )
@@ -512,6 +513,7 @@ def create_app(
         if build_adapter_registry is not _ORIG_BUILD_ADAPTER_REGISTRY:
             engine.adapters = _build_registry()
             return
+        local_proxy = str(((config_store.get_internal() or {}).get("network") or {}).get("youtube_proxy") or "")
         for pk, ad in engine.adapters.items():
             if hasattr(ad, "_transport") and douyin_transport is not None:
                 ad._transport = douyin_transport
@@ -519,23 +521,43 @@ def create_app(
                 ad._http_transport = douyin_http_transport
             if hasattr(ad, "_resolver") and redownload_resolver is not None:
                 ad._resolver = redownload_resolver
+            if pk == "youtube" and hasattr(ad, "proxy"):
+                ad.proxy = local_proxy
+
+    def _cfg_float(section: dict[str, Any] | None, key: str, default: float) -> float:
+        raw = (section or {}).get(key)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return float(default)
+        return float(raw)
+
+    def _sanitize_job_for_api(job: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not isinstance(job, dict):
+            return job
+        out = dict(job)
+        raw_opts = out.get("options_json")
+        if isinstance(raw_opts, str):
+            try:
+                parsed_opts = _json.loads(raw_opts or "{}")
+                out["options_json"] = _json.dumps(sanitize_persisted_options(parsed_opts), ensure_ascii=False, sort_keys=True)
+            except Exception:
+                out["options_json"] = "{}"
+        return out
 
     def _build_execution_config_snapshot() -> dict[str, Any]:
         cfg_snap = config_store.get_internal()
         comp = cfg_snap.get("compute") or {}
         net = cfg_snap.get("network") or {}
         srv = cfg_snap.get("server") or {}
-        return {
+        return sanitize_persisted_options({
             "whisper_model": str(comp.get("whisper_model") or "large-v3-turbo"),
             "device_mode": str(comp.get("device_mode") or "auto"),
             "asr_language": str(comp.get("asr_language") or "auto"),
             "output_language": str(comp.get("output_language") or "zh-CN"),
             "model_mirror": str(net.get("model_mirror") or "hf-mirror"),
-            "youtube_proxy": str(net.get("youtube_proxy") or ""),
-            "min_free_disk_gb": float(srv.get("min_free_disk_gb") or 2.0),
+            "min_free_disk_gb": _cfg_float(srv, "min_free_disk_gb", 2.0),
             "media_archive_dir": str(config_store.get_media_archive_dir()),
             "model_cache_dir": str(config_store.get_model_cache_dir()),
-        }
+        })
 
     def _paused_jobs():
         with db.transaction() as con:
@@ -614,7 +636,11 @@ def create_app(
                 result = cb() if inspect.iscoroutinefunction(cb) else await run_in_threadpool(cb)
                 if inspect.isawaitable(result):
                     result = await result
-                return JSONResponse(result if isinstance(result, dict) else {"ok": True, "action": name})
+                if isinstance(result, dict):
+                    status_code = int(result.get("status_code") or (503 if result.get("ok") is False else 200))
+                    body = {k: v for k, v in result.items() if k != "status_code"}
+                    return JSONResponse(body, status_code=status_code)
+                return JSONResponse({"ok": True, "action": name})
             elif not (read and cookie_ok or tokens.validate_session_token(headers.get("x-yb-session-token"))):
                 return _error(401, "SESSION_TOKEN_INVALID")
         if path.startswith("/api/") and not public and not wake:
@@ -670,6 +696,7 @@ def create_app(
         job_gen = job["execution_gen"]
 
         def _on_complete(_done_jid, result, exc):
+            recovery_exc = None
             try:
                 if exc is not None:
                     logging.exception("采集线程异常退出 job_id=%s", jid, exc_info=exc)
@@ -680,6 +707,7 @@ def create_app(
                             if con.execute("SELECT 1 FROM publish_journal WHERE job_id=? AND phase='publishing'",
                                            (jid,)).fetchone():
                                 app.state.startup_recovery_report = {"ok": False, "code": "DB_RECOVERY_REQUIRED"}
+                                recovery_exc = DatabaseRecoveryRequiredError("DB_RECOVERY_REQUIRED")
                                 return
                             con.execute("UPDATE capture_job_items SET status='interrupted', "
                                         "needs_url_refresh=CASE WHEN platform='douyin' THEN 1 ELSE needs_url_refresh END "
@@ -690,13 +718,18 @@ def create_app(
                 elif result is not None:
                     _checkpoint(result)
             finally:
-                _refresh_projection()
+                try:
+                    _refresh_projection()
+                except Exception as proj_exc:
+                    logging.warning("刷新挂起投影失败 job_id=%s err=%s", jid, proj_exc)
+                if recovery_exc is not None:
+                    raise recovery_exc
 
         try:
             engine.submit_job(jid, on_complete=_on_complete)
         except JobConflictError:
             return _error(503, "SHUTTING_DOWN")
-        return JSONResponse({"ok": True, "job": job}, status_code=202)
+        return JSONResponse({"ok": True, "job": _sanitize_job_for_api(job)}, status_code=202)
 
     def _submit_capture(payload, kind=None, item_id=""):
         if not isinstance(payload, dict):
@@ -767,7 +800,7 @@ def create_app(
                                         domain=domain, target_url=url, creator_slug=slug, creator_name=name,
                                         options=options, items=items, client_request_id=request_id)
             if job["job_id"] != jid:
-                return JSONResponse({"ok": True, "job": job}, status_code=202)
+                return JSONResponse({"ok": True, "job": _sanitize_job_for_api(job)}, status_code=202)
             proc_manager.reset_stop()
             return _dispatch(job)
         except ClientRequestConflictError:
@@ -786,7 +819,7 @@ def create_app(
             rows = con.execute("""SELECT * FROM capture_jobs WHERE (? OR archived=0)
                 AND (?='' OR status=?) AND (?='' OR domain=?) ORDER BY updated_at DESC, rowid DESC LIMIT ?""",
                 (include_archived, status, status, domain, domain, limit))
-            return {"ok": True, "jobs": [dict(row) for row in rows]}
+            return {"ok": True, "jobs": [_sanitize_job_for_api(dict(row)) for row in rows]}
 
     @app.get("/api/jobs/{job_id}")
     def job_details(job_id: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=1000),
@@ -819,7 +852,7 @@ def create_app(
             kpi["difference"] = job["total_discovered"] - sum(kpi.values())
             kpi["total_discovered"] = job["total_discovered"]
             return dict(
-                ok=True, job=job, kpi=kpi, items=items,
+                ok=True, job=_sanitize_job_for_api(job), kpi=kpi, items=items,
                 offset=offset, limit=limit, total=job["total_discovered"],
                 filtered_total=filtered_total, status_filter=clean_status or "all",
             )
@@ -846,8 +879,9 @@ def create_app(
                     return resp
             _refresh_projection()
             total_items = sum(int(j.get("total_discovered") or 0) for j in created)
+            safe_jobs = [_sanitize_job_for_api(j) for j in created]
             return JSONResponse(
-                {"ok": True, "job": created[0], "jobs": created, "total_items": total_items},
+                {"ok": True, "job": safe_jobs[0], "jobs": safe_jobs, "total_items": total_items},
                 status_code=202,
             )
         except PathTraversalError as exc:
@@ -895,7 +929,7 @@ def create_app(
                 _refresh_projection()
                 return _dispatch(result)
             _refresh_projection()
-            return JSONResponse({"ok": True, "job": result})
+            return JSONResponse({"ok": True, "job": _sanitize_job_for_api(result)})
         except (JobConflictError, StaleExecutionGenError) as exc:
             return _error(409, "ACTIVE_JOB_CONFLICT" if str(exc) == "ACTIVE_JOB_CONFLICT"
                           else "JOB_STATE_CONFLICT", str(exc))
@@ -958,7 +992,7 @@ def create_app(
         device_mode = str((cfg.get("compute") or {}).get("device_mode") or "auto")
         hw = probe_compute_environment(device_mode)
         arch_dir = config_store.get_media_archive_dir()
-        min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
+        min_gb = _cfg_float(cfg.get("server"), "min_free_disk_gb", 2.0)
         disk_info: dict[str, Any]
         try:
             disk_info = {**check_disk_free_space(arch_dir, min_gb), "low": False}
@@ -1705,10 +1739,12 @@ def create_app(
         }
 
     def _clear_suspended_sync(task_id: str = "", *, hide_only: bool = False) -> JSONResponse:
-        # P2-03: By default cancel matching paused_auth DB job(s) so topic mutual exclusion is released cleanly.
-        # Optional hide_only=True suppresses only the current execution_gen projection (for C16 gen-suppression testing).
+        # P2-03 / M04: By default cancel matching paused_auth DB job(s) so topic mutual exclusion is released cleanly.
+        # If any cancel fails, preserve that job's projection and return 500 instead of falsely claiming success.
         matched_paused = []
         cancelled_ids = []
+        failed_cancels: list[dict[str, str]] = []
+        succeeded_jobs = []
         with projection_lock:
             paused = _paused_jobs()
             for job in paused:
@@ -1719,9 +1755,36 @@ def create_app(
                     try:
                         engine.cancel(job["job_id"])
                         cancelled_ids.append(job["job_id"])
+                        succeeded_jobs.append(job)
                     except Exception as exc:
                         logging.warning("放弃挂起任务时取消对应 Job 异常 job_id=%s err=%s", job["job_id"], exc)
-            cleared_count = suspended_store.clear_projection(task_id, paused_jobs=matched_paused)
+                        failed_cancels.append({"job_id": str(job["job_id"]), "error": str(exc)})
+                cleared_count = 0
+                if not failed_cancels:
+                    cleared_count = suspended_store.clear_projection(task_id, paused_jobs=succeeded_jobs)
+                else:
+                    for sj in succeeded_jobs:
+                        cleared_count += suspended_store.clear_projection(
+                            sj.get("legacy_task_id") or sj["job_id"], paused_jobs=[sj]
+                        )
+            else:
+                cleared_count = suspended_store.clear_projection(task_id, paused_jobs=matched_paused)
+        if failed_cancels:
+            return JSONResponse(
+                status_code=500,
+                content={
+                    "ok": False,
+                    "code": "CANCEL_FAILED",
+                    "error": f"取消挂起作业失败：{failed_cancels[0]['error']}",
+                    "cleared_count": cleared_count,
+                    "cancelled_job_ids": cancelled_ids,
+                    "failed_job_ids": [f["job_id"] for f in failed_cancels],
+                    "failed_cancels": failed_cancels,
+                    "suspended_task": suspended_store.load(),
+                    "suspended_tasks": suspended_store.list_all(),
+                    "task": task_state.to_dict(),
+                },
+            )
         reg = _build_registry()
         dy = reg.get("douyin")
         if dy is not None and hasattr(dy, "stop_manual_verification"):
@@ -1784,18 +1847,22 @@ def create_app(
 
         deadline = _time.monotonic() + 18.0
         registry.cancel_all()
-        res = proc_manager.stop_all(timeout=max(1.0, min(10.0, deadline - _time.monotonic())))
+        rem_proc = max(0.0, deadline - _time.monotonic())
+        res = proc_manager.stop_all(timeout=min(10.0, rem_proc))
         reg = _build_registry()
         dy = reg.get("douyin")
         douyin_stopped = True
-        if dy is not None and hasattr(dy, "stop_manual_verification"):
+        rem_dy = max(0.0, deadline - _time.monotonic())
+        if dy is not None and hasattr(dy, "stop_manual_verification") and rem_dy > 0:
             try:
-                dy_res = dy.stop_manual_verification(wait_timeout=max(1.0, min(4.0, deadline - _time.monotonic())))
+                dy_res = dy.stop_manual_verification(wait_timeout=min(4.0, rem_dy))
                 douyin_stopped = True if dy_res is None else bool(dy_res)
             except Exception as exc:
                 logging.warning("停止抖音验证浏览器异常：%s", exc)
                 douyin_stopped = False
-        # P2-02: Wait for registered worker threads to drain within RFC 18s budget
+        elif dy is not None and hasattr(dy, "stop_manual_verification"):
+            douyin_stopped = False
+        # P2-02 / M05: Wait for registered worker threads to drain strictly within the 18s absolute deadline
         while _time.monotonic() < deadline and registry.has_active_work():
             _time.sleep(0.05)
         active_remaining = registry.snapshot()
@@ -1811,28 +1878,40 @@ def create_app(
             "active_ops_remaining": active_remaining,
             "stopped": bool(res.get("stopped", True)) and not lingering and douyin_stopped and not active_remaining,
         }
+        cancel_errors: list[dict[str, str]] = []
+        cancelled_paused = []
         with projection_lock:
             paused = _paused_jobs()
             for pj in paused:
                 try:
                     engine.cancel(pj["job_id"])
-                except Exception:
-                    pass
-            cleared_sus = suspended_store.clear_projection(paused_jobs=paused)
+                    cancelled_paused.append(pj)
+                except Exception as exc:
+                    logging.warning("急停取消挂起作业失败 job_id=%s err=%s", pj["job_id"], exc)
+                    cancel_errors.append({"job_id": str(pj["job_id"]), "error": str(exc)})
+            if not cancel_errors:
+                cleared_sus = suspended_store.clear_projection(paused_jobs=cancelled_paused)
+            else:
+                cleared_sus = 0
+                for pj in cancelled_paused:
+                    cleared_sus += suspended_store.clear_projection(
+                        pj.get("legacy_task_id") or pj["job_id"], paused_jobs=[pj]
+                    )
         task_state.last_stop_result = res
-        if not res["stopped"] or res.get("watermark_errors"):
+        if not res["stopped"] or res.get("watermark_errors") or cancel_errors:
             task_state.set(
                 "error",
-                f"停止任务时遇到异常（残留 PID：{res['lingering_pids']}；未收敛任务：{len(active_remaining)}；进度保存异常：{res.get('watermark_errors')}）",
+                f"停止任务时遇到异常（残留 PID：{res['lingering_pids']}；未收敛任务：{len(active_remaining)}；进度保存异常：{res.get('watermark_errors')}；挂起取消异常：{len(cancel_errors)}）",
             )
             return JSONResponse(
                 status_code=500,
                 content={
                     **res,
-                    "suspended_cleared": True,
+                    "cancel_errors": cancel_errors,
+                    "suspended_cleared": not bool(cancel_errors),
                     "cleared_suspended_count": cleared_sus,
-                    "suspended_tasks": [],
-                    "suspended_task": None,
+                    "suspended_tasks": suspended_store.list_all(),
+                    "suspended_task": suspended_store.load(),
                     "task": task_state.to_dict(),
                 },
             )
@@ -2000,7 +2079,8 @@ def create_app(
                                              "suspended_task": suspended_store.load()}, status_code=202)
                     # Sync legacy caller (e.g. /api/creators/harvest, /api/singles/capture): wait and map back to legacy schema
                     jid = job["job_id"]
-                    deadline = __import__("time").monotonic() + 300.0
+                    wait_sec = float(getattr(app.state, "sync_wait_timeout_sec", 600.0))
+                    deadline = __import__("time").monotonic() + wait_sec
                     while __import__("time").monotonic() < deadline:
                         cur = db.get_job(jid)
                         if cur and cur["status"] not in ("queued", "discovering", "running", "pausing"):
@@ -2009,6 +2089,14 @@ def create_app(
                     final_job = db.get_job(jid) or job
                     _refresh_projection()
                     st = final_job["status"]
+                    if st in ("queued", "discovering", "running", "pausing"):
+                        return JSONResponse(status_code=202, content={
+                            "ok": False, "code": "SYNC_WAIT_TIMEOUT", "resumed": True,
+                            "resumed_task_id": task_id, "resumed_task_kind": final_job["job_kind"],
+                            "status": st, "job_id": jid, "job": _sanitize_job_for_api(final_job),
+                            "message": "同步等待超时，恢复任务仍在后台队列中执行。",
+                            "suspended_task": suspended_store.load(),
+                        })
                     items = db.list_items(jid)
                     completed_ids = sorted(
                         str(r["item_id"]) for r in items if r["status"] in ("succeeded", "skipped_existing")
@@ -2794,7 +2882,8 @@ def create_app(
         jid = job_data["job_id"]
         # Wait for the single-slot worker to finish (bounded loop respecting external cancel_event)
         ext_ev = operation.get().cancel_event if operation.get() is not None else None
-        deadline = __import__("time").monotonic() + 300.0
+        wait_sec = float(getattr(app.state, "sync_wait_timeout_sec", 600.0))
+        deadline = __import__("time").monotonic() + wait_sec
         while __import__("time").monotonic() < deadline:
             cur = db.get_job(jid)
             if cur and cur["status"] not in ("queued", "discovering", "running", "pausing"):
@@ -2834,7 +2923,7 @@ def create_app(
         # P1-06 & P1-09: Delegate through CaptureJobEngine + publish_journal (metadata-preserving!)
         # Keep engine.adapters synced when callers override douyin_transport / redownload_resolver
         cfg = config_store.get_internal()
-        min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
+        min_gb = _cfg_float(cfg.get("server"), "min_free_disk_gb", 2.0)
         arch_dir = config_store.get_media_archive_dir()
         lib_dir = config_store.get_corpus_library_dir()
         try:
@@ -2862,6 +2951,12 @@ def create_app(
         if resume_task_id and final_job["status"] == "completed":
             suspended_store.clear_projection(resume_task_id)
         st = final_job["status"]
+        if st in ("queued", "discovering", "running", "pausing"):
+            return JSONResponse(status_code=202, content={
+                "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
+                "job_id": final_job["job_id"], "job": _sanitize_job_for_api(final_job),
+                "message": "同步等待超时，补下任务仍在后台队列中执行。",
+            })
         err_msg = str(final_job.get("error_summary") or final_job.get("error_code") or "")
         if st == "paused_auth":
             task_state.set_if_not_running("waiting_verification", err_msg)
@@ -2958,7 +3053,7 @@ def create_app(
             adapter = detect_platform_adapter(raw_url, reg)
             parsed = adapter.parse_target(raw_url)
             cfg = config_store.get_internal()
-            min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
+            min_gb = _cfg_float(cfg.get("server"), "min_free_disk_gb", 2.0)
             lib_dir = config_store.get_corpus_library_dir()
             arch_dir = config_store.get_media_archive_dir()
             check_all_target_volumes(lib_dir, paths.tmp_dir, arch_dir, min_free_gb=min_gb)
@@ -2997,6 +3092,12 @@ def create_app(
                 suspended_store.clear_projection(resume_task_id)
 
             st = final_job["status"]
+            if st in ("queued", "discovering", "running", "pausing"):
+                return JSONResponse(status_code=202, content={
+                    "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
+                    "job_id": final_job["job_id"], "job": _sanitize_job_for_api(final_job),
+                    "message": "同步等待超时，单条任务仍在后台队列中执行。",
+                })
             items = db.list_items(final_job["job_id"])
             item0 = items[0] if items else None
             err_msg = str((item0.get("error_message") if item0 else "") or final_job.get("error_summary") or final_job.get("error_code") or "")
@@ -3132,7 +3233,7 @@ def create_app(
             adapter = detect_platform_adapter(raw_url, reg)
             parsed = adapter.parse_target(raw_url)
             cfg = config_store.get_internal()
-            min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
+            min_gb = _cfg_float(cfg.get("server"), "min_free_disk_gb", 2.0)
             lib_dir = config_store.get_corpus_library_dir()
             arch_dir = config_store.get_media_archive_dir()
             check_all_target_volumes(lib_dir, paths.tmp_dir, arch_dir, min_free_gb=min_gb)
@@ -3215,7 +3316,8 @@ def create_app(
                                 (seed_job["job_id"], *refresh_uids),
                             )
                     done_ev = engine.submit_job(seed_job["job_id"])
-                    done_ev.wait(timeout=300.0)
+                    wait_sec = float(getattr(app.state, "sync_wait_timeout_sec", 600.0))
+                    done_ev.wait(timeout=wait_sec)
                     final_job, err_resp = db.get_job(seed_job["job_id"]), None
                 else:
                     final_job, err_resp = _run_sync_job_and_wait(job_payload, "creator_harvest")
@@ -3230,6 +3332,14 @@ def create_app(
                 suspended_store.clear_projection(resume_task_id)
 
             st = final_job["status"]
+            if st in ("queued", "discovering", "running", "pausing"):
+                task_closed = True
+                return JSONResponse(status_code=202, content={
+                    "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
+                    "creator_slug": creator_slug, "job_id": final_job["job_id"],
+                    "job": _sanitize_job_for_api(final_job),
+                    "message": "同步等待超时，采集任务仍在后台队列中执行。",
+                })
             items = db.list_items(final_job["job_id"])
             completed_item_ids = sorted(
                 str(r["item_id"]) for r in items if r["status"] in ("succeeded", "skipped_existing")
@@ -3266,6 +3376,10 @@ def create_app(
             if st == "interrupted":
                 task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg or "采集任务中断") or True
                 return JSONResponse(status_code=400, content={"ok": False, "error": err_msg or "采集任务中断", "job_id": final_job["job_id"]})
+
+            if st not in ("completed", "completed_with_issues"):
+                task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg or "采集任务未完成") or True
+                return JSONResponse(status_code=400, content={"ok": False, "error": err_msg or f"采集任务状态异常：{st}", "job_id": final_job["job_id"]})
 
             proc_n = int(final_job.get("succeeded_count") or 0)
             task_closed = task_state.finish_task(task_id, task_gen, "idle", f"创作者 {creator_slug} 采集完成（本轮入库 {proc_n} 条）") or True

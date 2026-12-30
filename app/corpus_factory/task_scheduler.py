@@ -191,7 +191,8 @@ class SuspendedTaskStore:
                 if job.get("status") != "paused_auth" or hidden.get(jid) == gen:
                     continue
                 tid = job.get("legacy_task_id") or jid
-                payload = json.loads(job.get("options_json") or "{}")
+                from corpus_factory.security import sanitize_persisted_options
+                payload = sanitize_persisted_options(json.loads(job.get("options_json") or "{}"))
                 payload.update(domain=job["domain"], url=job.get("target_url", ""),
                                creator_slug=job.get("creator_slug", ""))
                 cursor = json.loads(job.get("cursor_json") or "{}")

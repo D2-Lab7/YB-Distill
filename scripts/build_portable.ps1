@@ -283,6 +283,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -294,6 +295,20 @@ using System.Threading;
 
 internal static class YtDlpShim
 {
+    private const int STD_OUTPUT_HANDLE = -11;
+    private const int STD_ERROR_HANDLE = -12;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(
+        IntPtr hFile,
+        byte[] lpBuffer,
+        int nNumberOfBytesToWrite,
+        out int lpNumberOfBytesWritten,
+        IntPtr lpOverlapped);
+
     private static string QuoteArg(string arg)
     {
         if (arg.Length == 0) return "\"\"";
@@ -318,17 +333,36 @@ internal static class YtDlpShim
         return sb.ToString();
     }
 
-    private static void PumpStream(Stream src, Stream dst, ref int ioError)
+    private static void PumpStream(Stream src, IntPtr dstHandle, ref int ioError)
     {
+        bool dstFailed = (dstHandle == IntPtr.Zero || dstHandle == new IntPtr(-1));
+        byte[] buf = new byte[65536];
         try
         {
-            byte[] buf = new byte[65536];
-            int n;
-            while ((n = src.Read(buf, 0, buf.Length)) > 0)
+            while (true)
             {
-                dst.Write(buf, 0, n);
+                int n = src.Read(buf, 0, buf.Length);
+                if (n <= 0) break;
+                if (!dstFailed)
+                {
+                    int offset = 0;
+                    while (offset < n)
+                    {
+                        byte[] slice = offset == 0 ? buf : new byte[n - offset];
+                        if (offset > 0) Buffer.BlockCopy(buf, offset, slice, 0, n - offset);
+                        int written = 0;
+                        bool ok = WriteFile(dstHandle, slice, n - offset, out written, IntPtr.Zero);
+                        if (!ok || written <= 0)
+                        {
+                            Interlocked.Exchange(ref ioError, 1);
+                            dstFailed = true;
+                            // Keep draining src to EOF so the child process does not deadlock on a full pipe (M10)
+                            break;
+                        }
+                        offset += written;
+                    }
+                }
             }
-            dst.Flush();
         }
         catch (Exception)
         {
@@ -373,20 +407,29 @@ internal static class YtDlpShim
                 Console.Error.WriteLine("[yt-dlp shim] Failed to start embedded python process.");
                 return 1;
             }
-            Stream outDst = Console.OpenStandardOutput();
-            Stream errDst = Console.OpenStandardError();
+            IntPtr hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            IntPtr hErr = GetStdHandle(STD_ERROR_HANDLE);
             int outErr = 0;
             int errErr = 0;
-            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, outDst, ref outErr)) { IsBackground = false };
-            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, errDst, ref errErr)) { IsBackground = false };
+            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, hOut, ref outErr)) { IsBackground = false };
+            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, hErr, ref errErr)) { IsBackground = false };
             tOut.Start();
             tErr.Start();
-            proc.WaitForExit();
+            while (!proc.WaitForExit(200))
+            {
+                if (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0)
+                {
+                    if (!proc.WaitForExit(5000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        proc.WaitForExit(5000);
+                    }
+                    break;
+                }
+            }
             // Full drain to EOF without 3s blind timeout (RFC C24-B)
             tOut.Join();
             tErr.Join();
-            try { outDst.Flush(); } catch { }
-            try { errDst.Flush(); } catch { }
             int ioFailed = (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0) ? 1 : 0;
             if (ioFailed != 0)
             {

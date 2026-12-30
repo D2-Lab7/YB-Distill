@@ -190,8 +190,20 @@ class ProcessTreeManager:
             self._active[proc.pid] = proc
             return proc
 
+    def mark_unsettled(self, proc) -> None:
+        with self._lock:
+            self._active[proc.pid] = proc
+            self._unsettled[proc.pid] = proc
+            _UNSETTLED[proc.pid] = proc
+
     def unregister(self, proc: subprocess.Popen[Any] | Win32SuspendedProcess) -> None:
         with self._lock:
+            lr = getattr(proc, "last_result", None)
+            if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)) and lr is not None and (not lr.stopped or lr.still_alive):
+                self._active[proc.pid] = proc
+                self._unsettled[proc.pid] = proc
+                _UNSETTLED[proc.pid] = proc
+                return
             self._active.pop(proc.pid, None)
 
     def run_managed(
@@ -261,12 +273,17 @@ class ProcessTreeManager:
                     self.unregister(proc)
                     with self._lock:
                         self._unsettled.pop(pid, None)
+                    _UNSETTLED.pop(pid, None)
                 else:
+                    with self._lock:
+                        self._active[pid] = proc
+                        self._unsettled[pid] = proc
+                    _UNSETTLED[pid] = proc
                     lingering_pids.append(pid)
                 continue
             leftovers = _kill_process_tree(pid)
             try:
-                proc.wait(timeout=2.0)
+                proc.wait(timeout=max(0.0, min(2.0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
                 if pid not in leftovers:
                     leftovers.append(pid)
@@ -719,6 +736,10 @@ class DegradedManagedProcess:
                 io_errors=tuple(self._errors),
                 lingering_pids=tuple(sorted(set(leftovers))),
             )
+            if not stopped or leftovers:
+                _UNSETTLED[self.pid] = self
+            else:
+                _UNSETTLED.pop(self.pid, None)
             return self.last_result
 
     def wait(self, timeout=180.0):

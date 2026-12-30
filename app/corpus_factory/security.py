@@ -267,6 +267,31 @@ def export_diagnostics_zip(
     return output_zip_path
 
 
+_SENSITIVE_OPT_TOKENS = ("proxy", "api_key", "apikey", "token", "secret", "password", "cookie")
+_PATH_OPTION_KEYS = frozenset({"media_archive_dir", "model_cache_dir", "local_media_path"})
+
+
+def sanitize_persisted_options(opts: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip sensitive/credential-bearing keys (e.g. proxy URLs with auth, tokens, keys) before persistence.
+
+    Preserve local filesystem path options intact (do not corrupt user directory names with `<USER>` redaction).
+    """
+    if not isinstance(opts, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in opts.items():
+        lk = str(k).lower()
+        if any(tok in lk for tok in _SENSITIVE_OPT_TOKENS):
+            continue
+        if isinstance(v, str) and lk not in _PATH_OPTION_KEYS:
+            out[k] = scrub_sensitive_text(v)
+        elif isinstance(v, dict):
+            out[k] = sanitize_persisted_options(v)
+        else:
+            out[k] = v
+    return out
+
+
 def find_available_port(preferred_port: int, *, host: str = "127.0.0.1", max_tries: int = 30) -> int:
     """Return preferred_port if free, otherwise step upward until a free loopback port is found."""
     with bind_available_socket(preferred_port, host, max_tries) as sock:
@@ -371,6 +396,8 @@ class BootLogWriter:
         self.backup_count = int(backup_count)
         self._lock = threading.Lock()
         self.encoding = "utf-8"
+        self.write_failed: bool = False
+        self.last_error: str = ""
 
     def isatty(self) -> bool:
         return False
@@ -394,8 +421,11 @@ class BootLogWriter:
                 _rotate_log_if_needed(self.log_path, self.max_bytes, self.backup_count)
                 with self.log_path.open("a", encoding="utf-8") as fh:
                     fh.write(clean)
-            except OSError:
-                pass
+                self.write_failed = False
+                self.last_error = ""
+            except OSError as exc:
+                self.write_failed = True
+                self.last_error = str(exc)
         return len(text)
 
     def writelines(self, lines: Any) -> None:
@@ -417,17 +447,22 @@ def append_boot_log(log_path: Path, component: str, message: str) -> None:
 def configure_safe_stdio_and_boot_log(paths: Any, component: str) -> tuple[Path, BootLogWriter]:
     """Ensure desktop_boot.log is initialized and sys.stdout/sys.stderr are never None."""
     log_path = Path(paths.logs_dir) / "desktop_boot.log"
+    writer = BootLogWriter(log_path)
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    writer = BootLogWriter(log_path)
+    except OSError as exc:
+        writer.write_failed = True
+        writer.last_error = str(exc)
     redirect = os.environ.get("CF_REDIRECT_STDIO_TO_LOG") == "1"
     if redirect or sys.stdout is None:
         sys.stdout = writer  # type: ignore[assignment]
     if redirect or sys.stderr is None:
         sys.stderr = writer  # type: ignore[assignment]
-    append_boot_log(log_path, component, f"boot stdio ready pid={os.getpid()} redirect={redirect}")
+    if not writer.write_failed:
+        writer.write(
+            f"[{datetime.now(timezone.utc).astimezone().isoformat(timespec='seconds')}] "
+            f"[{component}] boot stdio ready pid={os.getpid()} redirect={redirect}\n"
+        )
     return log_path, writer
 
 

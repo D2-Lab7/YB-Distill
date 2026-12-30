@@ -20,7 +20,8 @@ param(
     [string]$CleanRoomRoot = "",
     [string]$LegacyZipPath = "",
     [string]$ReportDir = "",
-    [switch]$HeadlessMode
+    [switch]$HeadlessMode,
+    [switch]$AllowSyntheticLegacy
 )
 
 Set-StrictMode -Version Latest
@@ -157,7 +158,7 @@ function Run-LauncherClean([string]$ExePath, [string]$WorkDir, [switch]$CaptureE
     }
 }
 
-function Start-HeadlessAndWait([string]$ExePath, [string]$WorkDir, [string]$InstanceFile, [string[]]$ExtraArgs = @("--headless-server", "--no-browser")) {
+function Start-HeadlessAndWait([string]$ExePath, [string]$WorkDir, [string]$InstanceFile, [string[]]$ExtraArgs = @("--headless-server", "--no-browser"), [switch]$AllowLauncherExitZero) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ExePath
     $psi.WorkingDirectory = $WorkDir
@@ -173,7 +174,9 @@ function Start-HeadlessAndWait([string]$ExePath, [string]$WorkDir, [string]$Inst
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt 35) {
         if ($proc.HasExited) {
-            throw "无头服务进程提前退出（ExitCode=$($proc.ExitCode)）。"
+            if (-not ($AllowLauncherExitZero -and $proc.ExitCode -eq 0)) {
+                throw "无头服务进程提前退出（ExitCode=$($proc.ExitCode)）。"
+            }
         }
         if (Test-Path -LiteralPath $InstanceFile -PathType Leaf) {
             try {
@@ -370,7 +373,7 @@ try {
         Stop-DesktopGracefully -InstanceFile $InstanceFile -WakeFile $WakeFile
     }
 
-    Write-Host "[Gate 4] 6. C26 真实 v1.0.2 (user_version=1) -> v$AuthVersion 升级、回退清单与关键帧完整性验证..."
+    Write-Host "[Gate 4] 6. C26 真实 v1.0.2 -> v$AuthVersion 升级、完整业务回退清单与迁移完整性验证..."
     $c26Dir = Join-Path $OwnedRunDir "_c26_upgrade"
     $c26App = Join-Path $c26Dir "YB-Distill"
     $c26Ud = Join-Path $c26App "user_data"
@@ -378,9 +381,9 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($LegacyZipPath) -and (Test-Path -LiteralPath $LegacyZipPath -PathType Leaf)) {
         [System.IO.Compression.ZipFile]::ExtractToDirectory($LegacyZipPath, $c26Dir)
         $usedLegacyZip = $true
-        # 验证旧版在线冲突拦截（ExitCode=11）
+        # 验证旧版在线冲突拦截（ExitCode=11）；旧版 v1.0.2 启动器为短生命周期跳板，返回 0 后继续轮询健康检查
         $legacyInst = Join-Path $c26Ud "tmp\server_instance.json"
-        $legacyProc = Start-HeadlessAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $legacyInst -ExtraArgs @()
+        $legacyProc = Start-HeadlessAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $legacyInst -ExtraArgs @() -AllowLauncherExitZero
         $conflictRes = Run-LauncherClean -ExePath $ExePath -WorkDir $AppRoot -CaptureErr -UserDataOverride $c26Ud
         if ($conflictRes.ExitCode -ne 11) {
             throw "C26 旧版在线未被拦截（expected=11 actual=$($conflictRes.ExitCode)）"
@@ -389,48 +392,79 @@ try {
         if (-not $legacyProc.HasExited) { try { $legacyProc.Kill() } catch { } }
         Write-Host "  PASS: C26 旧版存活拦截（ExitCode=11）通过"
     } else {
+        $stampMiss = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+        $missReport = Join-Path $ReportDir "cleanroom_report_$stampMiss.json"
+        if (-not $AllowSyntheticLegacy) {
+            $missObj = [ordered]@{
+                generated_at_utc = $stampMiss
+                target_version = $AuthVersion
+                mode = if ($HeadlessMode) { "headless" } else { "desktop" }
+                used_legacy_zip = $false
+                status = "BLOCKED_MISSING_LEGACY_ZIP"
+                reason = "Legacy v1.0.2 ZIP not found; real C26 upgrade cannot report ALL_PASS."
+            }
+            [System.IO.File]::WriteAllText($missReport, ($missObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            throw "C26 缺少真实旧版 ZIP（$LegacyZipPath），禁止误报 ALL_PASS。如需合成库演练请显式传入 -AllowSyntheticLegacy。报告已写入：$missReport"
+        }
         New-Item -ItemType Directory -Path (Join-Path $c26Ud "tmp") -Force | Out-Null
     }
 
-    # 构造真实 v1.0.2 user_version=1 旧库 + 业务文稿 + 关键帧 + 卡片 + 原片归档 + 旧版挂起任务
+    # 构造完整旧业务目录：raw文稿 + index.csv + 关键帧 + 阅读图 + 卡片 + 融合/陈旧状态 + 原片 + config.yaml + 断点 + 旧挂起任务
     $kfPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_singles\keyframes\c26_001\kf_01.jpg"
+    $imgPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_singles\images\c26_001\img_01.jpg"
+    $idxPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_singles\index.csv"
     $mdPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_singles\raw\20260101_c26_001.md"
     $cardPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_singles\distilled\20260101_c26_001_card.md"
+    $fusionPath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_summary\_fusion_state.yaml"
+    $stalePath = Join-Path $c26Ud "Corpus_Library\cleanroom_upgrade_lab\_summary\_stale_state.yaml"
     $mediaPath = Join-Path $c26Ud "media_archive\youtube\cleanroom_upgrade_lab\single\c26_001\c26_001.mp4"
+    $cfgPath = Join-Path $c26Ud "config.yaml"
     $ckptPath = Join-Path $c26Ud "tmp\checkpoints\c26_job.json"
     $susPath = Join-Path $c26Ud "tmp\suspended_task.json"
-    New-Item -ItemType Directory -Path (Split-Path $kfPath), (Split-Path $mdPath), (Split-Path $cardPath), (Split-Path $mediaPath), (Split-Path $ckptPath) -Force | Out-Null
+    New-Item -ItemType Directory -Path (Split-Path $kfPath), (Split-Path $imgPath), (Split-Path $mdPath), (Split-Path $cardPath), (Split-Path $fusionPath), (Split-Path $mediaPath), (Split-Path $ckptPath) -Force | Out-Null
     Set-Content -LiteralPath $kfPath -Value "C26_KF_BYTES" -Encoding Ascii
+    Set-Content -LiteralPath $imgPath -Value "C26_IMG_BYTES" -Encoding Ascii
+    Set-Content -LiteralPath $idxPath -Value "item_id,title,md_file`nc26_001,C26 Legacy Title,raw/20260101_c26_001.md" -Encoding UTF8
     Set-Content -LiteralPath $mdPath -Value "---`nwork_uid: youtube:cleanroom_upgrade_lab:single:_singles:c26_001`n---`n# C26 Raw" -Encoding UTF8
     Set-Content -LiteralPath $cardPath -Value "# C26 Distilled Card" -Encoding UTF8
+    Set-Content -LiteralPath $fusionPath -Value "last_updated: '2026-01-01'`n" -Encoding UTF8
+    Set-Content -LiteralPath $stalePath -Value "summary_stale: false`n" -Encoding UTF8
     Set-Content -LiteralPath $mediaPath -Value "C26_MEDIA_BYTES" -Encoding Ascii
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
+        Set-Content -LiteralPath $cfgPath -Value "ui_language: zh-CN`nserver:`n  min_free_disk_gb: 2.0`n" -Encoding UTF8
+    }
     Set-Content -LiteralPath $ckptPath -Value '{"job_id":"c26_job","committed":false}' -Encoding UTF8
     Set-Content -LiteralPath $susPath -Value '{"task_id":"sus_c26_legacy","task_kind":"single_capture","platform":"youtube","payload":{"domain":"cleanroom_upgrade_lab","url":"https://www.youtube.com/watch?v=c26legacy01"},"cursor":{"item_id":"c26legacy01","canonical_url":"https://www.youtube.com/watch?v=c26legacy01"},"suspend_reason":"bot check"}' -Encoding UTF8
 
     $hKfBefore = (Get-FileHash -LiteralPath $kfPath -Algorithm SHA256).Hash
+    $hImgBefore = (Get-FileHash -LiteralPath $imgPath -Algorithm SHA256).Hash
+    $hIdxBefore = (Get-FileHash -LiteralPath $idxPath -Algorithm SHA256).Hash
     $hMdBefore = (Get-FileHash -LiteralPath $mdPath -Algorithm SHA256).Hash
     $hCardBefore = (Get-FileHash -LiteralPath $cardPath -Algorithm SHA256).Hash
+    $hFusionBefore = (Get-FileHash -LiteralPath $fusionPath -Algorithm SHA256).Hash
+    $hStaleBefore = (Get-FileHash -LiteralPath $stalePath -Algorithm SHA256).Hash
     $hMediaBefore = (Get-FileHash -LiteralPath $mediaPath -Algorithm SHA256).Hash
+    $hCfgBefore = (Get-FileHash -LiteralPath $cfgPath -Algorithm SHA256).Hash
     $hCkptBefore = (Get-FileHash -LiteralPath $ckptPath -Algorithm SHA256).Hash
 
-    # 若旧库不存在，用 Python 构建严格 user_version=1 旧版表结构并写入真实记录
+    # 无论旧库是否已由真实 v1.0.2 创建，均注入真实业务记录（通过 stdin 管道避开 PowerShell 5.1 双引号拆参 H01）
     $dbPath = Join-Path $c26Ud "state.db"
-    if (-not (Test-Path -LiteralPath $dbPath -PathType Leaf)) {
-        $seedLegacyDb = @'
+    $seedLegacyDb = @'
 import sqlite3, sys
 from pathlib import Path
 dbp = Path(sys.argv[1])
 con = sqlite3.connect(str(dbp))
-con.execute("CREATE TABLE works (work_uid TEXT PRIMARY KEY, item_id TEXT, platform TEXT, domain TEXT, creator_slug TEXT, harvest_scope TEXT, work_type TEXT, content_type TEXT, canonical_url TEXT, is_top INTEGER DEFAULT 0, publish_ts INTEGER DEFAULT 0, publish_date TEXT DEFAULT '00000000', duration_sec REAL DEFAULT 0, title TEXT DEFAULT '', source_creator TEXT DEFAULT '', digg_count INTEGER DEFAULT 0, collect_count INTEGER DEFAULT 0, comment_count INTEGER DEFAULT 0, share_count INTEGER DEFAULT 0, status TEXT DEFAULT 'completed', content_status TEXT DEFAULT 'ready', subtitle_source TEXT DEFAULT '', vad_speech_ratio REAL DEFAULT 0, transcript_chars INTEGER DEFAULT 0, ocr_status TEXT DEFAULT '', ocr_chars INTEGER DEFAULT 0, keyframe_count INTEGER DEFAULT 1, output_md_path TEXT DEFAULT '', media_archive_rel_path TEXT DEFAULT '', media_retained INTEGER DEFAULT 1, user_note TEXT DEFAULT '', single_perspective TEXT DEFAULT 'domain_lens', error_message TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '')")
-con.execute("INSERT INTO works (work_uid,item_id,platform,domain,creator_slug,harvest_scope,work_type,content_type,canonical_url,title,status,output_md_path,media_archive_rel_path,media_retained,keyframe_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("youtube:cleanroom_upgrade_lab:single:_singles:c26_001","c26_001","youtube","cleanroom_upgrade_lab","_singles","single","video","visual_demo","https://www.youtube.com/watch?v=c2600100001","C26 Legacy Title","completed","cleanroom_upgrade_lab/_singles/raw/20260101_c26_001.md","youtube/cleanroom_upgrade_lab/single/c26_001/c26_001.mp4",1,1))
-con.execute("PRAGMA user_version = 1")
+con.execute("CREATE TABLE IF NOT EXISTS works (work_uid TEXT PRIMARY KEY, item_id TEXT NOT NULL, platform TEXT NOT NULL, domain TEXT NOT NULL, creator_slug TEXT NOT NULL, harvest_scope TEXT NOT NULL DEFAULT 'creator', work_type TEXT NOT NULL DEFAULT 'video', content_type TEXT NOT NULL DEFAULT 'speech_standard', canonical_url TEXT NOT NULL, is_top INTEGER NOT NULL DEFAULT 0, publish_ts INTEGER NOT NULL DEFAULT 0, publish_date TEXT NOT NULL DEFAULT '00000000', duration_sec REAL NOT NULL DEFAULT 0.0, title TEXT NOT NULL DEFAULT '', source_creator TEXT NOT NULL DEFAULT '', digg_count INTEGER NOT NULL DEFAULT 0, collect_count INTEGER NOT NULL DEFAULT 0, comment_count INTEGER NOT NULL DEFAULT 0, share_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', content_status TEXT NOT NULL DEFAULT 'pending', subtitle_source TEXT NOT NULL DEFAULT '', vad_speech_ratio REAL NOT NULL DEFAULT 0.0, transcript_chars INTEGER NOT NULL DEFAULT 0, ocr_status TEXT NOT NULL DEFAULT '', ocr_chars INTEGER NOT NULL DEFAULT 0, keyframe_count INTEGER NOT NULL DEFAULT 0, output_md_path TEXT NOT NULL DEFAULT '', media_archive_rel_path TEXT NOT NULL DEFAULT '', media_retained INTEGER NOT NULL DEFAULT 0, user_note TEXT NOT NULL DEFAULT '', single_perspective TEXT NOT NULL DEFAULT 'domain_lens', error_message TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+con.execute("INSERT OR REPLACE INTO works (work_uid,item_id,platform,domain,creator_slug,harvest_scope,work_type,content_type,canonical_url,title,status,content_status,output_md_path,media_archive_rel_path,media_retained,keyframe_count,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("youtube:cleanroom_upgrade_lab:single:_singles:c26_001","c26_001","youtube","cleanroom_upgrade_lab","_singles","single","video","visual_demo","https://www.youtube.com/watch?v=c2600100001","C26 Legacy Title","completed","ready","cleanroom_upgrade_lab/_singles/raw/20260101_c26_001.md","youtube/cleanroom_upgrade_lab/single/c26_001/c26_001.mp4",1,1,"2026-01-01T00:00:00Z","2026-01-01T00:00:00Z"))
 con.commit()
 con.close()
+print("SEED_OK")
 '@
-        & $pyCheckExe -B -c $seedLegacyDb $dbPath | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "构造 user_version=1 旧库失败！" }
-    }
+    $seedOut = ($seedLegacyDb | & $pyCheckExe -B - $dbPath 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $seedOut -notmatch "SEED_OK") { throw "构造/注入 C26 旧库业务记录失败：$seedOut" }
+    $hDbBefore = (Get-FileHash -LiteralPath $dbPath -Algorithm SHA256).Hash
+    $preExistingFiles = @(Get-ChildItem -LiteralPath $c26Ud -Recurse -File | ForEach-Object { $_.FullName.Substring($c26Ud.Length + 1).Replace("\", "/") })
 
     # 覆盖升级 app/ 与 YB-Distill.exe 至新版 v$AuthVersion
     if (Test-Path -LiteralPath (Join-Path $c26App "app")) { Remove-Item -LiteralPath (Join-Path $c26App "app") -Recurse -Force }
@@ -442,24 +476,67 @@ con.close()
     $null = Start-HeadlessAndWait -ExePath (Join-Path $c26App "YB-Distill.exe") -WorkDir $c26App -InstanceFile $c26Inst
     Stop-InstanceByFile -InstanceFile $c26Inst
 
-    $verifyScript = 'import sqlite3, json, sys; c=sqlite3.connect(sys.argv[1]); uv=c.execute("PRAGMA user_version").fetchone()[0]; cols=len(c.execute("PRAGMA table_info(works)").fetchall()); w=c.execute("SELECT title, status, output_md_path, keyframe_count FROM works WHERE item_id=?", ("c26_001",)).fetchone(); jobs=c.execute("SELECT count(*) FROM capture_jobs WHERE legacy_task_id=?", ("sus_c26_legacy",)).fetchone()[0]; print(json.dumps({"user_version": uv, "works_cols": cols, "work": list(w) if w else None, "migrated_jobs": jobs}))'
-    $c26Out = (& $pyCheckExe -B -c $verifyScript $dbPath 2>&1 | Out-String).Trim()
+    $verifyScript = @'
+import sqlite3, json, sys
+from pathlib import Path
+dbp = Path(sys.argv[1])
+ud = Path(sys.argv[2])
+c = sqlite3.connect(str(dbp))
+uv = c.execute("PRAGMA user_version").fetchone()[0]
+cols = len(c.execute("PRAGMA table_info(works)").fetchall())
+w = c.execute(
+    "SELECT work_uid, title, status, output_md_path, media_archive_rel_path, keyframe_count, media_retained FROM works WHERE item_id=?",
+    ("c26_001",),
+).fetchone()
+jobs = c.execute("SELECT count(*) FROM capture_jobs WHERE legacy_task_id=?", ("sus_c26_legacy",)).fetchone()[0]
+c.close()
+assert uv == 2, f"unexpected user_version={uv}"
+assert cols == 41, f"unexpected works_cols={cols}"
+assert w is not None, "missing migrated work c26_001"
+uid, title, status, md_rel, media_rel, kf_cnt, retained = w
+assert uid == "youtube:cleanroom_upgrade_lab:single:_singles:c26_001"
+assert title == "C26 Legacy Title"
+assert status == "completed"
+assert md_rel == "cleanroom_upgrade_lab/_singles/raw/20260101_c26_001.md"
+assert media_rel == "youtube/cleanroom_upgrade_lab/single/c26_001/c26_001.mp4"
+assert int(kf_cnt) == 1 and int(retained) == 1
+assert (ud / "Corpus_Library" / md_rel).is_file(), "missing raw md on disk"
+assert (ud / "media_archive" / media_rel).is_file(), "missing archived media on disk"
+assert jobs == 1, f"expected migrated_jobs=1 got {jobs}"
+print(json.dumps({
+    "user_version": uv,
+    "works_cols": cols,
+    "work": list(w),
+    "migrated_jobs": jobs,
+}))
+'@
+    $c26Out = ($verifyScript | & $pyCheckExe -B - $dbPath $c26Ud 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "C26 迁移后核验失败：$c26Out" }
     $c26Obj = $c26Out | ConvertFrom-Json
     if ([int]$c26Obj.user_version -ne 2 -or [int]$c26Obj.works_cols -ne 41 -or [int]$c26Obj.migrated_jobs -ne 1) {
         throw "C26 迁移断言未通过：$c26Out"
     }
     if ((Get-FileHash -LiteralPath $kfPath -Algorithm SHA256).Hash -ne $hKfBefore -or
+        (Get-FileHash -LiteralPath $imgPath -Algorithm SHA256).Hash -ne $hImgBefore -or
+        (Get-FileHash -LiteralPath $idxPath -Algorithm SHA256).Hash -ne $hIdxBefore -or
         (Get-FileHash -LiteralPath $mdPath -Algorithm SHA256).Hash -ne $hMdBefore -or
         (Get-FileHash -LiteralPath $cardPath -Algorithm SHA256).Hash -ne $hCardBefore -or
+        (Get-FileHash -LiteralPath $fusionPath -Algorithm SHA256).Hash -ne $hFusionBefore -or
+        (Get-FileHash -LiteralPath $stalePath -Algorithm SHA256).Hash -ne $hStaleBefore -or
         (Get-FileHash -LiteralPath $mediaPath -Algorithm SHA256).Hash -ne $hMediaBefore -or
+        (Get-FileHash -LiteralPath $cfgPath -Algorithm SHA256).Hash -ne $hCfgBefore -or
         (Get-FileHash -LiteralPath $ckptPath -Algorithm SHA256).Hash -ne $hCkptBefore) {
-        throw "C26 升级后文稿/关键帧/卡片/原片/断点 SHA-256 不一致！"
+        throw "C26 升级后业务文件/关键帧/阅读图/索引/状态/配置/原片/断点 SHA-256 不一致！"
     }
 
-    # P3-03: 持久化脱敏验收报告与完整回退清单（含关键帧与媒体）至净室自动清理目录之外
+    $postFiles = @(Get-ChildItem -LiteralPath $c26Ud -Recurse -File | ForEach-Object { $_.FullName.Substring($c26Ud.Length + 1).Replace("\", "/") })
+    $newAfterUpgrade = @($postFiles | Where-Object { $preExistingFiles -notcontains $_ } | Sort-Object)
+    $dbBackups = @($postFiles | Where-Object { $_ -like "*state.db*bak*" -or $_ -like "*.backup*" -or $_ -like "backups/*" } | Sort-Object)
+
+    # P3-01 / P3-03: 持久化脱敏验收报告与 RFC 完整业务回退清单至净室自动清理目录之外
     $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
     $reportPath = Join-Path $ReportDir "cleanroom_report_$stamp.json"
+    $finalStatus = if ($usedLegacyZip) { "ALL_PASS" } else { "PARTIAL_SYNTHETIC_C26" }
     $reportObj = [ordered]@{
         generated_at_utc = $stamp
         target_version = $AuthVersion
@@ -471,19 +548,27 @@ con.close()
         c26_works_cols_after = [int]$c26Obj.works_cols
         c26_migrated_legacy_jobs = [int]$c26Obj.migrated_jobs
         rollback_inventory = [ordered]@{
+            state_db_before_sha256 = $hDbBefore
+            state_db_backups = $dbBackups
+            config_yaml_sha256 = $hCfgBefore
+            index_csv_sha256 = $hIdxBefore
             keyframe_sha256 = $hKfBefore
+            image_sha256 = $hImgBefore
             raw_md_sha256 = $hMdBefore
             distilled_card_sha256 = $hCardBefore
+            fusion_state_sha256 = $hFusionBefore
+            stale_state_sha256 = $hStaleBefore
             media_sha256 = $hMediaBefore
             checkpoint_sha256 = $hCkptBefore
+            new_files_after_upgrade = $newAfterUpgrade
         }
-        status = "ALL_PASS"
+        status = $finalStatus
     }
-    [System.IO.File]::WriteAllText($reportPath, ($reportObj | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "  PASS: C26 真升级验收通过，持久化脱敏报告已写入：$reportPath"
+    [System.IO.File]::WriteAllText($reportPath, ($reportObj | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "  PASS: C26 升级验收完成（status=$finalStatus），持久化脱敏报告已写入：$reportPath"
 
     Write-Host "============================================================"
-    Write-Host "GATE 4 CLEANROOM VERIFICATION: ALL PASS"
+    Write-Host "GATE 4 CLEANROOM VERIFICATION: $finalStatus"
     Write-Host "============================================================"
 } finally {
     if (Test-Path -LiteralPath (Join-Path $AppRoot "user_data\tmp\server_instance.json")) {

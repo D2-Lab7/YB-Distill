@@ -167,6 +167,7 @@ class DesktopCloseCoordinator:
         self._final_close_approved = False
         self._drain_thread: threading.Thread | None = None
         self._drain_worker_count = 0
+        self._retry_requested = False
         self.last_blocked_ops: list[dict[str, Any]] = []
         self.last_lingering_pids: list[int] = []
         self.last_block_reasons: list[str] = []
@@ -233,7 +234,9 @@ class DesktopCloseCoordinator:
     def _prepare_drain_worker_locked(self) -> threading.Thread | None:
         """Ensure at most ONE background drain coordinator thread exists at any time."""
         if self._drain_thread is not None and self._drain_thread.is_alive():
+            self._retry_requested = True
             return None
+        self._retry_requested = False
         t = threading.Thread(target=self._run_shutdown_drain, name="yb-shutdown-drain", daemon=False)
         self._drain_thread = t
         self._drain_worker_count += 1
@@ -404,6 +407,17 @@ class DesktopCloseCoordinator:
             )
 
     def _run_shutdown_drain(self) -> None:
+        while True:
+            self._run_shutdown_drain_once()
+            with self.close_state_lock:
+                if self._retry_requested and self._state == CloseState.SHUTTING_DOWN:
+                    self._retry_requested = False
+                    continue
+                if self._drain_thread is threading.current_thread():
+                    self._drain_thread = None
+                return
+
+    def _run_shutdown_drain_once(self) -> None:
         start_mono = time.monotonic()
         budget_deadline = start_mono + self.shutdown_budget_sec
         drain_deadline = min(budget_deadline, start_mono + self.drain_timeout_sec)

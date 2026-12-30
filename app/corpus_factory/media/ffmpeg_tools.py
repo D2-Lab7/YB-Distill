@@ -83,8 +83,14 @@ def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
     finally:
         done.set()
         watcher.join()
-        if not native or not proc.hProcess:
+        if not native:
             pm.unregister(proc)
+        else:
+            lr = getattr(proc, "last_result", None)
+            if lr is not None and (not lr.stopped or lr.still_alive):
+                pm.mark_unsettled(proc)
+            elif not getattr(proc, "hProcess", None):
+                pm.unregister(proc)
     if errors:
         raise errors[0]
     if cancel_event and cancel_event.is_set():
