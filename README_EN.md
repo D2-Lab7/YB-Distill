@@ -10,7 +10,7 @@
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-Local--First%20·%20Zero%20Telemetry-177A48?style=flat-square" />
   </p>
   <p>
-    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>Download Latest Portable Zip</strong></a>
+    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>Download Windows Setup / Portable</strong></a>
     &nbsp;·&nbsp;
     <a href="docs/ARCHITECTURE.md">Architecture</a>
     &nbsp;·&nbsp;
@@ -77,7 +77,8 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 ## 4-Step Quick Start
 
 ### Step 1: Launch &amp; Platform Connections
-- **Portable zip (Standalone Windows Desktop App)**: grab the latest archive from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), extract completely to a regular folder (do **not** double-click inside the archive preview window), and launch `YB-Distill.exe`. It opens a native desktop window powered by `pywebview + WebView2` with system tray background mode and native Save As / folder dialogs—no browser tab sprawl.
+- **Standard installer (recommended for most Windows users)**: download `YB-Distill-v1.1.0-win64-setup.exe` from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), run the wizard to pick any writable directory (no admin prompt, supports spaces and non-ASCII paths), create Desktop and Start Menu shortcuts, and uninstall cleanly via Windows Installed Apps or `unins000.exe`. In-place upgrades preserve `user_data/`; uninstall lets you keep (default) or permanently delete `user_data/` (custom external library folders are never touched).
+- **Portable zip (USB / multi-instance)**: download `YB-Distill-v1.1.0-win64-portable.zip`, extract completely to a regular folder (do **not** double-click inside the archive preview window), and launch `YB-Distill.exe`. Both editions open a native desktop window powered by `pywebview + WebView2` with system tray background mode and native Save As / folder dialogs—no browser tab sprawl.
 - **Source hot-test**: double-click `本地热测启动.bat` (or run `.\run_dev.bat`) at the repo root. It opens the standalone desktop window directly (or brings the existing instance to front). Pass `--restart` to gracefully restart when idle, or `--headless-server` for CLI/headless debugging.
 - Two status capsules sit on the top right:
   - **Douyin capsule** (`Signed in` / `Guest`): single videos usually work logged-out; use the modal to open an isolated browser for QR login when batch-harvesting channels or hitting frequent captchas.
@@ -109,12 +110,13 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
    The energy VAD and effective-character guard protect real narration even with BGM or demo pauses. Truly silent screen recordings keep their raw `.mp4` locally, and missing/broken Whisper dependencies fail loudly with clear errors instead of silently turning into blank transcripts.
 3. **YouTube proxy timeouts or "Sign in to confirm you're not a bot":**
    Open the **YouTube** capsule in the topbar: auto-detect your system proxy and run **Test YouTube Connectivity** (leave blank if you use TUN global mode or don't need a proxy). Only import `cookies.txt` when YouTube specifically asks for bot verification or restricted access.
-4. **Upgrading without losing data:**
+4. **Upgrading and uninstalling without losing data:**
    Code and data live in separate folders:
 
 ```text
 YB-Distill/
 ├── YB-Distill.exe         # Portable launcher (Windows)
+├── unins000.exe           # Standard uninstaller (setup.exe installs)
 ├── 本地热测启动.bat         # One-click source hot-test launcher
 ├── app/                   # Program code — replace this on upgrade
 └── user_data/             # Everything yours — ALWAYS keep this
@@ -124,7 +126,7 @@ YB-Distill/
     └── Corpus_Library/    # Distilled Markdown notes & keyframes
 ```
 
-   Quit the running old version completely before upgrading. Overwrite only `YB-Distill.exe` and `app/` with the new release, and leave `user_data/` untouched. First launch automatically backs up the legacy database (`user_data/backups/state_pre_v110_*.db`) and migrates all history and settings losslessly.
+   Quit the running app completely (including the system tray) before upgrading. For the **standard installer (`setup.exe`)**, run the new installer over the same directory to keep `user_data/` intact; when uninstalling, choose Yes (default) to keep `user_data/` or No to wipe only the directory's `user_data/` (external library folders stay untouched). For the **portable zip** (and `v1.0.x` upgrades), overwrite only `YB-Distill.exe` and `app/`, leaving `user_data/` untouched. First launch automatically backs up the legacy database (`user_data/backups/state_pre_v110_*.db`) and migrates all history and settings losslessly.
 
 ---
 

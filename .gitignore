@@ -21,6 +21,7 @@ app/bin/*.dll
 
 # Python & tooling
 .venv/
+.tools/
 __pycache__/
 *.py[cod]
 *.pyo

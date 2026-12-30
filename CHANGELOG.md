@@ -14,6 +14,7 @@
 - **批次战报与失败补抓闭环（Stage 3B UI）**：新增 5 项 KPI 批次战报摘要卡、条目明细展开与人话原因说明、暂停/继续/终止/归档/重建剩余项操作、状态筛选胶囊（全部 / 可重试失败 / 已跳过受限）、单条重试与专题级一键补抓失败项（含复查首映选项），以及明确的交付形态标签；顶栏 YouTube 状态胶囊联动真实三态健康度。
 - **构建与净室脚本升级**：版本号收口至 `app/corpus_factory/__init__.py::__version__` 单一权威源；锁定依赖从 49 升至 56 包并新增 `SQLite FTS5` 必检；C# `YB-Distill.exe` 启动器实装 WebView2 四段版本校验（`ExitCode=10`）、旧版存活拦截（`ExitCode=11`）、单实例唤醒与 200ms Timer 非阻塞启动提示窗；`yt_dlp_shim.cs` 移除 3s 盲退改为完整排空至 EOF。
 - **双语门面文档补齐**：`README.md` 与 `README_EN.md` 补齐全部 5 项专题硬约束（含「防迎合式脑补」与「`[YYYY-MM]` 时效年份锚定」）。
+- **Inno Setup 6 标准向导安装包（`setup.exe`）与双包发布**：新增 `scripts/installer.iss`、`scripts/installer_zh_CN.isl`（UTF-8 with BOM 中英双语向导）、`scripts/build_installer.ps1`、`scripts/verify_installer_cleanroom.ps1` 与 `tests/test_installer_contract.py`。基于 Inno Setup 6.7.4 便携编译产出 `YB-Distill-v1.1.0-win64-setup.exe`（`312.47 MB`，无 UAC `PrivilegesRequired=lowest`，支持目录写权限预检、运行态 `.data_dir.lock` / `.webview2_profile.lock` 防覆盖拦截与 `5000 ms` WebView2 句柄释放等待、`/NOICONS` 开始菜单守卫、覆盖升级保 `user_data/`、`KEEPUSERDATA` / `WIPEUSERDATA` 双模式安全卸载及 `FILE_ATTRIBUTE_REPARSE_POINT` 目录联接防越界误删），通过 Gate 5 五步全生命周期净室验收（`ALL_PASS`）。
 
 ## [1.0.2] - 2026-12-30
 

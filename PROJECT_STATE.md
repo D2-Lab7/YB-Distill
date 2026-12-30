@@ -7,6 +7,10 @@
   - **体积**：`356.68 MB`（`374,004,095 bytes`，低于 `500 MB` 硬上限）
   - **SHA-256**：`a2333bd82db4921d8b31763e5aa222f8e78d6e2cf55304e118fafd27ce1e544c`
   - **增强内存扫描**：`5,542` 个条目，零 `.pyc/.pyo/__pycache__`、零 `user_data/` 残留、零宿主机绝对路径/用户名、零密钥与历史代号残留
+- **正式标准安装包（Inno Setup 6.7.4）**：`dist/YB-Distill-v1.1.0-win64-setup.exe`
+  - **体积**：`312.47 MB`（`327,651,589 bytes`，低于 `500 MB` 硬上限）
+  - **SHA-256**：`d515a132a4f63f5f57fe81cf200302591165aa1ba797a679752969d618283128`
+  - **编译链**：官方签名版 `Inno Setup 6.7.4`（免提权便携提取至 `.tools/InnoSetup6/ISCC.exe`，`PrivilegesRequired=lowest`，`AppId={{8D27B110-D207-4B7A-9E11-D2LAB7YBDIST}`）
 - **本地启动入口**：仓库根目录 `本地热测启动.bat` / `run_dev.bat`（默认独立桌面窗口；支持 `--restart` 三要素核验平滑重启与 `--headless-server`）
 - **许可证**：`MIT License` + `Anti-Anthropic / No-Claude-Training Exclusion Clause`（见根目录 `LICENSE`、`ai.txt` 与 `THIRD_PARTY_NOTICES.md`）
 - **核心文档**：`./README.md`、`./README_EN.md`、`./CHANGELOG.md`、`./THIRD_PARTY_NOTICES.md`、`./docs/ARCHITECTURE.md`、`./docs/UI_DESIGN_SYSTEM.md`（唯一令牌源 `./app/static/tokens.css`）、`./docs/RFC_V110_DESKTOP_AND_ENGINE.md`
@@ -46,6 +50,7 @@
 | 便携包构建与增强内存扫描（`build_portable.ps1`） | `374,004,095 bytes`（`356.68 MB`），`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS` |
 | Gate 4 桌面模式净室 + C26 真 `v1.0.2 -> v1.1.0` 升级 | **`ALL_PASS`**（报告 `20261230T213442Z`，`window_ready=true`，401 令牌防护，单实例唤醒，`ExitCode=11` 旧版拦截，`uv=2`、`integrity_check=ok`、备份 `quick_check=ok`、10 项业务文件哈希 100% 一致） |
 | Gate 4 无头模式净室 + C26 真 `v1.0.2 -> v1.1.0` 升级 | **`ALL_PASS`**（报告 `20261230T213540Z`，`/api/health` 200，CPU 降级，单实例唤醒，`ExitCode=11` 旧版拦截，`uv=2`、`integrity_check=ok`、备份 `quick_check=ok`、10 项业务文件哈希 100% 一致） |
+| Gate 5 标准安装包五步全生命周期净室（`verify_installer_cleanroom.ps1`） | **`ALL_PASS`**（报告 `2026-12-30T22:28:46Z`：Step 1 静默安装+注册表+零快捷方式+零 `.pyc`；Step 2 冷启动 `window_ready=true`+`FTS5=True`+在线防覆盖拦截 `ExitCode=7`；Step 3 覆盖升级保 `user_data` 与 `state.db`；Step 4 `/KEEPUSERDATA=1` 卸载保留数据；Step 5 重装接续+NTFS 目录联接防越界误删+`/WIPEUSERDATA=1` 彻底清除与宿主机零残留） |
 | `%TEMP%` 沙盒与测试进程清理 | 零残留目录、零残留测试进程 |
 | 原自用对照仓只读隔离 | 未触碰（`PROJECT_STATE.md LastWriteTime: 2026/12/28 19:14:41`） |
 

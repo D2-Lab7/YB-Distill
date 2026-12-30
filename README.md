@@ -10,7 +10,7 @@
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-本地运行%20·%20零遥测-177A48?style=flat-square" />
   </p>
   <p>
-    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>下载最新 Windows 便携版</strong></a>
+    <a href="https://github.com/D2-Lab7/YB-Distill/releases/latest"><strong>下载 Windows 安装版 / 便携版</strong></a>
     &nbsp;·&nbsp;
     <a href="docs/ARCHITECTURE.md">技术架构说明</a>
     &nbsp;·&nbsp;
@@ -77,7 +77,8 @@
 ## 4 步快速上手
 
 ### 第 1 步：启动与双平台连接
-- **便携版用户（独立 Windows 桌面程序）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `.zip` 后右键「全部解压缩」到普通文件夹（支持中文与空格路径，**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
+- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.0-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
+- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.0-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
 - **源码本地热测**：直接双击仓库根目录的 `本地热测启动.bat`，默认直接拉起独立桌面窗口（同目录已有实例在线时自动唤醒置顶）；支持 `--restart` 空闲态平滑重启加载新代码，以及 `--headless-server` 供命令行无头调试（完整保留 `user_data/` 登录态和测试数据）。
 - 顶栏右侧内置两个状态胶囊，点开即可管理：
   - **抖音胶囊**（`已登录` / `免登模式`）：单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时，点「打开隔离浏览器扫码登录」并刷新状态。
@@ -112,12 +113,14 @@
    不会。语音判定已校准动态背景音与有效字数保护，正常口播都会完整保留；真正无人声的纯画面录屏会自动保存原视频到本地，且语音识别组件报错会直接显式提醒，绝不静默吞成无声。
 3. **YouTube 报代理失败或人机校验怎么办？**
    点顶栏「YouTube」胶囊：代理拒绝/超时就点「一键读取本机代理」并点「测试 YouTube 连通性」（开了 TUN 全局模式或身处海外请留空代理）；提示 `Sign in to confirm you're not a bot` 时，按弹窗 3 步指引导入 `cookies.txt` 即可。
-4. **从 `v1.0.x` 升级新版本怎么不丢数据？**
-   升级前请先彻底退出正在运行的旧版程序，解压新版后仅将 `YB-Distill.exe` 与 `app/` 文件夹覆盖到旧目录，**保留 `user_data/` 文件夹不动**。首次启动将自动备份旧库（`user_data/backups/state_pre_v110_*.db`）并无损迁移全部历史作品、配置、登录态、原视频和知识库。
+4. **升级与卸载怎么不丢数据？**
+   - **标准安装版（`setup.exe`）**：升级前先彻底退出正在运行的程序（含系统托盘），再运行新版 `setup.exe` 覆盖安装到原目录，安装器自动清理旧 `app/` 并保留全部 `user_data/`。卸载时可选择保留 `user_data/`（默认按钮为「是」）或彻底清除安装目录下的 `user_data/`（不会影响设置中单独指向安装目录之外的外部知识库）。
+   - **免安装便携版（`portable.zip`）及从 `v1.0.x` 升级**：升级前请先彻底退出正在运行的旧版程序，解压新版后仅将 `YB-Distill.exe` 与 `app/` 文件夹覆盖到旧目录，**保留 `user_data/` 文件夹不动**。首次启动将自动备份旧库（`user_data/backups/state_pre_v110_*.db`）并无损迁移全部历史作品、配置、登录态、原视频和知识库。
 
 ```text
 YB-Distill/
 ├── YB-Distill.exe                   # 便携版无黑框启动器
+├── unins000.exe                     # 标准安装版卸载程序（仅 setup.exe 安装态）
 ├── 本地热测启动.bat                   # 源码开发一键热测启动脚本
 ├── app/                             # 程序文件（升级时替换这里）
 └── user_data/                       # 你的全部数据（升级时务必保留）
