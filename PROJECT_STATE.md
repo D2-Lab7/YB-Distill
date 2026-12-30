@@ -1,8 +1,10 @@
-# PROJECT_STATE · YB-Distill (`v1.0.2`)
+# PROJECT_STATE · YB-Distill (`v1.0.2` 发布基线 / `v1.1.0` Stage 3A 已完)
 
 - **项目名称**：`YB-Distill`（元宝视频知识蒸馏工坊）
 - **出品方**：`D² Lab` (`328608614+D2-Lab7@users.noreply.github.com`)
-- **当前版本**：`v1.0.2`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release 已发布）
+- **发布基线**：`v1.0.2`（`main` 分支 `598fa15`，公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release 已发布）
+- **当前开发分支**：`feat/v1.1.0`（本地隔离分支，基于 `v1.0.2` / `598fa15`；**发布冻结：尚未推送远端、尚未打包、尚未操作 Release**）
+- **架构定稿文档**：`./docs/RFC_V110_DESKTOP_AND_ENGINE.md`（**`Rev 2.2 · APPROVED_FOR_BUILD`**，已固化全部 11 项终审裁定）
 - **正式便携包**：`dist/YB-Distill-v1.0.2-win64-portable.zip`
   - **体积**：`355.35 MB`（`372,616,497 bytes`）
   - **SHA-256**：`9265cd25c327b83664dbcc66cbcc138be74a9625f313792fd69b7d1d94707dba`
@@ -53,3 +55,48 @@
 | Codex 单轮只读终审（`codex_final_v1_0_0_signoff.md`） | 原始裁定 `FAIL`（0 致命 / 5 高危 H01–H05 / 6 中危 M01–M06 / 3 建议）；**已按单轮熔断原则在本地一次性修净全部 H01–H05、M01–M06 及建议 1–3**，新增专项回归测试并复跑全绿 |
 | Gate 4 裸机净室验收（`verify_portable_cleanroom.ps1`） | **`ALL PASS`**（空 PATH + 无 CUDA 平滑降级 CPU、`11` 个初始专题、`/static/i18n.js` 200、内置 `ffmpeg`/`ffprobe`/`yt-dlp` 正常、单实例防多开、覆盖 `app/` 零损失升级） |
 | 原自用仓库隔离校验 | 严格 `0 diff` / 未改动（`LastWriteTime: 2026-12-28 19:15:03`） |
+
+---
+
+## 4. `v1.1.0` Stage 3A（后端引擎、原子数据层与混沌测试）完成态
+
+### 4.1 交付摘要（严格 28 文件：`RFC` + Slice 3A 26 文件 + `PROJECT_STATE.md`）
+- **RFC 定稿**：`./docs/RFC_V110_DESKTOP_AND_ENGINE.md` 更新为 `Rev 2.2 · APPROVED_FOR_BUILD`（固化全部 11 项终审裁定，并对第 5–6 行路径完成脱敏以通过仓库隐私扫描）。
+- **子步 3A-1（数据、安全与进程树底座）**：`./app/corpus_factory/models.py`、`paths.py`、`security.py`、`db.py`、`proc_guard.py`、`./tests/test_v110_migration_recovery.py`
+  - 四分支原子迁移（先只读检查 `PRAGMA user_version > 2` 零字节拒开再设 WAL；空库直建 41 列禁 `ALTER`；旧库在线备份 + `BEGIN IMMEDIATE` 全表摘要防同秒竞态；提交后失败分离空库隔离与旧库 `.db_recovery_pending.json` 可重入还原）；
+  - `DataDirFileLock`、`probe_legacy_active_instance()`（`ExitCode=11 LEGACY_INSTANCE_ACTIVE`）、`bind_available_socket()`、端口级 `validate_same_origin(..., bound_port=...)`、`SessionTokenManager`、票据/Cookie 脱敏、重解析点校验；
+  - `Win32SuspendedProcess`（`JOBOBJECT_EXTENDED_LIMIT_INFORMATION sizeof=144`、`ResumeThread` 成功即关 `hThread`、保持 `hJob` 打开核验 `ActiveProcesses==0`、`WAIT_TIMEOUT`/`WAIT_FAILED` 保留句柄并返 `stopped=False, still_alive=True`、`>4MB` stdout 溢写）。
+- **子步 3A-2（引擎核心、适配器与媒体/蒸馏协作取消）**：`./app/corpus_factory/engine/`（`__init__.py`、`error_classifier.py`、`recovery.py`、`job_engine.py`）、`adapters/`（`__init__.py`、`base.py`、`youtube/parser.py`、`youtube/adapter.py`、`douyin/adapter.py`）、`library/reader.py`、`media/`（`visual_sampler.py`、`ffmpeg_tools.py`、`ocr_engine.py`、`whisper_engine.py`、`router.py`）、`distill/`（`llm_provider.py`、`mode_a.py`）
+  - 四级错误分类器与 `YouTubeAuthStateStore`（`youtube_auth_lock` 叶子锁零磁盘 IO，锁外算 sha256、锁内纯内存 CAS）；
+  - 4 步启动崩溃自愈（先于僵尸收敛处理 `publish_journal`，移 `.bak` 前先落盘 `publishing` 旧新哈希与 `existed_before`；旧 `suspended_task.json` 无损重建兼容短链 0-Item 挂起与孤立补下审计批次）；
+  - `CaptureJobEngine`（13 态 45 边 Job 状态机、断路器、断点续扫先探第 1 页头部、三集合独立持久化、五维 `work_uid` 与 `.md` frontmatter 复核、`execution_gen` CAS、`client_request_id` 幂等）；
+  - `AdapterRegistry`（卡槽 1）、`SubtitleFetchResult` 兼容包装、抖音短时/混合 CDN 统一刷链、Whisper `GetProcessTimes` 进程级 CPU 活跃度与迟到结果丢弃、`llm_provider` 关闭在途 `httpx.Client` 取消。
+- **子步 3A-3（调度投影、FastAPI 整合与混沌测试）**：`./app/corpus_factory/task_scheduler.py`、`./app/corpus_factory/web/app.py`、`./tests/test_v110_migration_recovery.py`（65 项）、`./tests/test_v110_engine_chaos.py`（71 项）
+  - `SuspendedTaskStore` 增加 `v110_db_projection` 标识、DB 权威源单向刷新与旧急停持久清理（重启不复活）；
+  - `ActiveWorkRegistry` 完整登记全部 6 类 `op_kind`（含 `POST /api/distill/run_single`、`POST /api/distill/run_batched`、真实路由 `POST /api/distill/fuse`）；
+  - 对齐旧 `POST /api/tasks/resume`、`DELETE /api/tasks/suspended`、`POST /api/tasks/suspended/clear`、`POST /api/items/{item_id}/redownload_media` 的 `proc_manager.stop_event` 兼容复位与损坏上下文清理契约。
+
+### 4.2 Stage 3A 准出质量门禁实测结果
+
+| 门禁项 | 实测结果 |
+| --- | --- |
+| Slice 3A 26 文件 Python AST 解析 | `AST_OK: 26/26 files parsed with 0 errors` |
+| `git diff --check` | `PASS`（ExitCode 0） |
+| 全量 `pytest -q`（含宿主机 Playwright） | **`333 passed in 104.38s (0:01:44)`** |
+| 原有 197 项回归测试 | **`197 / 197 PASS`**（旧测试文件 `0 diff`） |
+| 新增迁移恢复 / 引擎混沌测试 | `65 passed` + `71 passed`（覆盖 `C01–C12`、`C15–C16`、`C18–C23`、`C24-A`） |
+| `P3-01` 万条 Item 状态聚合耗时基准 | **`11.08 ms`**，恒等式差额 `0` |
+| `.pyc / .pyo` 字节码零污染检查 | 基线 `55` → 当前 `55`（新增/改动 `0`） |
+| 残余进程与临时目录检查 | 残留 `yt-dlp`/`ffmpeg`/`ffprobe` = `0`，残留 `yb_*` 临时目录 = `0` |
+| 原自用对照仓隔离校验 | 复核基线完全一致（严格未改动源码与业务数据） |
+
+### 4.3 Stage 3B 交接清单（桌面壳、前端、打包与净室）
+- **后端已就绪可直接对接的接口与钩子**：
+  - `./app/corpus_factory/web/app.py::create_app(..., require_session_token: bool = False, bound_port: int | None = None, desktop_hooks: Any | None = None)`（默认向后兼容）；
+  - 端口级会话令牌中间件：`GET /_desktop_boot?ticket=<boot_ticket>`、无 Cookie 访问 `GET /` 返回等待页、`<img>`/只读 GET 允许 `yb_session` Cookie、写请求强制 `Host`/端口 + `X-YB-Session-Token`、`POST /api/desktop/activate` 与 `POST /api/desktop/shutdown`（校验 `X-YB-Wake-Token` 并回调 `desktop_hooks`）；
+  - `app.state` 挂载对象：`active_work_registry`、`session_token_manager`、`job_engine`、`youtube_auth_store`、`startup_recovery_report`（`DB_RECOVERY_REQUIRED` 时拒绝写请求返回 `503`）；
+  - 异步任务与归档 API：`POST /api/jobs/capture`、`GET /api/jobs`、`GET /api/jobs/{job_id}`、`POST /api/jobs/{job_id}/{pause|resume|cancel|archive|retry_failed|rebuild_remaining}`、`POST /api/items/{work_uid}/retry`；
+  - `./app/corpus_factory/paths.py`：`DataDirFileLock`、`probe_legacy_active_instance()`（`LegacyInstanceActiveError`, `exit_code=11`）；
+  - `./app/corpus_factory/security.py`：`bind_available_socket()`、`validate_same_origin(..., bound_port=...)`、`SessionTokenManager`、`assert_no_reparse_point()`。
+- **尚未触碰的 26 个 Slice 3B 文件**：`./app/corpus_factory/__init__.py`、`desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`、`server.py`、`./app/static/{index.html,app.js,i18n.js,styles.css}`、`requirements.txt`、`pyproject.toml`、`run_dev.bat`、`本地热测启动.bat`、`start_yb_distill.bat`、`./scripts/{build_portable.ps1,portable_build_lock.json,verify_portable_cleanroom.ps1}`、`README.md`、`README_EN.md`、`docs/ARCHITECTURE.md`、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`、`tests/test_v110_desktop_shell.py`、`tests/test_ui_playwright.py`（以及 `PROJECT_STATE.md` 后续终态刷新）。
+- **待 Stage 3B / Gate 4 补录项**：`C17`、`C24-B`（真实 C# 转发器 EOF 排空）、`C25`、`C26`（真实 `v1.0.2 -> v1.1.0` 升级与业务回退清单）、首次启动 WebView2 Profile 磁盘字节数与完整 Authenticode 报告。

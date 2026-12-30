@@ -7,8 +7,9 @@ from typing import Literal
 
 TrackType = Literal["image_carousel", "speech_standard", "visual_demo", "visual_only"]
 HarvestScope = Literal["creator", "single"]
-WorkType = Literal["video", "image"]
-WorkStatus = Literal["pending", "completed", "failed", "waiting_verification"]
+WorkType = Literal["video", "image", "audio", "document"]
+WorkStatus = Literal["pending", "completed", "failed", "waiting_verification",
+                     "failed_retryable", "failed_fatal", "skipped_permanent"]
 
 VALID_TRACKS: tuple[str, ...] = (
     "image_carousel",
@@ -70,7 +71,9 @@ def classify_content_status(
     image_count: int = 0,
 ) -> str:
     """Goal-oriented readiness; visual_only items with keyframes are NEVER dropped as empty."""
-    if status == "failed":
+    if status == "skipped_permanent":
+        return status
+    if status in ("failed", "failed_retryable", "failed_fatal"):
         return "failed"
     if status == "waiting_verification":
         return "waiting_verification"

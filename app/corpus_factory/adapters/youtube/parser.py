@@ -47,6 +47,13 @@ def extract_youtube_video_id(url: str) -> str:
     return ""
 
 
+def normalize_youtube_channel_feed_url(url: str) -> str:
+    raw = url.strip()
+    if raw.startswith("/"):
+        raw = "https://www.youtube.com" + raw
+    return parse_youtube_target(raw).canonical_url
+
+
 def parse_youtube_target(raw_input: str) -> ParsedTarget:
     raw = (raw_input or "").strip()
     if not raw:
@@ -85,25 +92,11 @@ def parse_youtube_target(raw_input: str) -> ParsedTarget:
             raw_url=url,
         )
 
-    if parsed.path.startswith("/@"):
-        handle = parsed.path.split("/", 2)[1]
-        return ParsedTarget(
-            platform="youtube",
-            target_kind="creator",
-            item_id=handle,
-            canonical_url=f"https://www.youtube.com/{handle}/videos",
-            raw_url=url,
-        )
-
-    if parsed.path.startswith("/channel/"):
-        cid = parsed.path.split("/channel/", 1)[1].split("/", 1)[0]
-        return ParsedTarget(
-            platform="youtube",
-            target_kind="creator",
-            item_id=cid,
-            canonical_url=f"https://www.youtube.com/channel/{cid}/videos",
-            raw_url=url,
-        )
+    channel = re.fullmatch(r"/(@[^/]+|(?:channel|c|user)/[^/]+)(?:/.*)?", parsed.path)
+    if channel:
+        base = channel[1]
+        return ParsedTarget("youtube", "creator", base.split("/")[-1],
+                            f"https://www.youtube.com/{base}/videos", url)
 
     raise ValueError(f"未能识别的 YouTube URL 格式：{raw_input}")
 

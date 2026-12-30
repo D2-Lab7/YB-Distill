@@ -7,7 +7,11 @@ import io
 import json
 import os
 import re
+import secrets
 import socket
+import stat
+import threading
+import time
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -33,6 +37,7 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 )
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"""(?i)((?:boot_ticket|ticket|yb_session|X-YB-(?:Session|Wake)-Token|instance_wake\.key|session_token|wake_token)["']?\s*[:=]\s*["']?)[^"'\s,;&}]+"""), r"\1****"),
     (re.compile(r"sk-[A-Za-z0-9._-]{8,}"), "sk-****"),
     (re.compile(r"AIza[0-9A-Za-z_-]{16,}"), "AIza****"),
     (re.compile(r"ghp_[A-Za-z0-9]{16,}"), "ghp_****"),
@@ -73,8 +78,25 @@ def validate_same_origin(
     host_header: str,
     origin_header: str = "",
     referer_header: str = "",
+    bound_port: int | None = None,
 ) -> None:
     """Block cross-origin mutating requests targeting localhost API."""
+    if bound_port is not None:
+        allowed = {f"{host}:{bound_port}" for host in ALLOWED_LOCAL_HOSTS}
+        if not 1 <= bound_port <= 65535 or host_header.lower() not in allowed:
+            raise OriginBlockedError("Host 与绑定端口不符")
+        for field, value in (("Origin", origin_header), ("Referer", referer_header)):
+            if not value:
+                continue
+            try:
+                url = urlparse(value)
+                if (url.scheme not in ("http", "https") or url.netloc.lower() not in allowed
+                        or any(ch.isspace() for ch in value)
+                        or (field == "Origin" and (url.path not in ("", "/") or url.query or url.fragment))):
+                    raise ValueError(field)
+            except ValueError as exc:
+                raise OriginBlockedError(f"{field} 与本地绑定地址不符") from exc
+        return
     if (method or "").upper() not in WRITE_HTTP_METHODS:
         return
 
@@ -247,16 +269,77 @@ def export_diagnostics_zip(
 
 def find_available_port(preferred_port: int, *, host: str = "127.0.0.1", max_tries: int = 30) -> int:
     """Return preferred_port if free, otherwise step upward until a free loopback port is found."""
+    with bind_available_socket(preferred_port, host, max_tries) as sock:
+        return sock.getsockname()[1]
+
+
+def bind_available_socket(preferred_port, host="127.0.0.1", max_tries=30) -> socket.socket:
     base = int(preferred_port)
-    for offset in range(max_tries):
-        port = base + offset
-        if port <= 0 or port > 65535:
+    last_error = None
+    for port in range(base, min(base + max_tries, 65536)):
+        if port < 0:
             continue
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
-            try:
-                sock.bind((host, port))
-                return port
-            except OSError:
-                continue
-    raise RuntimeError(f"无法在 {host} 找到可用端口（探测范围 {base}..{base + max_tries - 1}）。")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            sock.bind((host, port))
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_error = exc
+    raise RuntimeError(f"无法在 {host} 找到可用端口（起始 {base}）") from last_error
+
+
+class SessionTokenManager:
+    def __init__(self, clock=time.monotonic):
+        self.session_token = secrets.token_urlsafe(32)
+        self.wake_token = secrets.token_urlsafe(32)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._ticket = None
+
+    @staticmethod
+    def _matches(value, expected):
+        return isinstance(value, str) and value.isascii() and secrets.compare_digest(value, expected)
+
+    def validate_session_token(self, value):
+        return self._matches(value, self.session_token)
+
+    def validate_wake_token(self, value):
+        return self._matches(value, self.wake_token)
+
+    def issue_boot_ticket(self) -> str:
+        with self._lock:
+            self._ticket = secrets.token_urlsafe(32)
+            self._expires = self._clock() + 30
+            return self._ticket
+
+    def consume_boot_ticket(self, ticket) -> bool:
+        with self._lock:
+            if self._ticket is None or not self._matches(ticket, self._ticket):
+                return False
+            self._ticket = None
+            return self._clock() < self._expires
+
+
+def is_reparse_point(path: Path) -> bool:
+    try:
+        info = Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def assert_no_reparse_point(path: Path, base_dir: Path | None = None) -> None:
+    # resolve 会吞掉链接本身，须沿未经解析的路径逐层检查。
+    target = Path(path).absolute()
+    if ".." in target.parts or (base_dir is not None and not target.is_relative_to(Path(base_dir).absolute())):
+        raise PathTraversalError("路径越界")
+    for part in (*reversed(target.parents), target):
+        if is_reparse_point(part):
+            raise PathTraversalError(f"禁止重解析点或符号链接：{part}")

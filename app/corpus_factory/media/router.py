@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -93,6 +94,12 @@ def format_visual_only_markdown(keyframes: list[KeyframeRecord], *, md_dir: Path
     return "\n".join(lines).strip() + "\n"
 
 
+@dataclass
+class DeliveryResult(TrackProcessingResult):
+    delivery_mode: str = ""
+    artifacts: list[dict] = field(default_factory=list)
+
+
 def process_work_four_tracks(
     work: WorkMetadata,
     *,
@@ -118,13 +125,58 @@ def process_work_four_tracks(
     max_keyframes: int | None = None,
     sample_fps: float = 4.0,
     progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
-) -> TrackProcessingResult:
+    cancel_event=None,
+    staged_dir: Path | None = None,
+) -> DeliveryResult:
     """Execute the four-track adaptive translation pipeline with disk guard & WinError-safe cleanup."""
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    def check():
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("媒体处理已取消")
+
+    check()
+    targets = {"images_dir": images_dir, "keyframes_dir": keyframes_dir, "media_archive": media_archive_dir}
+    if staged_dir is not None:
+        staged_dir = Path(staged_dir)
+        images_dir = staged_dir / "images"
+        keyframes_dir = staged_dir / "keyframes"
+        media_archive_dir = staged_dir / "media"
+    else:
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+    def deliver(**kwargs):
+        check()
+        result = DeliveryResult(**kwargs)
+        if result.media_archived_path:
+            result.delivery_mode = "media_retained"
+        elif result.image_pages:
+            result.delivery_mode = "image_carousel_only"
+        elif result.keyframes:
+            result.delivery_mode = "visual_frames_only"
+        elif result.subtitle_source == "subtitle_direct":
+            result.delivery_mode = "subtitle_direct"
+        else:
+            result.delivery_mode = "whisper_text_only"
+        if staged_dir is not None:
+            for kind, source, records in (("images_dir", images_dir, result.image_pages),
+                                          ("keyframes_dir", keyframes_dir, result.keyframes)):
+                if not records:
+                    continue
+                target = targets[kind]
+                result.artifacts.append(dict(kind=kind, staged_path=source, target_path=target))
+                for record in records:
+                    asset = record.image_path if kind == "images_dir" else record.path
+                    result.markdown_body = result.markdown_body.replace(
+                        "](" + _rel_md_path(asset, raw_dir) + ")",
+                        "](" + _rel_md_path(target / asset.name, raw_dir) + ")")
+            if result.media_archived_path:
+                source = result.media_archived_path
+                target = targets["media_archive"] / source.relative_to(media_archive_dir)
+                result.artifacts.append(dict(kind="media_archive", staged_path=source, target_path=target))
+        return result
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     # Check disk free space across all actual target write volumes (M01)
-    check_all_target_volumes(raw_dir, tmp_dir, media_archive_dir, min_free_gb=min_free_disk_gb)
+    check_all_target_volumes(staged_dir or raw_dir, tmp_dir, targets["media_archive"], min_free_gb=min_free_disk_gb)
 
     # Track 1: image_carousel -> strictly skip ALL audio/video/ffmpeg/whisper pipelines
     if work.work_type == "image" or image_paths:
@@ -142,6 +194,7 @@ def process_work_four_tracks(
         staged_names: list[str] = []
         try:
             for idx, img in enumerate(src_imgs, start=1):
+                check()
                 fname = f"img_{idx:02d}{img.suffix.lower() or '.jpg'}"
                 shutil.copy2(img, img_stage / fname)
                 staged_names.append(fname)
@@ -186,7 +239,7 @@ def process_work_four_tracks(
             if img_stage.exists():
                 shutil.rmtree(img_stage, ignore_errors=True)
 
-        ocr_pages = run_ocr_on_images(saved_imgs, ocr_fn=ocr_fn)
+        ocr_pages = run_ocr_on_images(saved_imgs, ocr_fn=ocr_fn, cancel_event=cancel_event, progress_cb=progress_cb)
         total_ocr_chars = sum(p.char_count for p in ocr_pages)
         md_body = format_image_carousel_markdown(ocr_pages, md_dir=raw_dir)
         archived_path: Path | None = None
@@ -239,7 +292,7 @@ def process_work_four_tracks(
                 if a_stage.exists():
                     shutil.rmtree(a_stage, ignore_errors=True)
             archived_path = arch_dir
-        return TrackProcessingResult(
+        return deliver(
             content_type="image_carousel",
             subtitle_source="skipped",
             vad_speech_ratio=0.0,
@@ -265,7 +318,7 @@ def process_work_four_tracks(
             subtitle_source="subtitle_direct",
         )
         md_body = f"## 语音/字幕转写稿\n\n{anchored or transcript_text}\n"
-        return TrackProcessingResult(
+        return deliver(
             content_type="speech_standard",
             subtitle_source="subtitle_direct",
             vad_speech_ratio=1.0,
@@ -283,7 +336,7 @@ def process_work_four_tracks(
         raise FileNotFoundError(f"视频文件不存在，无法执行媒体转译：{video_path}")
 
     pm = proc_manager or ProcessTreeManager()
-    info = probe_media_info(video_path, app_dir=app_dir, proc_manager=pm)
+    info = probe_media_info(video_path, app_dir=app_dir, proc_manager=pm, cancel_event=cancel_event)
     duration_sec = work.duration_sec or info.duration_sec
     has_audio = "audio" in info.streams
 
@@ -301,7 +354,7 @@ def process_work_four_tracks(
     elif has_audio:
         wav_path = tmp_dir / f"{work.item_id}.wav"
         try:
-            extract_wav_16k_mono(video_path, wav_path, app_dir=app_dir, proc_manager=pm)
+            extract_wav_16k_mono(video_path, wav_path, app_dir=app_dir, proc_manager=pm, cancel_event=cancel_event)
             asr = transcribe_wav_with_vad(
                 wav_path,
                 asr_language=asr_language,
@@ -310,7 +363,7 @@ def process_work_four_tracks(
                 model_cache_dir=model_cache_dir,
                 model_mirror=model_mirror,
                 whisper_runner=whisper_runner,
-                progress_cb=progress_cb,
+                progress_cb=progress_cb, cancel_event=cancel_event,
             )
             vad_ratio = asr.vad_speech_ratio
             if asr.is_visual_only:
@@ -346,7 +399,7 @@ def process_work_four_tracks(
             max_frames=max_keyframes,
             fps=sample_fps,
             app_dir=app_dir,
-            proc_manager=pm,
+            proc_manager=pm, cancel_event=cancel_event,
             tmp_dir=tmp_dir / f"kf_{work.item_id}",
         )
         archived_path = None
@@ -358,7 +411,7 @@ def process_work_four_tracks(
                 shutil.copy2(video_path, arch_file)
             archived_path = arch_file
         md_body = format_visual_only_markdown(keyframes, md_dir=raw_dir)
-        return TrackProcessingResult(
+        return deliver(
             content_type="visual_only",
             subtitle_source=subtitle_source,
             vad_speech_ratio=vad_ratio,
@@ -396,7 +449,7 @@ def process_work_four_tracks(
             max_frames=max_keyframes,
             fps=sample_fps,
             app_dir=app_dir,
-            proc_manager=pm,
+            proc_manager=pm, cancel_event=cancel_event,
             tmp_dir=tmp_dir / f"kf_{work.item_id}",
         )
         md_body = format_visual_demo_markdown(
@@ -405,7 +458,7 @@ def process_work_four_tracks(
             md_dir=raw_dir,
             subtitle_source=subtitle_source,
         )
-        return TrackProcessingResult(
+        return deliver(
             content_type="visual_demo",
             subtitle_source=subtitle_source,
             vad_speech_ratio=vad_ratio,
@@ -427,7 +480,7 @@ def process_work_four_tracks(
         subtitle_source=subtitle_source,
     )
     md_body = f"## 语音/字幕转写稿\n\n{anchored or transcript_text}\n"
-    return TrackProcessingResult(
+    return deliver(
         content_type="speech_standard",
         subtitle_source=subtitle_source,
         vad_speech_ratio=vad_ratio,

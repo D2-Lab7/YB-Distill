@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import os
+from uuid import uuid4
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,7 +47,9 @@ def write_raw_markdown_and_index(
     ocr_chars: int = 0,
     keyframe_count: int = 0,
     media_retained: bool = False,
-) -> Path:
+    staged_dir: Path | None = None,
+    journal_id: str | None = None,
+) -> Path | list[dict[str, Any]]:
     """Persist lightweight raw Markdown with YAML frontmatter and append/update UTF-8-SIG index.csv."""
     base_dir = (
         corpus_library_dir / work.domain / "_singles"
@@ -53,7 +57,21 @@ def write_raw_markdown_and_index(
         else corpus_library_dir / work.domain / work.creator_slug
     )
     raw_dir = base_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    staging = staged_dir is not None or journal_id is not None
+    if staging:
+        from corpus_factory.engine.recovery import build_manifest_entry, _hash
+        from corpus_factory.security import assert_no_reparse_point
+        assert_no_reparse_point(raw_dir, corpus_library_dir)
+        if not (corpus_library_dir / work.domain).is_dir():
+            raise ValueError("DOMAIN_MISSING")
+        staged_dir = Path(staged_dir or base_dir)
+        journal_id = journal_id or uuid4().hex
+        if not re.fullmatch(r"[\w-]+", journal_id):
+            raise ValueError("非法发布编号")
+        assert_no_reparse_point(staged_dir)
+        staged_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        raw_dir.mkdir(parents=True, exist_ok=True)
 
     pdate = work.publish_date or "00000000"
     md_name = f"{pdate}_{work.item_id}.md"
@@ -83,10 +101,23 @@ def write_raw_markdown_and_index(
     fm = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
     note_banner = f"> 分析备注：{work.user_note}\n\n" if (work.user_note or "").strip() else ""
     full_md = f"---\n{fm}\n---\n\n# {work.title or work.item_id}\n\n{note_banner}{markdown_body.strip()}\n"
-    md_path.write_text(full_md, encoding="utf-8")
+    if staging:
+        if Path(md_name).name != md_name:
+            raise ValueError("非法文稿名")
+        validate_markdown_identity(md_path, meta["work_uid"])
+        staged_md = staged_dir / f"{md_name}.staged.{journal_id}.tmp"
+        staged_csv = staged_dir / f"index.csv.staged.{journal_id}.tmp"
+        with staged_md.open("x", encoding="utf8") as f:
+            f.write(full_md)
+            f.flush()
+            os.fsync(f.fileno())
+    else:
+        md_path.write_text(full_md, encoding="utf-8")
 
     # Update UTF-8-SIG index.csv without losing existing rows
     csv_path = base_dir / "index.csv"
+    if staging:
+        old_csv = _hash(csv_path) if csv_path.exists() else None
     rows: dict[str, dict[str, Any]] = {}
     if csv_path.is_file():
         with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
@@ -112,12 +143,37 @@ def write_raw_markdown_and_index(
         "media_retained": "1" if media_retained else "0",
         "harvested_at": harvested_at,
     }
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
+    with (staged_csv if staging else csv_path).open("x" if staging else "w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=list(INDEX_COLUMNS))
         writer.writeheader()
         for rid in sorted(rows.keys()):
             writer.writerow({col: rows[rid].get(col, "") for col in INDEX_COLUMNS})
+    if staging:
+        index = build_manifest_entry("index_csv", staged_csv, csv_path, journal_id)
+        if index.get("old_sha256") != old_csv:
+            raise RuntimeError("暂存期间索引已变化")
+        return [build_manifest_entry("raw_markdown", staged_md, md_path, journal_id), index]
     return md_path
+
+
+def validate_markdown_identity(md_path: Path, expected_work_uid: str) -> bool:
+    """缺失或空稿可重抓。身份冲突必须显式停止。"""
+    if not md_path.is_file():
+        return False
+    text = md_path.read_text("utf-8-sig")
+    if not text.strip():
+        return False
+    if text.startswith("---\n"):
+        match = re.search(r"^---[ \t]*$", text[4:], re.M)
+        if not match:
+            raise ValueError("frontmatter 未闭合")
+        try:
+            meta = yaml.safe_load(text[4:4 + match.start()])
+        except yaml.YAMLError as exc:
+            raise ValueError("frontmatter 解析失败") from exc
+        if not isinstance(meta, dict) or meta.get("work_uid", expected_work_uid) != expected_work_uid:
+            raise ValueError("WORK_UID_MISMATCH")
+    return True
 
 
 def _extract_item_id_from_doc(rel_path: str, content: str) -> str:

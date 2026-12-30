@@ -10,6 +10,7 @@ import ssl
 import sys
 import threading
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -19,6 +20,7 @@ import httpx
 from PIL import Image
 
 from corpus_factory.adapters.base import (
+    observe_http,
     AuthCheckResult,
     DiscoveryResult,
     IncrementalStopTracker,
@@ -174,7 +176,7 @@ def build_douyin_direct_client(
         transport=eff_transport,
         trust_env=False,
         follow_redirects=True,
-        timeout=httpx.Timeout(connect=15.0, read=45.0, write=20.0, pool=15.0),
+        timeout=httpx.Timeout(connect=10.0, read=10.0, write=20.0, pool=15.0),
     )
 
 
@@ -252,6 +254,11 @@ def _validate_image_file(path: Path) -> None:
             raise ValueError("图片尺寸非法")
 
 
+class RefreshIdentityError(ValueError):
+    status_code = 409
+    code = "DY_REFRESH_IDENTITY_MISMATCH"
+
+
 class DouyinAdapter(PlatformAdapter):
     """Douyin platform adapter with isolated Edge profile, nested scroller, multi-CDN failover, and captcha resume."""
 
@@ -302,7 +309,7 @@ class DouyinAdapter(PlatformAdapter):
 
     def _launch_persistent_context(self, playwright: Any) -> tuple[Any, str]:
         launch_opts = build_browser_launch_options()
-        last_err: Exception | None = None
+        errors = []
         for channel in self.channels:
             try:
                 ctx = playwright.chromium.launch_persistent_context(
@@ -871,13 +878,13 @@ class DouyinAdapter(PlatformAdapter):
 
         def _assert_identity(res: WorkMetadata, expected_id: str) -> WorkMetadata:
             if res.platform != "douyin":
-                raise ValueError(
+                raise RefreshIdentityError(
                     f"Fail-Loud：抖音解析返回平台不一致（expected=douyin, actual={res.platform}）。"
                 )
             exp = str(expected_id or "").strip()
             act = str(res.item_id or "").strip()
             if exp and act != exp:
-                raise ValueError(
+                raise RefreshIdentityError(
                     f"Fail-Loud：抖音详情响应作品 ID 与目标不一致（expected={exp}, actual={act}）。"
                 )
             return res
@@ -1086,7 +1093,63 @@ class DouyinAdapter(PlatformAdapter):
         finally:
             self._shared.profile_lock.release("harvest")
 
-    def download_media(
+    def _refresh_links(self, work, event):
+        if event and event.is_set():
+            raise InterruptedError("刷链已取消")
+        fresh = self.resolve_single(work.canonical_url, domain=work.domain,
+                                    creator_slug=work.creator_slug, stop_event=event)
+        if fresh.platform != work.platform or fresh.item_id != work.item_id:
+            raise RefreshIdentityError("抖音刷链作品身份不一致")
+        work.video_url, work.video_urls, work.image_urls = fresh.video_url, fresh.video_urls, fresh.image_urls
+        work.urls_fetched_at = time.time()
+        work.needs_url_refresh = False
+
+    def _download(self, work, dest, method, event, fetched, refresh, *, legacy=False, **options):
+        deadline = time.monotonic() + 420
+        fetched = fetched if fetched is not None else getattr(work, "urls_fetched_at", None)
+        if isinstance(fetched, str) and fetched:
+            try:
+                fetched = float(fetched)
+            except ValueError:
+                fetched = datetime.fromisoformat(fetched).timestamp()
+        if refresh or getattr(work, "needs_url_refresh", False) or (
+                fetched not in (None, "") and time.time() - fetched > 900):
+            self._refresh_links(work, event)
+            options.pop("candidate_urls", None)
+        try:
+            return method(work, dest, stop_event=event, deadline=deadline, **options)
+        except VerificationRequiredError as exc:
+            # 旧同步 web 入口拥有自己的挂起和恢复协议，避免重复刷链。
+            if legacy:
+                raise
+            # 纯离线 HTTP 替身没有详情接口，禁止意外拉起真实浏览器。
+            if self._http_transport is not None and not (self._resolver or self._transport) and (
+                    getattr(self.resolve_single, "__func__", None) is _DEFAULT_RESOLVER):
+                raise
+            self._refresh_links(work, event)
+            options.pop("candidate_urls", None)
+            try:
+                return method(work, dest, stop_event=event, deadline=deadline, **options)
+            except VerificationRequiredError as retry:
+                retry.code = "DY_LINK_EXPIRED_403"
+                retry.candidate_errors = getattr(exc, "candidate_errors", []) + getattr(retry, "candidate_errors", [])
+                raise
+
+    def download_media(self, work: WorkMetadata, dest_dir: Path, *, candidate_urls=None,
+                       prefer_clear_720p=False, stop_event=None, max_attempts=3, cancel_event=None,
+                       urls_fetched_at=None, needs_url_refresh=False) -> Path:
+        return self._download(work, dest_dir, self._video_once, cancel_event or stop_event,
+                              urls_fetched_at, needs_url_refresh, candidate_urls=candidate_urls,
+                              legacy=stop_event is not None and cancel_event is None and urls_fetched_at is None,
+                              prefer_clear_720p=prefer_clear_720p, max_attempts=max_attempts)
+
+    def download_images(self, work: WorkMetadata, dest_dir: Path, *, stop_event=None, cancel_event=None,
+                        urls_fetched_at=None, needs_url_refresh=False) -> list[Path]:
+        return self._download(work, dest_dir, self._images_once, cancel_event or stop_event,
+                              urls_fetched_at, needs_url_refresh,
+                              legacy=stop_event is not None and cancel_event is None and urls_fetched_at is None)
+
+    def _video_once(
         self,
         work: WorkMetadata,
         dest_dir: Path,
@@ -1095,6 +1158,7 @@ class DouyinAdapter(PlatformAdapter):
         prefer_clear_720p: bool = False,
         stop_event: threading.Event | None = None,
         max_attempts: int = 3,
+        deadline=None,
     ) -> Path:
         """Download Douyin video via forced direct IPv4 client (trust_env=False) with multi-CDN failover."""
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1118,10 +1182,11 @@ class DouyinAdapter(PlatformAdapter):
 
         target = dest_dir / f"{work.item_id}.mp4"
         part = dest_dir / f"{work.item_id}.mp4.part"
-        last_err: Exception | None = None
+        errors = []
         expired_err: VerificationRequiredError | None = None
 
-        with self.create_http_client() as client:
+        with self.create_http_client() as client, observe_http(
+                client, eff_stop, deadline=deadline, stall_timeout=45) as beat:
             for url in plan:
                 if eff_stop.is_set():
                     raise InterruptedError("任务已被用户停止。")
@@ -1130,10 +1195,9 @@ class DouyinAdapter(PlatformAdapter):
                 try:
                     with client.stream("GET", url) as resp:
                         if resp.status_code in (401, 403, 410):
-                            expired_err = VerificationRequiredError(
+                            raise VerificationRequiredError(
                                 f"抖音媒体直链已失效或需验证（HTTP {resp.status_code}）。"
                             )
-                            continue
                         resp.raise_for_status()
                         content_type = resp.headers.get("content-type", "")
                         expected_len = None
@@ -1147,6 +1211,7 @@ class DouyinAdapter(PlatformAdapter):
                             for chunk in resp.iter_bytes(chunk_size=131072):
                                 if eff_stop.is_set():
                                     raise InterruptedError("任务已被用户停止。")
+                                beat()
                                 if not chunk:
                                     continue
                                 if len(head) < 512:
@@ -1167,26 +1232,32 @@ class DouyinAdapter(PlatformAdapter):
                             raise RuntimeError("响应缺少有效视频容器头，尝试备用 CDN。")
                         os.replace(part, target)
                         return target
-                except (InterruptedError, VerificationRequiredError):
+                except VerificationRequiredError as exc:
+                    part.unlink(missing_ok=True)
+                    expired_err = exc
+                    errors.append(exc)
+                    continue
+                except InterruptedError:
                     if part.exists():
                         part.unlink()
                     raise
                 except (httpx.HTTPError, ssl.SSLError, TimeoutError, ConnectionError, RuntimeError) as exc:
                     if part.exists():
                         part.unlink()
-                    last_err = exc
+                    errors.append(exc)
                     continue
 
-        if expired_err is not None and last_err is None:
-            raise expired_err
-        raise RuntimeError(f"作品 {work.item_id} 多 CDN 换源下载失败：{last_err or expired_err}")
+        failure = expired_err or RuntimeError(f"MEDIA_CORRUPT_FINAL: 作品 {work.item_id} 多 CDN 换源下载失败：{errors[-1]}")
+        failure.candidate_errors = errors
+        raise failure
 
-    def download_images(
+    def _images_once(
         self,
         work: WorkMetadata,
         dest_dir: Path,
         *,
         stop_event: threading.Event | None = None,
+        deadline=None,
     ) -> list[Path]:
         """Download and strictly decode-verify Douyin image_carousel photos via direct IPv4 client."""
         urls = [u.strip() for u in (work.image_urls or []) if u and u.strip()]
@@ -1195,7 +1266,8 @@ class DouyinAdapter(PlatformAdapter):
         dest_dir.mkdir(parents=True, exist_ok=True)
         eff_stop = stop_event or threading.Event()
         saved: list[Path] = []
-        with self.create_http_client() as client:
+        with self.create_http_client() as client, observe_http(
+                client, eff_stop, deadline=deadline, stall_timeout=45) as beat:
             for idx, url in enumerate(urls, start=1):
                 if eff_stop.is_set():
                     raise InterruptedError("任务已被用户停止。")
@@ -1223,6 +1295,7 @@ class DouyinAdapter(PlatformAdapter):
                             for chunk in resp.iter_bytes(chunk_size=65536):
                                 if eff_stop.is_set():
                                     raise InterruptedError("任务已被用户停止。")
+                                beat()
                                 if not chunk:
                                     continue
                                 if not head_checked:
@@ -1248,3 +1321,6 @@ class DouyinAdapter(PlatformAdapter):
                 "message": self._shared.verification_reason,
                 "profile_lock": self._shared.profile_lock.status(),
             }
+
+
+_DEFAULT_RESOLVER = DouyinAdapter.resolve_single

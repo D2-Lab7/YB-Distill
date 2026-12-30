@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes as ct
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -122,7 +126,7 @@ class ProcessTreeManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: dict[int, subprocess.Popen[Any]] = {}
+        self._active: dict[int, subprocess.Popen[Any] | Win32SuspendedProcess] = {}
         self.stop_event = threading.Event()
         self._watermark_callbacks: list[Callable[[], Any]] = []
 
@@ -147,7 +151,22 @@ class ProcessTreeManager:
             self._active[proc.pid] = proc
         return proc
 
-    def unregister(self, proc: subprocess.Popen[Any]) -> None:
+    def spawn_suspended(self, cmd, **kwargs):
+        with self._lock:
+            if self.stop_event.is_set():
+                raise InterruptedError("任务已被用户停止。")
+            try:
+                proc = Win32SuspendedProcess(cmd, **kwargs)
+            except OSError as exc:
+                result = getattr(exc, "stop_result", None)
+                if result and result.still_alive:
+                    for pid in result.lingering_pids:
+                        self._active[pid] = _UNSETTLED[pid]
+                raise
+            self._active[proc.pid] = proc
+            return proc
+
+    def unregister(self, proc: subprocess.Popen[Any] | Win32SuspendedProcess) -> None:
         with self._lock:
             self._active.pop(proc.pid, None)
 
@@ -196,7 +215,7 @@ class ProcessTreeManager:
         with self._lock:
             return list(self._active.keys())
 
-    def stop_all(self) -> dict[str, Any]:
+    def stop_all(self, timeout: float = 5.0) -> dict[str, Any]:
         """Set stop flag, verify full tree termination, and execute watermark callbacks."""
         self.stop_event.set()
         with self._lock:
@@ -205,7 +224,16 @@ class ProcessTreeManager:
 
         killed_pids: list[int] = []
         lingering_pids: list[int] = []
+        deadline = time.monotonic() + timeout
         for pid, proc in items:
+            if isinstance(proc, Win32SuspendedProcess):
+                result = proc.stop(stop_deadline=deadline)
+                if result.stopped:
+                    killed_pids.append(pid)
+                    self.unregister(proc)
+                else:
+                    lingering_pids.append(pid)
+                continue
             leftovers = _kill_process_tree(pid)
             try:
                 proc.wait(timeout=2.0)
@@ -235,3 +263,314 @@ class ProcessTreeManager:
             "watermark_saved": watermark_saved,
             "watermark_errors": watermark_errors,
         }
+
+@dataclass(frozen=True)
+class StopResult:
+    stopped: bool
+    still_alive: bool
+    active_processes_remaining: int
+    eof_ok: bool
+    io_errors: tuple[str, ...]
+    lingering_pids: tuple[int, ...]
+
+
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 258
+WAIT_FAILED = 0xFFFFFFFF
+_UNSETTLED: dict[int, Win32SuspendedProcess] = {}
+
+
+if sys.platform == "win32":
+    from ctypes.wintypes import BOOL, DWORD, HANDLE, LPWSTR, WORD
+
+    class SECURITY_ATTRIBUTES(ct.Structure):
+        _fields_ = [("length", DWORD), ("descriptor", ct.c_void_p), ("inherit", BOOL)]
+
+    class STARTUPINFOEXW(ct.Structure):
+        _fields_ = [
+            ("cb", DWORD), ("reserved", LPWSTR), ("desktop", LPWSTR), ("title", LPWSTR),
+            ("geometry", DWORD * 7), ("flags", DWORD), ("show", WORD), ("reserved2", WORD),
+            ("ptr", ct.c_void_p), ("stdin", HANDLE), ("stdout", HANDLE), ("stderr", HANDLE),
+            ("attributes", ct.c_void_p),
+        ]
+
+    class PROCESS_INFORMATION(ct.Structure):
+        _fields_ = [("process", HANDLE), ("thread", HANDLE), ("pid", DWORD), ("tid", DWORD)]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ct.Structure):
+        _fields_ = [
+            ("process_time", ct.c_int64), ("job_time", ct.c_int64), ("LimitFlags", DWORD),
+            ("min_ws", ct.c_size_t), ("max_ws", ct.c_size_t), ("max_processes", DWORD),
+            ("affinity", ct.c_size_t), ("priority", DWORD), ("scheduling", DWORD),
+            ("io", ct.c_uint64 * 6), ("memory", ct.c_size_t * 4),
+        ]
+
+    class BASIC_ACCOUNTING(ct.Structure):
+        _fields_ = [("times", ct.c_int64 * 4), ("faults", DWORD), ("total", DWORD),
+                    ("ActiveProcesses", DWORD), ("terminated", DWORD)]
+
+    _kernel = ct.WinDLL("kernel32", use_last_error=True)
+    _ptr = ct.c_void_p
+    _size = ct.c_size_t
+
+    def _api(name, result, *args):
+        fn = getattr(_kernel, name)
+        fn.argtypes = args
+        fn.restype = result
+        return fn
+
+    _close = _api("CloseHandle", BOOL, HANDLE)
+    _pipe = _api("CreatePipe", BOOL, _ptr, _ptr, _ptr, DWORD)
+    _set_handle = _api("SetHandleInformation", BOOL, HANDLE, DWORD, DWORD)
+    _init_attrs = _api("InitializeProcThreadAttributeList", BOOL, _ptr, DWORD, DWORD, _ptr)
+    _set_attr = _api("UpdateProcThreadAttribute", BOOL, _ptr, DWORD, _size, _ptr, _size, _ptr, _ptr)
+    _del_attrs = _api("DeleteProcThreadAttributeList", None, _ptr)
+    _create = _api("CreateProcessW", BOOL, LPWSTR, LPWSTR, _ptr, _ptr, BOOL, DWORD, _ptr, LPWSTR, _ptr, _ptr)
+    _create_job = _api("CreateJobObjectW", HANDLE, _ptr, LPWSTR)
+    _set_job = _api("SetInformationJobObject", BOOL, HANDLE, DWORD, _ptr, DWORD)
+    _query_job = _api("QueryInformationJobObject", BOOL, HANDLE, DWORD, _ptr, DWORD, _ptr)
+    _assign = _api("AssignProcessToJobObject", BOOL, HANDLE, HANDLE)
+    _resume = _api("ResumeThread", DWORD, HANDLE)
+    _terminate = _api("TerminateProcess", BOOL, HANDLE, DWORD)
+    _terminate_job = _api("TerminateJobObject", BOOL, HANDLE, DWORD)
+    _wait = _api("WaitForSingleObject", DWORD, HANDLE, DWORD)
+    _exit_code = _api("GetExitCodeProcess", BOOL, HANDLE, _ptr)
+    _read = _api("ReadFile", BOOL, HANDLE, _ptr, DWORD, _ptr, _ptr)
+
+    def _require(ok):
+        if not ok:
+            raise ct.WinError(ct.get_last_error())
+
+
+class Win32SuspendedProcess:
+    """由 Job Object 持有整棵树。wait 等待自然排空，stop 主动终止并验证收敛。"""
+
+    mode = "win32_job"
+    unsettled = _UNSETTLED
+
+    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None):
+        if sys.platform != "win32" or ct.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) != 144:
+            raise OSError("需要 Win64 Job Object 支持")
+        self.cmd = list(cmd)
+        self.tmp_dir = tmp_dir
+        self.progress_callback = progress_callback
+        self.hJob = self.hProcess = self.hThread = self.out_r = self.err_r = None
+        self.pid = self.returncode = None
+        self.stdout_spill_path = None
+        self._stdout = bytearray()
+        self._stderr = bytearray()
+        self._threads = []
+        self._eof = set()
+        self._errors = []
+        self._bound = False
+        self._lock = threading.Lock()
+        self.last_result = None
+        try:
+            self._launch(cwd, env)
+            _require(_assign(self.hJob, self.hProcess))
+            self._bound = True
+            if _resume(self.hThread) == WAIT_FAILED:
+                raise ct.WinError(ct.get_last_error())
+            self._drop("hThread")
+            for channel, handle in (("stdout", self.out_r), ("stderr", self.err_r)):
+                thread = threading.Thread(target=self._pump, args=(channel, handle), daemon=True)
+                thread.start()
+                self._threads.append(thread)
+        except BaseException as exc:
+            if self.hProcess:
+                result = self._finish(time.monotonic() + 3, kill=True, startup=True)
+                exc.stop_result = result
+            else:
+                self._close_handles()
+            raise
+
+    def _drop(self, name):
+        handle = getattr(self, name)
+        if handle:
+            _require(_close(handle))
+            setattr(self, name, None)
+
+    def _close_handles(self):
+        for name in ("hThread", "hJob", "hProcess", "out_r", "err_r"):
+            self._drop(name)
+
+    def _launch(self, cwd, env):
+        self.hJob = _create_job(None, None)
+        _require(self.hJob)
+        limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        limits.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        _require(_set_job(self.hJob, 9, ct.byref(limits), ct.sizeof(limits)))
+        sa = SECURITY_ATTRIBUTES(ct.sizeof(SECURITY_ATTRIBUTES), None, True)
+        writes = []
+        attrs = None
+        try:
+            for name in ("out_r", "err_r"):
+                r, w = HANDLE(), HANDLE()
+                _require(_pipe(ct.byref(r), ct.byref(w), ct.byref(sa), 0))
+                setattr(self, name, r.value)
+                writes.append(w.value)
+                _require(_set_handle(r, 1, 0))
+            # 限定继承列表，避免并发启动的子进程持有彼此的管道写端。
+            size = _size()
+            _init_attrs(None, 1, 0, ct.byref(size))
+            buf = ct.create_string_buffer(size.value)
+            _require(_init_attrs(buf, 1, 0, ct.byref(size)))
+            attrs = buf
+            handles = (HANDLE * 2)(*writes)
+            _require(_set_attr(attrs, 0, 0x20002, handles, ct.sizeof(handles), None, None))
+            si = STARTUPINFOEXW()
+            si.cb = ct.sizeof(si)
+            si.flags = 0x100
+            si.stdout, si.stderr = writes
+            si.attributes = ct.addressof(attrs)
+            pi = PROCESS_INFORMATION()
+            command = ct.create_unicode_buffer(subprocess.list2cmdline(self.cmd))
+            flags = 0x4 | 0x08000000 | 0x200 | 0x80000 | 0x400
+            block = None
+            if env is not None:
+                entries = [f"{k}={v}" for k, v in sorted(env.items(), key=lambda x: x[0].upper())]
+                block = ct.create_unicode_buffer("\0".join(entries) + "\0")
+            _require(_create(None, command, None, None, True, flags, block,
+                             os.fspath(cwd) if cwd else None, ct.byref(si), ct.byref(pi)))
+            self.hProcess, self.hThread, self.pid = pi.process, pi.thread, pi.pid
+        finally:
+            for w in writes:
+                _require(_close(w))
+            if attrs is not None:
+                _del_attrs(attrs)
+
+    def _pump(self, channel, handle):
+        spill = None
+        buf = ct.create_string_buffer(65536)
+        size = DWORD()
+        try:
+            while True:
+                if not _read(handle, buf, len(buf), ct.byref(size), None):
+                    error = ct.get_last_error()
+                    if error == 109:  # ERROR_BROKEN_PIPE
+                        break
+                    raise ct.WinError(error)
+                if not size.value:
+                    break
+                chunk = buf.raw[:size.value]
+                if channel == "stderr":
+                    self._stderr.extend(chunk)
+                    del self._stderr[:-(2 << 20)]
+                else:
+                    if spill is None and len(self._stdout) + len(chunk) > 4 << 20:
+                        spill = tempfile.NamedTemporaryFile(dir=self.tmp_dir, suffix=".stdout_spill.tmp", delete=False)
+                        self.stdout_spill_path = Path(spill.name)
+                        spill.write(self._stdout)
+                        self._stdout.clear()
+                    if spill:
+                        spill.write(chunk)
+                    else:
+                        self._stdout.extend(chunk)
+                if self.progress_callback:
+                    self.progress_callback(channel, len(chunk))
+            self._eof.add(channel)
+        except Exception as exc:
+            self._errors.append(f"{channel}: {exc!r}")
+        finally:
+            if spill:
+                try:
+                    spill.close()
+                except OSError as exc:
+                    self._errors.append(f"stdout: {exc!r}")
+
+    @property
+    def stdout(self):
+        return self.stdout_spill_path.read_bytes() if self.stdout_spill_path else bytes(self._stdout)
+
+    @property
+    def stderr(self):
+        return bytes(self._stderr)
+
+    def _active(self):
+        info = BASIC_ACCOUNTING()
+        _require(_query_job(self.hJob, 1, ct.byref(info), ct.sizeof(info), None))
+        return info.ActiveProcesses
+
+    def _pending(self, active, reason):
+        _UNSETTLED[self.pid] = self
+        self.last_result = StopResult(False, True, active, len(self._eof) == 2,
+                                      (*self._errors, reason), (self.pid,))
+        return self.last_result
+
+    def _finish(self, deadline, *, kill, startup=False):
+        active = -1
+        if kill:
+            if self._bound and not _terminate_job(self.hJob, 1):
+                error = ct.get_last_error()
+                if not startup:
+                    return self._pending(active, f"TerminateJobObject: {error}")
+            if startup or not self._bound:
+                _terminate(self.hProcess, 1)
+        if self._bound:
+            while True:
+                try:
+                    active = self._active()
+                except OSError as exc:
+                    return self._pending(active, str(exc))
+                if active == 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (self._errors and not kill):
+                    return self._pending(active, "Job 尚未归零")
+                time.sleep(min(0.05, remaining))
+        ms = max(0, int((deadline - time.monotonic()) * 1000))
+        result = _wait(self.hProcess, 3000 if startup else ms)
+        if result == WAIT_FAILED:
+            return self._pending(active, f"WAIT_FAILED: {ct.get_last_error()}")
+        if result == WAIT_TIMEOUT:
+            return self._pending(active, "WAIT_TIMEOUT")
+        if result != WAIT_OBJECT_0:
+            return self._pending(active, f"未知等待结果 {result}")
+        code = DWORD()
+        if not _exit_code(self.hProcess, ct.byref(code)):
+            return self._pending(0, f"GetExitCodeProcess: {ct.get_last_error()}")
+        self.returncode = code.value
+        for thread in self._threads:
+            thread.join(max(0, deadline - time.monotonic()))
+        if any(t.is_alive() for t in self._threads):
+            return self._pending(0, "读泵尚未退出")
+        eof = len(self._eof) == len(self._threads)
+        if not eof or self._errors:
+            # 已确认进程退出，但输出不可信，待调用方确认错误后才释放现场。
+            _UNSETTLED[self.pid] = self
+            self.last_result = StopResult(False, False, 0, eof, tuple(self._errors), ())
+            return self.last_result
+        self._close_handles()
+        _UNSETTLED.pop(self.pid, None)
+        self.last_result = StopResult(True, False, 0, eof, (), ())
+        return self.last_result
+
+    def close_after_io_error(self):
+        with self._lock:
+            if not self.last_result or self.last_result.still_alive or not self.last_result.io_errors:
+                raise RuntimeError("仅允许释放已退出且读泵报错的进程")
+            self._close_handles()
+            _UNSETTLED.pop(self.pid, None)
+
+    def stop(self, timeout=5.0, *, stop_deadline=None):
+        deadline = time.monotonic() + timeout if stop_deadline is None else stop_deadline
+        with self._lock:
+            if not self.hProcess:
+                return self.last_result
+            return self._finish(deadline, kill=True)
+
+    def wait(self, timeout=180.0):
+        # 自然等待期间释放互斥锁，让另一线程可以在预算内急停。
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if not self.hProcess:
+                    return self.last_result
+                if not self._bound or self._errors or time.monotonic() >= deadline:
+                    return self._finish(deadline, kill=False)
+                try:
+                    if self._active() == 0:
+                        return self._finish(deadline, kill=False)
+                except OSError as exc:
+                    return self._pending(-1, str(exc))
+            time.sleep(min(0.05, max(0, deadline - time.monotonic())))

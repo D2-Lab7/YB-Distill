@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import socket
+import threading
+import time
+from contextlib import contextmanager
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -72,6 +76,46 @@ class DiscoveryResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+    @property
+    def discovery_complete(self):
+        return self.extra.get("discovery_complete", not self.stop_reason.startswith("incomplete_"))
+
+
+@dataclass(frozen=True)
+class PlatformCapabilities:
+    platform: str
+    implemented: bool = True
+    supports_subtitles: bool = False
+    supports_images: bool = False
+    supports_playlist: bool = False
+
+
+@dataclass
+class SubtitleFetchResult:
+    status: str
+    segments: list[SubtitleSegment] = field(default_factory=list)
+    error_code: str = ""
+    raw_excerpt: str = ""
+
+    # 兼容尚未升级的同步路由。
+    def __iter__(self):
+        return iter(self.segments)
+
+    def __len__(self):
+        return len(self.segments)
+
+    def __getitem__(self, index):
+        return self.segments[index]
+
+
+def _normalize_subtitle_fetch_result(res):
+    if isinstance(res, SubtitleFetchResult):
+        return res
+    if isinstance(res, list) and all(isinstance(s, SubtitleSegment) for s in res):
+        return SubtitleFetchResult("ok" if res else "no_tracks", res)
+    raise TypeError("字幕返回值非法")
+
+
 class IncrementalStopTracker:
     """Unified early-stop tracker: preserves is_top, 5-item non-top date cutoff, max_items, and incremental stop."""
 
@@ -109,6 +153,22 @@ class IncrementalStopTracker:
         self.stopped_early = False
         self.stop_reason = ""
         self.stop_message = ""
+
+    def to_state_dict(self):
+        return {k: sorted(v) if isinstance(v, set) else v for k, v in vars(self).items()}
+
+    @classmethod
+    def from_state_dict(cls, state):
+        obj = cls(threshold=state["threshold"], since_date=state["since_date_iso"],
+                  max_items=state["max_items"], force_full_rescan=state["force_full_rescan"],
+                  date_stop_consecutive=state["date_stop_consecutive"])
+        for key, value in vars(obj).items():
+            setattr(obj, key, set(state[key]) if isinstance(value, set) else state[key])
+        if not (obj.new_eligible_ids <= obj.eligible_ids <= obj.seen_ids
+                and len(obj.eligible_ids) == obj.eligible_count
+                and len(obj.new_eligible_ids) == obj.new_eligible_count):
+            raise ValueError("增量扫描断点集合不一致")
+        return obj
 
     def is_eligible(self, work: WorkMetadata) -> bool:
         if work.is_top:
@@ -266,3 +326,69 @@ class PlatformAdapter(ABC):
     def fetch_subtitles(self, work: WorkMetadata) -> list[SubtitleSegment]:
         """Optional subtitle fast-path (returns empty list if platform has no subtitles)."""
         return list(work.subtitles)
+
+
+
+@contextmanager
+def observe_http(client, cancel_event, *, deadline=None, stall_timeout=None):
+    """每次请求独立拥有 Client。关闭前先唤醒正在阻塞的 socket.recv。"""
+    if cancel_event is None and deadline is None and stall_timeout is None:
+        yield lambda: None
+        return
+    done = threading.Event()
+    last = time.monotonic()
+    stream = None
+    errors = []
+
+    def beat():
+        nonlocal last
+        last = time.monotonic()
+
+    def trace(name, info):
+        nonlocal stream
+        if name.endswith(("connect_tcp.complete", "start_tls.complete")):
+            stream = info.get("return_value")
+
+    def attach(request):
+        request.extensions["trace"] = trace
+
+    def watch():
+        while not done.wait(0.05):
+            now = time.monotonic()
+            if cancel_event and cancel_event.is_set():
+                errors.append(InterruptedError("HTTP 请求已取消"))
+            elif deadline and now >= deadline:
+                errors.append(TimeoutError("PROC_HARD_TIMEOUT"))
+            elif stall_timeout and now - last >= stall_timeout:
+                errors.append(TimeoutError("PROC_STALL_TIMEOUT"))
+            else:
+                continue
+            try:
+                sock = stream.get_extra_info("socket") if stream else None
+                if sock:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                errors[0].add_note(str(exc))
+            finally:
+                client.close()
+            return
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("HTTP 请求已取消")
+    if deadline and time.monotonic() >= deadline:
+        raise TimeoutError("PROC_HARD_TIMEOUT")
+    if hasattr(client, "event_hooks"):
+        client.event_hooks["request"].append(attach)
+    thread = threading.Thread(target=watch)
+    thread.start()
+    try:
+        yield beat
+    finally:
+        done.set()
+        thread.join()
+        if errors:
+            raise errors[0]
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("HTTP 请求已取消")
+        if deadline and time.monotonic() >= deadline:
+            raise TimeoutError("PROC_HARD_TIMEOUT")

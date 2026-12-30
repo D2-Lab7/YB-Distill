@@ -150,9 +150,16 @@ def _compute_run_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _cancel_options(event):
+    if event is not None and event.is_set():
+        raise InterruptedError("蒸馏已取消")
+    return {"cancel_event": event} if event is not None else {}
+
+
 def distill_single_work_mode_a(
     *,
     provider: OpenAICompatibleProvider,
+    cancel_event: Any = None,
     lens: DistillLens,
     content_type: str,
     perspective_id: str,
@@ -225,10 +232,10 @@ def distill_single_work_mode_a(
 
     yellow_warning = False
     if use_vision:
-        resp = provider.chat_vision(prompt, sheet_paths, max_tokens=planned_max_tokens)
+        resp = provider.chat_vision(prompt, sheet_paths, **_cancel_options(cancel_event), max_tokens=planned_max_tokens)
         body = resp.content
     else:
-        resp = provider.chat_text(prompt, max_tokens=planned_max_tokens)
+        resp = provider.chat_text(prompt, **_cancel_options(cancel_event), max_tokens=planned_max_tokens)
         body = resp.content
         if content_type == "visual_demo" and not has_vlm:
             yellow_warning = True
@@ -267,6 +274,7 @@ def distill_creator_batched_mode_a(
     domain_dir: Path,
     lens: DistillLens,
     provider: OpenAICompatibleProvider,
+    cancel_event: Any = None,
     items: list[dict[str, Any]],
     checkpoints_dir: Path,
     output_language: str = "zh-CN",
@@ -283,9 +291,10 @@ def distill_creator_batched_mode_a(
     progress_cb: Any = None,
 ) -> dict[str, Any]:
     """Run batched Mode A distillation with strict fingerprints, VLM gates, stop_event checks, and idempotent commits."""
+    stop_event = cancel_event or stop_event
     if not items:
         raise ValueError("Fail-Loud：批量提纯输入为空，拒绝覆盖已有创作者卡片。")
-    ready_items = [it for it in items if is_item_ready(it)]
+    ready_items = [it for it in items if it.get("status") != "skipped_permanent" and is_item_ready(it)]
     not_ready_items = [it for it in items if not is_item_ready(it)]
     if not ready_items:
         raise ValueError("Fail-Loud：没有 content_status=ready 的有效语料可提纯。")
@@ -314,6 +323,7 @@ def distill_creator_batched_mode_a(
     unready_dates = [
         str(it.get("publish_date") or "")
         for it in not_ready_items
+        if it.get("status") != "skipped_permanent"
         if str(it.get("publish_date") or "").strip() and str(it.get("publish_date")) != "00000000"
     ]
     if unready_dates and max_ready_date >= min(unready_dates):
@@ -584,11 +594,12 @@ def distill_creator_batched_mode_a(
                 resp = provider.chat_vision(
                     prompt,
                     batch_sheet_paths,
+                    **_cancel_options(cancel_event),
                     max_tokens=4096,
                     accumulated_cost_usd=initial_cost_usd + total_cost,
                 )
             else:
-                resp = provider.chat_text(prompt, max_tokens=4096, accumulated_cost_usd=initial_cost_usd + total_cost)
+                resp = provider.chat_text(prompt, **_cancel_options(cancel_event), max_tokens=4096, accumulated_cost_usd=initial_cost_usd + total_cost)
         except CostLimitExceededError as exc:
             if exc.incurred:
                 total_cost += exc.actual_cost_usd
@@ -828,6 +839,7 @@ def distill_creator_batched_mode_a(
     )
     tmp_card = card_path.with_suffix(".md.tmp")
     tmp_card.write_text(card_md, encoding="utf-8")
+    _cancel_options(cancel_event)
     tmp_card.replace(card_path)
     from corpus_factory.distill.core_sop import clear_stale_for_creator
 
@@ -869,6 +881,7 @@ def run_incremental_fusion_mode_a(
     domain_dir: Path,
     lens: DistillLens,
     provider: OpenAICompatibleProvider,
+    cancel_event: Any = None,
     output_language: str = "zh-CN",
     fusion_mode: str = "incremental",
 ) -> dict[str, Any]:
@@ -904,7 +917,7 @@ def run_incremental_fusion_mode_a(
                 }
             )
         prompt = lens.build_fusion_prompt("\n\n".join(full_sections), output_language=output_language)
-        resp = provider.chat_text(prompt, max_tokens=6144)
+        resp = provider.chat_text(prompt, **_cancel_options(cancel_event), max_tokens=6144)
 
         now = datetime.now(timezone.utc).astimezone()
         stamp = now.strftime("%Y%m%d")
@@ -930,6 +943,7 @@ def run_incremental_fusion_mode_a(
             f"---\n{fm}\n---\n\n# {domain_dir.name} 专题全量汇总总库\n\n{resp.content}\n",
             encoding="utf-8",
         )
+        _cancel_options(cancel_event)
         tmp_path.replace(fusion_path)
 
         state = load_fusion_state(summary_dir)
@@ -969,7 +983,7 @@ def run_incremental_fusion_mode_a(
         )
 
     prompt = lens.build_fusion_prompt("\n\n".join(sections), output_language=output_language)
-    resp = provider.chat_text(prompt, max_tokens=4096)
+    resp = provider.chat_text(prompt, **_cancel_options(cancel_event), max_tokens=4096)
 
     now = datetime.now(timezone.utc).astimezone()
     stamp = now.strftime("%Y%m%d")
@@ -998,6 +1012,7 @@ def run_incremental_fusion_mode_a(
         f"---\n{fm}\n---\n\n# {domain_dir.name} 增量融合报告\n\n{resp.content}\n",
         encoding="utf-8",
     )
+    _cancel_options(cancel_event)
     tmp_path.replace(fusion_path)
     advance_fusion_watermark(summary_dir, state, delta=delta, source_file=fusion_file)
     from corpus_factory.distill.core_sop import clear_stale_summary

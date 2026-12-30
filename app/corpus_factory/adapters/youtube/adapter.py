@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import inspect
 from pathlib import Path
 from typing import Any, Callable
 
 from corpus_factory.adapters.base import (
+    SubtitleFetchResult, _normalize_subtitle_fetch_result,
     AuthCheckResult,
     DiscoveryResult,
     IncrementalStopTracker,
@@ -16,11 +18,22 @@ from corpus_factory.adapters.base import (
 )
 from corpus_factory.adapters.youtube.parser import (
     clean_overlapping_subtitles,
+    normalize_youtube_channel_feed_url,
     parse_youtube_target,
 )
+from corpus_factory.engine.error_classifier import ErrorClass, classify_error, YouTubeAuthStateStore
+from corpus_factory.security import scrub_sensitive_text
 from corpus_factory.models import ChapterMarker, SubtitleSegment, WorkMetadata
 from corpus_factory.paths import resolve_binary
 from corpus_factory.proc_guard import ProcessTreeManager
+
+
+def _call_compatible(fn, *args, cancel_event=None):
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("YouTube 任务已取消")
+    if cancel_event and "cancel_event" in inspect.signature(fn).parameters:
+        return fn(*args, cancel_event=cancel_event)
+    return fn(*args)
 
 
 def _decode_ytdlp_stream(val: str | bytes | None) -> str:
@@ -41,29 +54,8 @@ def is_ytdlp_verification_error(
     stderr: str | bytes | None,
 ) -> bool:
     """Return True only when yt-dlp output indicates a bot check or login requirement."""
-    low = f"{_decode_ytdlp_stream(stderr)}\n{_decode_ytdlp_stream(stdout)}".lower()
-    if any(
-        k in low
-        for k in (
-            "private video",
-            "video unavailable",
-            "has been removed",
-            "not available in your country",
-            "geo-restricted",
-            "members-only",
-        )
-    ):
-        return False
-    return any(
-        k in low
-        for k in (
-            "sign in to confirm",
-            "not a bot",
-            "confirm your age",
-            "login required",
-            "use --cookies",
-        )
-    )
+    return classify_error(_decode_ytdlp_stream(stderr) or _decode_ytdlp_stream(stdout),
+                          "youtube").error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED
 
 
 def format_ytdlp_error(
@@ -163,13 +155,17 @@ class YouTubeAdapter(PlatformAdapter):
         cookies_path: Path | None = None,
         proxy_url: str = "",
         proc_manager: ProcessTreeManager | None = None,
+        auth_store=None,
+        use_suspended=None,
         resolver: Callable[[str], WorkMetadata] | None = None,
     ) -> None:
         self.app_dir = app_dir
-        self.cookies_path = cookies_path
+        self.cookies_path = cookies_path or getattr(auth_store, 'cookies_path', None)
         self.proxy_url = (proxy_url or "").strip()
         self.proc_manager = proc_manager or ProcessTreeManager()
         self._resolver = resolver
+        self.use_suspended = use_suspended
+        self.auth_store = auth_store or (YouTubeAuthStateStore(cookies_path) if cookies_path else None)
 
     def can_handle(self, raw_input: str) -> bool:
         low = (raw_input or "").lower()
@@ -187,6 +183,8 @@ class YouTubeAdapter(PlatformAdapter):
         return args
 
     def check_auth(self) -> AuthCheckResult:
+        if self.auth_store and self.auth_store.snapshot()["cookie_health"] == "expired":
+            return AuthCheckResult("expired", message="YouTube cookies 已失效，请重新导入。")
         if self.cookies_path and self.cookies_path.is_file() and self.cookies_path.stat().st_size > 0:
             return AuthCheckResult(
                 status="logged_in",
@@ -206,16 +204,60 @@ class YouTubeAdapter(PlatformAdapter):
             "message": "请打开「YouTube 连接与凭证管理」核对代理连通性或更新 cookies.txt，完成后再点击继续任务。",
         }
 
-    def _run_ytdlp_json(self, args: list[str]) -> dict[str, Any]:
+    def _execute(self, cmd, timeout, cancel_event, stall=None, output=None):
+        from corpus_factory.media.ffmpeg_tools import run_observed
+
+        snapshot = self.auth_store.snapshot() if self.auth_store else None
+        proc = run_observed(self.proc_manager, cmd, timeout=timeout, stall_timeout=stall,
+                            output_path=output, cancel_event=cancel_event, use_suspended=self.use_suspended)
+        if proc.returncode:
+            error = classify_error(_decode_ytdlp_stream(proc.stderr) or _decode_ytdlp_stream(proc.stdout), "youtube")
+            if snapshot and error.error_code == "YT_COOKIES_EXPIRED":
+                self.auth_store.mark_expired(snapshot)
+            elif snapshot and error.error_code == "YT_BOT_OR_LOGIN":
+                self.auth_store.mark_bot_verification(snapshot)
+        return proc
+
+    def _run_ytdlp_json(self, args: list[str], *, cancel_event=None) -> dict[str, Any]:
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
         cmd = [str(ytdlp_bin), *self.build_ytdlp_base_args(), *args]
-        proc = self.proc_manager.run_managed(cmd, timeout=180.0)
+        paged = "--dump-json" in args
+        proc = self._execute(cmd, 90 if paged else 60, cancel_event, 45 if paged else None)
         if proc.returncode != 0:
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="获取视频信息失败")
             if is_ytdlp_verification_error(proc.stdout, proc.stderr):
                 raise VerificationRequiredError(msg)
             raise RuntimeError(msg)
-        return json.loads(proc.stdout or "{}")
+        if not paged:
+            return json.loads(proc.stdout or "{}")
+        data = _decode_ytdlp_stream(proc.stdout)
+        entries = []
+        for line in data.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError as exc:
+                raise RuntimeError("MEDIA_CORRUPT_FINAL: NDJSON 损坏") from exc
+            if not isinstance(entry, dict) or not entry.get("id") or "\ufffd" in line:
+                raise RuntimeError("MEDIA_CORRUPT_FINAL: NDJSON 行无效")
+            entries.append(entry)
+        return dict(entries=entries, exit_code=proc.returncode,
+                    truncated=bool(data and not data.endswith("\n")))
+
+    def discover_page(self, creator_url, *, domain, creator_slug, page_index=0, page_size=50, cancel_event=None):
+        if page_size <= 0 or page_index < 0:
+            raise ValueError("分页参数非法")
+        url = normalize_youtube_channel_feed_url(creator_url)
+        start = page_index * page_size + 1
+        args = ["--flat-playlist", "--dump-json", "--playlist-start", str(start),
+                "--playlist-end", str(start + page_size - 1), url]
+        payload = _call_compatible(self._run_ytdlp_json, args, cancel_event=cancel_event)
+        entries = payload.get('entries')
+        if (payload.get("exit_code", 0) or payload.get("truncated") or payload.get("bad_lines") or payload.get("malformed_lines")
+                or not isinstance(entries, list) or any(not isinstance(e, dict) or not e.get("id") for e in entries)):
+            raise RuntimeError("MEDIA_CORRUPT_FINAL: YouTube 发现页不完整")
+        works = [self._info_to_work(e, domain=domain, creator_slug=creator_slug) for e in entries]
+        return DiscoveryResult(works, extra={"discovery_complete": len(entries) < page_size,
+                                             "next_page_index": page_index + 1})
 
     def _info_to_work(self, info: dict[str, Any], *, domain: str, creator_slug: str) -> WorkMetadata:
         vid = str(info.get("id") or "").strip()
@@ -260,14 +302,17 @@ class YouTubeAdapter(PlatformAdapter):
         stop_event: Any = None,
         start_page_index: int = 0,
         seed_works: list[WorkMetadata] | None = None,
+        page_size: int = 50,
+        cancel_event=None,
     ) -> DiscoveryResult:
+        stop_event = cancel_event or stop_event
         target = self.parse_target(creator_url)
         if target.target_kind == "single":
-            w = self.resolve_single(target.canonical_url, domain=domain, creator_slug=creator_slug)
+            w = self.resolve_single(target.canonical_url, domain=domain, creator_slug=creator_slug, cancel_event=stop_event)
             return DiscoveryResult(works=[w], stop_reason="single", stop_message="单条 YouTube 视频已解析。")
 
-        payload = self._run_ytdlp_json(["--flat-playlist", "-J", target.canonical_url])
-        entries = payload.get("entries") or []
+        page_index, offset = divmod(start_page_index, page_size)
+        complete = False
         kept: list[WorkMetadata] = []
         seen_ids: set[str] = set()
         # M03: Completed seed works must NOT consume new-item max_items quota!
@@ -281,15 +326,15 @@ class YouTubeAdapter(PlatformAdapter):
                 kept.append(sw)
             if should_stop:
                 break
-        if not tracker.stopped_early:
-            for idx, entry in enumerate(entries):
-                if idx < start_page_index:
-                    continue
-                if stop_event is not None and stop_event.is_set():
-                    raise InterruptedError("YouTube 频道扫描已被急停。")
-                if not isinstance(entry, dict) or not entry.get("id"):
-                    continue
-                w = self._info_to_work(entry, domain=domain, creator_slug=creator_slug)
+        while not tracker.stopped_early and not complete:
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("YouTube 扫描已取消")
+            page = self.discover_page(creator_url, domain=domain, creator_slug=creator_slug,
+                                      page_index=page_index, page_size=page_size, cancel_event=stop_event)
+            complete = page.discovery_complete
+            page_index += 1
+            batch, offset = page.works[offset:], 0
+            for w in batch:
                 if w.item_id in seen_ids:
                     continue
                 seen_ids.add(w.item_id)
@@ -308,9 +353,11 @@ class YouTubeAdapter(PlatformAdapter):
             stop_message=tracker.stop_message,
             kept_top_count=tracker.kept_top_count,
             skipped_completed=tracker.skipped_completed,
+            extra={"discovery_complete": complete, "next_page_index": page_index,
+                   "tracker": tracker.to_state_dict()},
         )
 
-    def fetch_subtitles_via_ytdlp(self, canonical_url: str, tmp_dir: Path) -> list[SubtitleSegment]:
+    def fetch_subtitles_via_ytdlp(self, canonical_url: str, tmp_dir: Path, *, cancel_event=None) -> SubtitleFetchResult:
         """Download manual or auto VTT subtitles via yt-dlp and clean overlapping cues (M05)."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
         for old in tmp_dir.glob("sub_*.vtt"):
@@ -331,16 +378,25 @@ class YouTubeAdapter(PlatformAdapter):
             out_tmpl,
             canonical_url,
         ]
-        proc = self.proc_manager.run_managed(cmd, timeout=120.0)
+        try:
+            proc = self._execute(cmd, 60, cancel_event, 30, tmp_dir)
+        except TimeoutError as exc:
+            return SubtitleFetchResult("network_failed", error_code=classify_error(exc).error_code)
         if proc.returncode != 0:
-            return []
+            raw = _decode_ytdlp_stream(proc.stderr) or _decode_ytdlp_stream(proc.stdout)
+            error = classify_error(raw, "youtube")
+            status = {ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "auth_required",
+                      ErrorClass.PERMANENT_UNAVAILABLE: "permanent_unavailable"}.get(error.error_class, "network_failed")
+            return SubtitleFetchResult(status, [], error.error_code, scrub_sensitive_text(raw)[:400])
         vtt_files = sorted(tmp_dir.glob("sub_*.vtt"))
         if not vtt_files:
-            return []
+            return SubtitleFetchResult("no_tracks")
         raw_vtt = vtt_files[0].read_text(encoding="utf-8", errors="replace")
         for f in vtt_files:
             f.unlink()
-        return clean_overlapping_subtitles(raw_vtt)
+        segments = clean_overlapping_subtitles(raw_vtt)
+        return (SubtitleFetchResult("ok", segments) if segments else
+                SubtitleFetchResult("parse_failed", error_code="MEDIA_CORRUPT_FINAL"))
 
     def resolve_single(
         self,
@@ -348,6 +404,7 @@ class YouTubeAdapter(PlatformAdapter):
         *,
         domain: str = "",
         creator_slug: str = "_singles",
+        cancel_event=None,
     ) -> WorkMetadata:
         target = self.parse_target(canonical_url)
         if self._resolver is not None:
@@ -358,16 +415,23 @@ class YouTubeAdapter(PlatformAdapter):
             if creator_slug:
                 resolved.creator_slug = creator_slug
             return resolved
-        info = self._run_ytdlp_json(["-J", "--skip-download", target.canonical_url])
+        options = {"cancel_event": cancel_event} if cancel_event else {}
+        info = _call_compatible(self._run_ytdlp_json, ["-J", "--skip-download", target.canonical_url], **options)
         work = self._info_to_work(info, domain=domain, creator_slug=creator_slug)
         if not work.subtitles:
             import tempfile
 
             with tempfile.TemporaryDirectory(prefix="cf_yt_sub_") as td:
-                work.subtitles = self.fetch_subtitles_via_ytdlp(target.canonical_url, Path(td))
+                result = _normalize_subtitle_fetch_result(
+                    _call_compatible(self.fetch_subtitles_via_ytdlp, target.canonical_url, Path(td), **options))
+                if result.status == "auth_required":
+                    raise VerificationRequiredError(result.error_code)
+                if result.status not in ("ok", "no_tracks"):
+                    raise RuntimeError(result.error_code)
+                work.subtitles = result.segments
         return work
 
-    def download_media(self, canonical_url: str, dest_dir: Path, *, item_id: str) -> Path:
+    def download_media(self, canonical_url: str, dest_dir: Path, *, item_id: str, cancel_event=None) -> Path:
         """Download video into dest_dir using yt-dlp under ProcessTreeManager."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
@@ -381,7 +445,7 @@ class YouTubeAdapter(PlatformAdapter):
             out_tmpl,
             canonical_url,
         ]
-        proc = self.proc_manager.run_managed(cmd, timeout=600.0)
+        proc = self._execute(cmd, 420, cancel_event, 45, dest_dir)
         if proc.returncode != 0:
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="下载视频失败")
             if is_ytdlp_verification_error(proc.stdout, proc.stderr):

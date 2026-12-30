@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from corpus_factory.adapters.base import observe_http
+
 
 class CostLimitExceededError(RuntimeError):
     """Fail-Loud error raised when estimated or actual LLM cost exceeds max_cost_per_run_usd."""
@@ -181,6 +183,7 @@ class OpenAICompatibleProvider:
         used_vision: bool,
         image_sheet_count: int = 0,
         accumulated_cost_usd: float = 0.0,
+        cancel_event=None,
     ) -> LLMResponse:
         # Enforce budget breaker inside the provider call itself using actual max_tokens & ALL text parts (H09)
         est_text_chars = 0
@@ -218,7 +221,7 @@ class OpenAICompatibleProvider:
             "max_tokens": int(max_tokens),
             "temperature": 0.2,
         }
-        with self._build_client() as client:
+        with self._build_client() as client, observe_http(client, cancel_event):
             resp = client.post(endpoint, headers=headers, json=payload)
             if resp.status_code == 429:
                 raise RuntimeError("HTTP 429: 上游模型触发限流（已保留断点，可稍后重跑续传）。")
@@ -311,6 +314,8 @@ class OpenAICompatibleProvider:
                 actual_cost_usd=cost,
                 incurred=billed_flag,
             )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("蒸馏已取消")
         return LLMResponse(
             content=content,
             prompt_tokens=p_tok,
@@ -328,6 +333,7 @@ class OpenAICompatibleProvider:
         system_prompt: str = "",
         max_tokens: int = 4096,
         accumulated_cost_usd: float = 0.0,
+        cancel_event=None,
     ) -> LLMResponse:
         if not self.has_text_llm:
             raise ValueError("尚未配置主文本模型（base_url / model）。")
@@ -341,6 +347,7 @@ class OpenAICompatibleProvider:
             max_tokens=max_tokens,
             used_vision=False,
             accumulated_cost_usd=accumulated_cost_usd,
+            cancel_event=cancel_event,
         )
 
     @staticmethod
@@ -429,6 +436,7 @@ class OpenAICompatibleProvider:
         *,
         max_tokens: int = 4096,
         accumulated_cost_usd: float = 0.0,
+        cancel_event=None,
     ) -> LLMResponse:
         if not self.supports_vision():
             raise VisualModelRequiredError(
@@ -453,6 +461,7 @@ class OpenAICompatibleProvider:
             used_vision=True,
             image_sheet_count=len(image_paths),
             accumulated_cost_usd=accumulated_cost_usd,
+            cancel_event=cancel_event,
         )
 
     def test_connection(

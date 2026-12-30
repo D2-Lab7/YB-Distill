@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import time
+import ctypes
+from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
 import wave
@@ -282,6 +285,19 @@ def _emit_progress(
         pass
 
 
+def process_cpu_seconds():
+    """Windows 内核态与用户态累计时间，覆盖所有原生工作线程。"""
+    if os.name != "nt":
+        return time.process_time()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    ticks = [ctypes.c_uint64() for _ in range(4)]
+    if not kernel.GetProcessTimes(ctypes.c_void_p(kernel.GetCurrentProcess()),
+                                  *(ctypes.byref(v) for v in ticks)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (ticks[2].value + ticks[3].value) / 10_000_000
+
+
 def transcribe_wav_with_vad(
     wav_path: Path,
     *,
@@ -292,8 +308,57 @@ def transcribe_wav_with_vad(
     model_mirror: str = "hf-mirror",
     whisper_runner: Any = None,
     progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
+    cancel_event=None,
+    observation_deadline: float | None = None,
+    stall_timeout: float = 120,
 ) -> TranscriptionResult:
     """Transcribe wav with VAD speech ratio guard; discards BGM hallucination on visual_only."""
+    start = time.monotonic()
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("转写已取消")
+    with wave.open(str(wav_path), "rb") as wav:
+        duration = wav.getnframes() / wav.getframerate()
+    deadline = (start + max(180, min(1800, 3 * duration))
+                if observation_deadline is None else observation_deadline)
+    aborted = threading.Event()
+    last = start
+
+    def check():
+        if aborted.is_set() or (cancel_event and cancel_event.is_set()):
+            raise InterruptedError("转写已取消")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("PROC_HARD_TIMEOUT")
+
+    def heartbeat(stage, payload):
+        nonlocal last
+        check()
+        last = time.monotonic()
+        if progress_cb:
+            progress_cb(stage, payload)
+
+    check()
+    cpu = process_cpu_seconds()
+    # 上下文退出必 join。即使观察超时，原生推理退出前也不能释放模型、WAV 和槽位。
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper") as pool:
+        future = pool.submit(_transcribe, wav_path, asr_language, model_id, device_mode,
+                             model_cache_dir, model_mirror, whisper_runner, heartbeat, check)
+        try:
+            while not wait([future], timeout=0.2).done:
+                check()
+                current = process_cpu_seconds()
+                if current - cpu >= 0.02:
+                    last = time.monotonic()
+                    cpu = current
+                if duration > 600 and time.monotonic() - last > stall_timeout:
+                    raise TimeoutError("PROC_STALL_TIMEOUT")
+            check()
+            return future.result()
+        finally:
+            aborted.set()
+
+
+def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
+                model_mirror, whisper_runner, progress_cb, check):
     audio_f32, sr = read_wav_pcm16_float32(wav_path)
     duration_sec = round(float(audio_f32.size) / float(sr), 3) if sr > 0 else 0.0
     energy_ratio = estimate_energy_vad_ratio(audio_f32, sr)
@@ -315,9 +380,32 @@ def transcribe_wav_with_vad(
 
     kwargs = build_whisper_transcribe_kwargs(asr_language)
 
+    def windows(runner):
+        step = sr * 300 if duration_sec > 600 else len(audio_f32)
+        segments = []
+        language = None
+        for offset in range(0, len(audio_f32), step):
+            check()
+            start = offset / sr
+            it, lang = runner(audio_f32[offset:offset + step], kwargs)
+            language = language or lang
+            for segment in it:
+                check()
+                if isinstance(segment, SubtitleSegment):
+                    a, b = segment.start_sec, segment.end_sec
+                else:
+                    a, b = segment.start, segment.end
+                if (segment.text or "").strip():
+                    segments.append(SubtitleSegment(start + a, start + b, segment.text.strip()))
+                progress_cb("whisper_segment", {"end_sec": start + b})
+            progress_cb("whisper_window", {"end_sec": min(duration_sec, start + step / sr)})
+        return segments, language
+
     if whisper_runner is not None:
         try:
-            segments, detected_lang = whisper_runner(audio_f32, kwargs)
+            segments, detected_lang = windows(whisper_runner)
+        except (InterruptedError, TimeoutError):
+            raise
         except Exception as exc:
             raise RuntimeError(f"语音转写执行失败（模型 {model_id}）：{exc}") from exc
         combined_vad = compute_combined_vad_ratio(energy_ratio, segments, duration_sec)
@@ -394,12 +482,13 @@ def transcribe_wav_with_vad(
         },
     )
     try:
-        seg_iter, info = model.transcribe(audio_f32, **kwargs)
-        segments = [
-            SubtitleSegment(start_sec=float(s.start), end_sec=float(s.end), text=(s.text or "").strip())
-            for s in seg_iter
-            if (s.text or "").strip()
-        ]
+        def run(audio, params):
+            stream, info = model.transcribe(audio, **params)
+            return stream, getattr(info, "language", None)
+
+        segments, detected_lang = windows(run)
+    except (InterruptedError, TimeoutError):
+        raise
     except Exception as exc:
         raise RuntimeError(
             f"语音转写过程中发生异常（model={model_id}，device={eff_device}）：{exc}"
@@ -415,7 +504,7 @@ def transcribe_wav_with_vad(
     return TranscriptionResult(
         text="" if is_vo else raw_text,
         segments=[] if is_vo else segments,
-        language=str(getattr(info, "language", asr_language) or asr_language),
+        language=str(detected_lang or asr_language),
         duration_sec=duration_sec,
         vad_speech_ratio=combined_vad,
         is_visual_only=is_vo,

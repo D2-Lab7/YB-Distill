@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+import psutil
 
 _ARCHIVE_TEMP_PATTERNS = (
     re.compile(r"[\\/]temp[\\/](?:rar\$|7z|wz)[a-z0-9._-]*", re.IGNORECASE),
@@ -53,9 +56,30 @@ class RuntimePaths:
         norm = str(self.user_data_dir.resolve()).lower()
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
+    @property
+    def backups_dir(self) -> Path:
+        return self.user_data_dir / "backups"
+
+    @property
+    def data_dir_lock_path(self) -> Path:
+        return self.tmp_dir / ".data_dir.lock"
+
+    @property
+    def wake_key_path(self) -> Path:
+        return self.tmp_dir / "instance_wake.key"
+
+    @property
+    def recovery_pending_path(self) -> Path:
+        return self.tmp_dir / ".db_recovery_pending.json"
+
+    @property
+    def youtube_auth_health_path(self) -> Path:
+        return self.tmp_dir / "youtube_auth_health.json"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.user_data_dir,
+            self.backups_dir,
             self.profile_dir,
             self.douyin_profile_dir,
             self.media_archive_dir,
@@ -212,3 +236,70 @@ def resolve_configured_dir(raw_path: str, base_root: Path, fallback: Path) -> Pa
     if not p.is_absolute():
         return (base_root / p).resolve()
     return p.resolve()
+
+
+class LegacyInstanceActiveError(RuntimeError):
+    exit_code = 11
+    code = "LEGACY_INSTANCE_ACTIVE"
+
+
+def _is_instance_process(pid: int) -> bool:
+    try:
+        process = psutil.Process(pid)
+        name = process.name().lower()
+        return bool(re.fullmatch(r"(?:pythonw?(?:\d+(?:\.\d+)*)?|yb-distill)(?:\.exe)?", name)
+                    and process.is_running() and process.status() != psutil.STATUS_ZOMBIE)
+    except psutil.NoSuchProcess:
+        return False
+
+
+def probe_legacy_active_instance(instance_file: Path, expected_id="", timeout=1.0, *,
+                                 process_verifier=None) -> None:
+    # HTTP 就绪状态和旧版 instance_id 均不能否决活进程证据。
+    try:
+        info = json.loads(Path(instance_file).read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return
+    pid = info["pid"]
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("server_instance.json 中的 PID 无效")
+    if (process_verifier or _is_instance_process)(pid):
+        raise LegacyInstanceActiveError(f"LEGACY_INSTANCE_ACTIVE: 请先关闭旧实例 (PID={pid})")
+
+
+class DataDirFileLock:
+    def __init__(self, path: Path, *, process_verifier=None):
+        self.path = Path(path)
+        self.process_verifier = process_verifier
+        self._file = None
+
+    def acquire(self):
+        if self._file is not None:
+            raise RuntimeError("目录锁不可重入")
+        probe_legacy_active_instance(self.path.with_name("server_instance.json"),
+                                     process_verifier=self.process_verifier)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        stream = self.path.open("a+b")
+        try:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            stream.close()
+            raise
+        self._file = stream
+        return self
+
+    def release(self):
+        if self._file is not None:
+            self._file.close()  # 关闭唯一持有的描述符，内核释放字节锁。
+            self._file = None
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()

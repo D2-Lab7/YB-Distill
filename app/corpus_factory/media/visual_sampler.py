@@ -133,8 +133,12 @@ def select_steady_keyframes_from_sequence(
     settle_delay_sec: float = 0.4,
     dhash_min_distance: int = 5,
     max_edge: int = 960,
+    staged_dir: Path | None = None,
+    cancel_event=None,
 ) -> list[KeyframeRecord]:
     """Select steady-state UI keyframes using streaming O(1) memory, staged swap, and hard budget (M02/M03/M07)."""
+    if staged_dir is not None:
+        out_dir = staged_dir
     if not samples:
         raise ValueError("Fail-Loud：采样序列为空，拒绝覆盖或清空已有关键帧。")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -155,6 +159,8 @@ def select_steady_keyframes_from_sequence(
     i = 1
     n = len(samples)
     while i < n:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError('抽帧已取消')
         ts_i = float(samples[i][0])
         curr_arr = _load_gray_array(samples[i][1])
         max_cell, _global_mae = compute_grid_delta_metrics(last_kept_arr, curr_arr, mask)
@@ -203,6 +209,8 @@ def select_steady_keyframes_from_sequence(
     try:
         staged_files: list[tuple[Path, Path, int, float, float, int]] = []
         for idx, (ts_sec, src_path, score, dh) in enumerate(chosen, start=1):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError('抽帧已取消')
             fname = f"kf_{idx:03d}_{int(round(ts_sec * 1000)):07d}ms.jpg"
             tmp_dest = stage_dir / fname
             final_dest = out_dir / fname
@@ -279,8 +287,12 @@ def sample_video_steady_keyframes(
     app_dir: Path | None = None,
     proc_manager: ProcessTreeManager | None = None,
     tmp_dir: Path | None = None,
+    staged_dir: Path | None = None,
+    cancel_event=None,
 ) -> list[KeyframeRecord]:
     """Full video -> sampled sequence -> 3x3 masked steady-state keyframes."""
+    if staged_dir is not None:
+        out_dir = staged_dir
     scratch = (tmp_dir or (out_dir.parent / "_sample_tmp")).resolve()
     scratch.mkdir(parents=True, exist_ok=True)
     try:
@@ -290,13 +302,13 @@ def sample_video_steady_keyframes(
             fps=fps,
             duration_sec=duration_sec,
             app_dir=app_dir,
-            proc_manager=proc_manager,
+            proc_manager=proc_manager, cancel_event=cancel_event,
         )
         return select_steady_keyframes_from_sequence(
             seq,
             out_dir,
             duration_sec=duration_sec,
-            max_frames=max_frames,
+            max_frames=max_frames, cancel_event=cancel_event,
         )
     finally:
         if scratch.exists():

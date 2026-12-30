@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -70,7 +71,8 @@ class SuspendedTaskStore:
 
     def __init__(self, file_path: Path) -> None:
         self.file_path = file_path.resolve()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._suppression = self.file_path.with_suffix(".suppressed.json")
         self.resume_lock = threading.Lock()
 
     def has_corrupt_file(self) -> bool:
@@ -78,13 +80,19 @@ class SuspendedTaskStore:
             if not self.file_path.is_file():
                 return False
             try:
-                raw = json.loads(self.file_path.read_text(encoding="utf-8"))
-            except Exception:
+                raw = json.loads(self.file_path.read_text(encoding="utf-8-sig"))
+            except ValueError:
                 return True
             if not isinstance(raw, dict):
                 return True
+            if raw.get("schema_role") == "v110_db_projection" and (
+                    raw.get("source_db_version") != 2 or "tasks" not in raw):
+                return True
             if "tasks" in raw:
-                return not isinstance(raw["tasks"], dict)
+                return not isinstance(raw["tasks"], dict) or any(
+                    not isinstance(v, dict) or not k or v.get("task_id") != k
+                    for k, v in raw["tasks"].items()
+                )
             if raw and not raw.get("task_id"):
                 return True
             return False
@@ -93,8 +101,8 @@ class SuspendedTaskStore:
         if not self.file_path.is_file():
             return {}
         try:
-            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
-        except Exception:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8-sig"))
+        except ValueError:
             return {}
         if not isinstance(raw, dict):
             return {}
@@ -116,8 +124,82 @@ class SuspendedTaskStore:
             return
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"tasks": tasks}, ensure_ascii=False, indent=2), encoding="utf-8")
+        data = {"tasks": tasks}
+        if all(t.get("job_id") for t in tasks.values()):
+            data.update(schema_role="v110_db_projection", source_db_version=2)
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.file_path)
+
+    def quarantine_corrupt_file(self) -> Path | None:
+        with self._lock:
+            if not self.has_corrupt_file():
+                return None
+            dest = self.file_path.with_suffix(f".corrupt_{time.time_ns()}.json")
+            return self.file_path.rename(dest)
+
+    def prepare_legacy_import(self) -> None:
+        # 兼容同步任务和投影同时存在。只让旧记录进入迁移事务。
+        with self._lock:
+            if not self.file_path.exists() or self.has_corrupt_file():
+                return
+            raw = json.loads(self.file_path.read_text("utf-8-sig"))
+            if raw.get("schema_role") != "v110_db_projection":
+                tasks = self._read_all_unlocked()
+                legacy = {k: t for k, t in tasks.items() if not t.get("job_id")}
+                if len(legacy) != len(tasks):
+                    self._write_all_unlocked(legacy)
+
+    def _suppressed(self) -> dict[str, int]:
+        if not self._suppression.exists():
+            return {}
+        return json.loads(self._suppression.read_text("utf8"))
+
+    def is_projection_suppressed(self, job_id: str = "") -> bool:
+        with self._lock:
+            hidden = self._suppressed()
+            return job_id in hidden if job_id else bool(hidden)
+
+    def clear_projection(self, task_id: str = "", *, paused_jobs=()) -> int:
+        # 先持久化被清理的代次，再移除文件。新一代重新挂起仍可见。
+        with self._lock:
+            hidden = self._suppressed()
+            for t in self.list_all():
+                if t.get("job_id") and "execution_gen" in t and (not task_id or task_id == t["task_id"]):
+                    hidden[t["job_id"]] = t["execution_gen"]
+            for job in paused_jobs:
+                if not task_id or task_id == (job.get("legacy_task_id") or job["job_id"]):
+                    hidden[job["job_id"]] = job["execution_gen"]
+            if hidden:
+                self.file_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._suppression.with_suffix(".tmp")
+                tmp.write_text(json.dumps(hidden), encoding="utf8")
+                tmp.replace(self._suppression)
+            return self.clear(task_id)
+
+    def sync_from_jobs(self, paused_jobs, *, preserve_legacy: bool = False) -> None:
+        with self._lock:
+            tasks = {}
+            if preserve_legacy and self.file_path.is_file():
+                if self.has_corrupt_file():
+                    self.quarantine_corrupt_file()
+                elif json.loads(self.file_path.read_text("utf-8-sig")).get("schema_role") != "v110_db_projection":
+                    tasks = {k: t for k, t in self._read_all_unlocked().items() if not t.get("job_id")}
+            hidden = self._suppressed()
+            for job in paused_jobs:
+                jid = job["job_id"]
+                gen = job.get("execution_gen", 0)
+                if job.get("status") != "paused_auth" or hidden.get(jid) == gen:
+                    continue
+                tid = job.get("legacy_task_id") or jid
+                payload = json.loads(job.get("options_json") or "{}")
+                payload.update(domain=job["domain"], url=job.get("target_url", ""),
+                               creator_slug=job.get("creator_slug", ""))
+                tasks[tid] = dict(task_id=tid, job_id=jid, execution_gen=gen,
+                                  task_kind=job["job_kind"], platform=job["platform"], payload=payload,
+                                  cursor=json.loads(job.get("cursor_json") or "{}"),
+                                  suspend_reason=job.get("error_summary", ""),
+                                  suspended_at=job.get("paused_at") or job.get("updated_at"))
+            self._write_all_unlocked(tasks)
 
     def save(
         self,
@@ -167,9 +249,9 @@ class SuspendedTaskStore:
                     tmp.unlink()
                 return 0
             try:
-                raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+                raw = json.loads(self.file_path.read_text(encoding="utf-8-sig"))
                 corrupt = not isinstance(raw, dict) or ("tasks" in raw and not isinstance(raw["tasks"], dict))
-            except Exception:
+            except ValueError:
                 raw = None
                 corrupt = True
             if corrupt:

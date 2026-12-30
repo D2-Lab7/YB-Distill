@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import copy
+import inspect
+import logging
+import sqlite3
+from contextvars import ContextVar
+from uuid import uuid4
 import json as _json
 import mimetypes
 import os
@@ -10,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,14 +23,21 @@ from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from corpus_factory import APP_ID, __version__
 from corpus_factory.adapters import IncrementalStopTracker, build_adapter_registry, detect_platform_adapter
 from corpus_factory.adapters.douyin import VerificationRequiredError, build_fallback_stream_groups
 from corpus_factory.config import ConfigStore, _merge_secret_update, is_masked_placeholder
-from corpus_factory.db import StateDB, make_work_uid
+from corpus_factory.db import (StateDB, make_work_uid, ClientRequestConflictError,
+                               DatabaseRecoveryRequiredError, StaleExecutionGenError)
+from corpus_factory.adapters.base import _normalize_subtitle_fetch_result
+from corpus_factory.engine.error_classifier import YouTubeAuthStateStore, classify_error
+from corpus_factory.engine.job_engine import (ActiveWorkRegistry, CaptureJobEngine, JobConflictError,
+                                             JobRunToken, ITEM_ALLOWED_TRANSITIONS)
+from corpus_factory.engine.recovery import run_startup_recovery
+from corpus_factory.security import SessionTokenManager
 from corpus_factory.distill import (
     BUILTIN_LENSES,
     CostLimitExceededError,
@@ -277,6 +290,61 @@ class TaskRuntimeState:
             }
 
 
+def _call_compatible(fn, *args, cancel_event, **kwargs):
+    """支持旧适配器扩展，同时保证取消后的迟到结果不会继续流转。"""
+    if cancel_event.is_set():
+        raise InterruptedError("已取消")
+    params = inspect.signature(fn).parameters
+    if "cancel_event" in params or any(p.kind == p.VAR_KEYWORD for p in params.values()):
+        kwargs["cancel_event"] = cancel_event
+    result = fn(*args, **kwargs)
+    if cancel_event.is_set():
+        raise InterruptedError("已取消")
+    return result
+
+
+class _WebRegistry(ActiveWorkRegistry):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None):
+        # 工作线程接手前已急停时，将取消信号转交引擎签发的专属令牌。
+        if not super().try_register(op_id, op_kind, domain, cancel_event, thread_ref, token=token):
+            return False
+        if token:
+            with self.active_work_registry_lock:
+                pending = self._ops.get("dispatch:" + op_id)
+                if pending and pending[2].is_set():
+                    token.cancel_requested = True
+                    cancel_event.set()
+        return True
+
+    def _snapshot(self):
+        return [op for op in super()._snapshot()
+                if not (op["op_id"].startswith("dispatch:") and op["op_id"][9:] in self._ops)]
+
+    @property
+    def accepting_new_work(self) -> bool:
+        with self.active_work_registry_lock:
+            return self._accepting_new_work
+
+
+class _ProviderCompat:
+    """旧扩展未声明取消参数时，仍在调用前后检查取消。"""
+
+    def __init__(self, provider):
+        self.provider = provider
+
+    def __getattr__(self, name):
+        fn = getattr(self.provider, name)
+        if name not in ("chat_text", "chat_vision"):
+            return fn
+
+        def chat(*args, cancel_event=None, **kwargs):
+            if cancel_event is None:
+                return fn(*args, **kwargs)
+            return _call_compatible(fn, *args, cancel_event=cancel_event, **kwargs)
+
+        return chat
+
+
 def create_app(
     *,
     runtime_paths: RuntimePaths | None = None,
@@ -284,13 +352,29 @@ def create_app(
     douyin_transport: Any = None,
     douyin_http_transport: Any = None,
     llm_provider_factory: Any = None,
+    require_session_token: bool = False,
+    bound_port: int | None = None,
+    desktop_hooks: Any | None = None,
 ) -> FastAPI:
     paths = runtime_paths or build_runtime_paths()
     paths.ensure_dirs()
     config_store = ConfigStore(paths)
     apply_cache_env(paths, model_cache_dir=config_store.get_model_cache_dir())
     apply_hf_mirror_endpoint(str((config_store.get_internal().get("network") or {}).get("model_mirror") or "hf-mirror"))
-    db = StateDB(paths.state_db_path)
+    if require_session_token and (bound_port is None or not 1 <= bound_port <= 65535):
+        raise ValueError("桌面模式必须提供有效的 bound_port")
+    registry = _WebRegistry()
+    tokens = SessionTokenManager()
+    auth = YouTubeAuthStateStore(paths)
+    operation = ContextVar("operation")
+    recovery_error = None
+    try:
+        db = StateDB(paths.state_db_path, recovery_pending_path=paths.recovery_pending_path)
+    except (DatabaseRecoveryRequiredError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
+        if not isinstance(exc, DatabaseRecoveryRequiredError) and not paths.recovery_pending_path.exists():
+            raise
+        recovery_error = str(exc)
+        db = None
     proc_manager = ProcessTreeManager()
     task_state = TaskRuntimeState()
     suspended_store = SuspendedTaskStore(paths.tmp_dir / "suspended_task.json")
@@ -378,7 +462,7 @@ def create_app(
 
     def _make_provider(cfg: dict[str, Any]) -> OpenAICompatibleProvider:
         if llm_provider_factory is not None:
-            return llm_provider_factory(cfg)
+            return _ProviderCompat(llm_provider_factory(cfg))
         return OpenAICompatibleProvider(cfg)
 
     def _build_registry() -> dict[str, Any]:
@@ -386,6 +470,7 @@ def create_app(
         reg = build_adapter_registry(
             douyin_profile_dir=paths.douyin_profile_dir,
             youtube_cookies_path=paths.youtube_cookies_path,
+            youtube_auth_store=auth,
             youtube_proxy=str((cfg.get("network") or {}).get("youtube_proxy") or ""),
             app_dir=paths.app_dir,
             proc_manager=proc_manager,
@@ -410,21 +495,369 @@ def create_app(
     app.state.task_state = task_state
     app.state.suspended_store = suspended_store
 
+    app.state.active_work_registry = registry
+    app.state.youtube_auth_store = auth
+    app.state.session_token_manager = tokens
+    engine_paths = replace(paths, media_archive_dir=config_store.get_media_archive_dir(),
+                           model_cache_dir=config_store.get_model_cache_dir())
+    engine = CaptureJobEngine(db, engine_paths, registry=registry, adapters=_build_registry(),
+                              corpus_library_dir=config_store.get_corpus_library_dir())
+    app.state.job_engine = engine
+    projection_lock = threading.RLock()
+
+    def _paused_jobs():
+        with db.transaction() as con:
+            return [dict(row) for row in con.execute(
+                "SELECT * FROM capture_jobs WHERE status='paused_auth' AND archived=0 ORDER BY updated_at DESC"
+            )]
+
+    def _refresh_projection():
+        with projection_lock:
+            suspended_store.sync_from_jobs(_paused_jobs(), preserve_legacy=True)
+
+    invalid_startup_context = False
+    if db is not None:
+        quarantined = set(paths.tmp_dir.glob("suspended_task.corrupt_*.json"))
+        suspended_store.prepare_legacy_import()
+        try:
+            run_startup_recovery(db, engine_paths, corpus_library_dir=engine.library)
+            invalid_startup_context = bool(set(paths.tmp_dir.glob("suspended_task.corrupt_*.json")) - quarantined)
+            _refresh_projection()
+        except DatabaseRecoveryRequiredError as exc:
+            recovery_error = str(exc)
+    app.state.startup_recovery_report = (
+        {"ok": False, "code": "DB_RECOVERY_REQUIRED", "error": recovery_error}
+        if recovery_error is not None else {"ok": True, "steps_completed": 4}
+    )
+
+    def _error(status, code, message=""):
+        return JSONResponse({"ok": False, "code": code, "error": message or code}, status_code=status)
+
     @app.middleware("http")
     async def same_origin_guard(request: Request, call_next: Any) -> Response:
+        path, headers = request.url.path, request.headers
+        read = request.method == "GET"
+        wake = request.method == "POST" and path in ("/api/desktop/activate", "/api/desktop/shutdown")
+        public = read and (path in ("/api/health", "/favicon.ico") or path.startswith("/static/"))
         try:
+            if require_session_token and not public:
+                for key in ("host", "origin", "referer", "x-yb-session-token", "x-yb-wake-token"):
+                    if len(headers.getlist(key)) > 1:
+                        raise OriginBlockedError("重复的来源或授权请求头")
             validate_same_origin(
-                method=request.method,
-                host_header=request.headers.get("host", ""),
-                origin_header=request.headers.get("origin", ""),
-                referer_header=request.headers.get("referer", ""),
+                method=request.method, host_header=headers.get("host", ""),
+                origin_header=headers.get("origin", ""), referer_header=headers.get("referer", ""),
+                bound_port=bound_port if require_session_token and not public else None,
             )
         except OriginBlockedError as exc:
-            return JSONResponse(status_code=403, content={"error": str(exc)})
+            return _error(403, "WAKE_TOKEN_INVALID" if wake else "ORIGIN_BLOCKED", str(exc))
+        if require_session_token and not public:
+            cookie_ok = tokens.validate_session_token(request.cookies.get("yb_session"))
+            if read and path == "/_desktop_boot":
+                ticket = request.query_params.get("ticket") or request.query_params.get("boot_ticket")
+                if not tokens.consume_boot_ticket(ticket):
+                    return _error(403, "BOOT_TICKET_INVALID")
+                response = RedirectResponse("/", status_code=302, headers={
+                    "Cache-Control": "no-store, max-age=0", "Referrer-Policy": "no-referrer"})
+                response.set_cookie("yb_session", tokens.session_token, httponly=True, samesite="strict", path="/")
+                return response
+            if read and path == "/":
+                if not cookie_ok:
+                    return HTMLResponse('<meta charset="utf-8"><p>正在等待桌面授权，请从桌面程序重新打开。</p>',
+                                        headers={"Cache-Control": "no-store"})
+            elif wake:
+                if not tokens.validate_wake_token(headers.get("x-yb-wake-token")):
+                    return _error(403, "WAKE_TOKEN_INVALID")
+                name = path.rsplit("/", 1)[1]
+                cb = desktop_hooks.get(name) if isinstance(desktop_hooks, dict) else getattr(desktop_hooks, name, None)
+                if not callable(cb):
+                    return _error(503, "DESKTOP_HOOK_UNAVAILABLE")
+                result = cb() if inspect.iscoroutinefunction(cb) else await run_in_threadpool(cb)
+                if inspect.isawaitable(result):
+                    result = await result
+                return JSONResponse(result if isinstance(result, dict) else {"ok": True, "action": name})
+            elif not (read and cookie_ok or tokens.validate_session_token(headers.get("x-yb-session-token"))):
+                return _error(401, "SESSION_TOKEN_INVALID")
+        if path.startswith("/api/") and not public and not wake:
+            writing = not read or path.startswith("/api/library/export")
+            if db is None or writing and (paths.recovery_pending_path.exists() or
+                    app.state.startup_recovery_report.get("code") == "DB_RECOVERY_REQUIRED"):
+                return _error(503, "DB_RECOVERY_REQUIRED")
+            if writing and not registry.accepting_new_work and path != "/api/tasks/stop":
+                return _error(503, "SHUTTING_DOWN")
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith("/static/"):
+        if path == "/" or path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"
         return response
+
+    def _registered(kind, payload, fn, *args, **kwargs):
+        if not isinstance(payload, dict):
+            return _error(400, "INVALID_PAYLOAD")
+        token = JobRunToken(uuid4().hex, 0)
+        domain = payload.get("domain") or "tutorial_skills"
+        if kind == "redownload_media":
+            try:
+                record = db.get_by_item_id(payload.get("work_uid") or args[0])
+            except ValueError as exc:
+                return _error(409, "IDENTITY_MISMATCH", str(exc))
+            if record:
+                domain = record["domain"]
+        if not registry.try_register(token.job_id, kind, domain, token.cancel_event,
+                                     threading.current_thread(), token=token):
+            return _error(503, "SHUTTING_DOWN")
+        context = operation.set(token)
+        try:
+            token.check()
+            return fn(*args, **kwargs)
+        except InterruptedError as exc:
+            return _error(499, "CANCELLED", str(exc))
+        finally:
+            operation.reset(context)
+            registry.unregister(token.job_id)
+
+    def _checkpoint(job):
+        # 分页及启动由底层执行全量复核。其余检查点在调度边界复核当前代次。
+        with db.transaction() as con:
+            current = db.get_job_in_tx(con, job["job_id"])
+            if current["execution_gen"] != job["execution_gen"]:
+                return current
+            counts = db.reconcile_counts_in_tx(con, job["job_id"], job["execution_gen"])
+            if any(current[k] != value for k, value in counts.items()):
+                raise RuntimeError(f"JOB_COUNT_MISMATCH {job['job_id']}")
+            return current
+
+    def _dispatch(job):
+        jid = job["job_id"]
+        kind = job["job_kind"]
+        if kind not in ("single_capture", "redownload_media"):
+            kind = "capture_job"
+        # 接单至工作线程真正注册之间保留占位，覆盖关窗和急停的竞争窗口。
+        reservation = "dispatch:" + jid
+        event = threading.Event()
+
+        def worker():
+            try:
+                if event.is_set():
+                    result = engine.cancel(jid)
+                else:
+                    result = engine.run_job(jid)
+                _checkpoint(result)
+            except Exception:
+                logging.exception("采集线程异常退出 job_id=%s", jid)
+                with db.transaction() as con:
+                    current = db.get_job_in_tx(con, jid)
+                    if (current["execution_gen"] == job["execution_gen"] and
+                            current["status"] in ("queued", "discovering", "running", "pausing")):
+                        # 发布日志未收敛时必须保留 running 行供启动事务补提交。
+                        if con.execute("SELECT 1 FROM publish_journal WHERE job_id=? AND phase='publishing'",
+                                       (jid,)).fetchone():
+                            app.state.startup_recovery_report = {"ok": False, "code": "DB_RECOVERY_REQUIRED"}
+                            return
+                        con.execute("UPDATE capture_job_items SET status='interrupted', "
+                                    "needs_url_refresh=CASE WHEN platform='douyin' THEN 1 ELSE needs_url_refresh END "
+                                    "WHERE job_id=? AND status='running'", (jid,))
+                        db.update_job_in_tx(con, jid, job["execution_gen"], status="interrupted",
+                                            error_code="WORKER_INTERRUPTED")
+                        db.reconcile_counts_in_tx(con, jid, job["execution_gen"])
+            finally:
+                try:
+                    _refresh_projection()
+                finally:
+                    registry.unregister(reservation)
+
+        thread = threading.Thread(target=worker, name=f"capture-{jid}")
+        if not registry.try_register(reservation, kind, job["domain"], event, thread):
+            engine.cancel(jid)
+            return _error(503, "SHUTTING_DOWN")
+        try:
+            thread.start()
+        except RuntimeError:
+            registry.unregister(reservation)
+            engine.cancel(jid)
+            raise
+        return JSONResponse({"ok": True, "job": job}, status_code=202)
+
+    def _submit_capture(payload, kind=None, item_id=""):
+        if not isinstance(payload, dict):
+            return _error(400, "INVALID_CAPTURE")
+        try:
+            url = str(payload.get("target_url") or payload.get("url") or "").strip()
+            if not isinstance(payload.get("options", {}), dict):
+                raise ValueError("options")
+            options = dict(payload.get("options", {}))
+            for key in ("auto_consume", "force_full_rescan", "max_items", "since_date", "page_size",
+                        "retain_raw_media", "visual_demo", "threshold", "user_note", "perspective"):
+                if key in payload:
+                    options[key] = payload[key]
+            for key in ("auto_consume", "force_full_rescan", "retain_raw_media", "visual_demo"):
+                if key in options and not isinstance(options[key], bool):
+                    raise ValueError(key)
+            for key in ("max_items", "page_size", "threshold"):
+                if key in options and (type(options[key]) is not int or options[key] < 1):
+                    raise ValueError(key)
+            items = None
+            name = str(payload.get("creator_name") or "")
+            kind = kind or payload.get("job_kind")
+            if kind == "redownload_media":
+                record = db.get_by_item_id(payload.get("work_uid") or item_id or payload.get("item_id"))
+                if not record:
+                    return _error(404, "WORK_NOT_FOUND")
+                domain, slug, platform, url = (record[k] for k in ("domain", "creator_slug", "platform", "canonical_url"))
+                target = "redownload"
+                # 幂等键只绑定作品身份，不绑定重试后会变化的状态、计数或时间。
+                items = [{k: record[k] for k in ("platform", "domain", "creator_slug", "harvest_scope",
+                                                "item_id", "work_type", "canonical_url", "work_uid")}]
+            else:
+                domain = validate_safe_slug(payload.get("domain", "tutorial_skills"))
+                adapter = detect_platform_adapter(url, engine.adapters)
+                parsed = adapter.parse_target(url)
+                platform = parsed.platform
+                target = parsed.target_kind
+                kind = kind or ("single_capture" if target == "single" else "creator_harvest")
+                if (not adapter.implemented or payload.get("platform", platform) != platform
+                        or payload.get("target_kind", target) != target
+                        or kind not in ("creator_harvest", "single_capture")
+                        or (target == "single") != (kind == "single_capture")):
+                    raise ValueError("目标类型或平台不匹配")
+                slug = "_singles" if target == "single" else _derive_safe_creator_slug(
+                    payload.get("creator_slug", ""), name, parsed, url)
+            request_id = payload.get("client_request_id")
+            if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()):
+                raise ValueError("client_request_id")
+            jid = uuid4().hex
+            with batch_jobs_lock:
+                if domain in domain_mutating:
+                    return _error(409, "ACTIVE_JOB_CONFLICT")
+                meta = config_store.get_domain(domain)
+                if meta and meta["slug"] == domain and meta.get("is_builtin") and not meta.get("hidden"):
+                    (engine.library / domain).mkdir(exist_ok=True)
+                job = engine.create_job(job_id=jid, job_kind=kind, target_kind=target, platform=platform,
+                                        domain=domain, target_url=url, creator_slug=slug, creator_name=name,
+                                        options=options, items=items, client_request_id=request_id)
+            if job["job_id"] != jid:
+                return JSONResponse({"ok": True, "job": job}, status_code=202)
+            proc_manager.reset_stop()
+            return _dispatch(job)
+        except ClientRequestConflictError:
+            return _error(409, "CLIENT_REQUEST_ID_CONFLICT")
+        except (TypeError, ValueError, AttributeError, NotImplementedError, sqlite3.IntegrityError) as exc:
+            return _error(400, "INVALID_CAPTURE", str(exc))
+
+    @app.post("/api/jobs/capture", status_code=202)
+    def create_capture_job(payload: dict[str, Any]):
+        return _submit_capture(payload)
+
+    @app.get("/api/jobs")
+    def list_capture_jobs(status: str = "", domain: str = "", include_archived: bool = False,
+                          limit: int = Query(50, ge=1, le=1000)):
+        with db.transaction() as con:
+            rows = con.execute("""SELECT * FROM capture_jobs WHERE (? OR archived=0)
+                AND (?='' OR status=?) AND (?='' OR domain=?) ORDER BY updated_at DESC, rowid DESC LIMIT ?""",
+                (include_archived, status, status, domain, domain, limit))
+            return {"ok": True, "jobs": [dict(row) for row in rows]}
+
+    @app.get("/api/jobs/{job_id}")
+    def job_details(job_id: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=1000),
+                    page: int | None = Query(None, ge=1)):
+        if page:
+            offset = (page - 1) * limit
+        with db.transaction() as con:
+            job = db.get_job_in_tx(con, job_id)
+            if not job:
+                return _error(404, "JOB_NOT_FOUND")
+            items = [dict(r) for r in con.execute("""SELECT * FROM capture_job_items
+                     WHERE job_id=? ORDER BY seq_index LIMIT ? OFFSET ?""", (job_id, limit, offset))]
+            kpi = {k + "_count": job[k + "_count"] for k in ITEM_ALLOWED_TRANSITIONS}
+            kpi["difference"] = job["total_discovered"] - sum(kpi.values())
+            kpi["total_discovered"] = job["total_discovered"]
+            return dict(ok=True, job=job, kpi=kpi, items=items, offset=offset, limit=limit, total=job["total_discovered"])
+
+    def _job_action(job_id, action, archive=False, payload=None):
+        job = db.get_job(job_id)
+        if not job:
+            return _error(404, "JOB_NOT_FOUND")
+        try:
+            if action == "pause":
+                result = engine.pause(job_id)
+            elif action == "cancel":
+                result = engine.cancel(job_id, archive=archive)
+            elif action == "archive":
+                result = engine.archive_job(job_id)
+            elif action == "resume":
+                if any(op["op_id"] in (job_id, "dispatch:" + job_id) for op in registry.snapshot()):
+                    return _error(409, "ACTIVE_JOB_CONFLICT")
+                result = engine.resume(job_id)
+            elif action == "retry_failed":
+                with batch_jobs_lock:
+                    if job["domain"] in domain_mutating:
+                        return _error(409, "ACTIVE_JOB_CONFLICT")
+                    result = engine.retry_failed(job_id)
+            else:
+                opts = payload or {}
+                resume = opts.get("resume_discovery", False)
+                if not isinstance(resume, bool):
+                    return _error(400, "INVALID_RESUME_DISCOVERY")
+                if job["status"] not in ("failed_fatal", "completed_with_issues"):
+                    return _error(409, "JOB_STATE_CONFLICT")
+                with batch_jobs_lock:
+                    if job["domain"] in domain_mutating:
+                        return _error(409, "ACTIVE_JOB_CONFLICT")
+                    result = engine.rebuild_remaining(job_id, scope=opts.get("scope", "unfinished_all"),
+                                                      resume_discovery=resume)
+            if action in ("pause", "resume", "cancel"):
+                result = _checkpoint(result)
+            if action in ("resume", "retry_failed", "rebuild_remaining"):
+                proc_manager.reset_stop()
+                _refresh_projection()
+                return _dispatch(result)
+            _refresh_projection()
+            return JSONResponse({"ok": True, "job": result})
+        except (JobConflictError, StaleExecutionGenError) as exc:
+            return _error(409, "ACTIVE_JOB_CONFLICT" if str(exc) == "ACTIVE_JOB_CONFLICT"
+                          else "JOB_STATE_CONFLICT", str(exc))
+        except (TypeError, ValueError) as exc:
+            return _error(400, "INVALID_JOB_OPTIONS", str(exc))
+
+    @app.post("/api/jobs/{job_id}/pause")
+    def pause_job(job_id: str):
+        return _job_action(job_id, "pause")
+
+    @app.post("/api/jobs/{job_id}/resume")
+    def resume_job(job_id: str):
+        return _job_action(job_id, "resume")
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str, archive: bool = False):
+        return _job_action(job_id, "cancel", archive)
+
+    @app.post("/api/jobs/{job_id}/archive")
+    def archive_job(job_id: str):
+        return _job_action(job_id, "archive")
+
+    @app.post("/api/jobs/{job_id}/retry_failed")
+    def retry_failed(job_id: str):
+        return _job_action(job_id, "retry_failed")
+
+    @app.post("/api/jobs/{job_id}/rebuild_remaining")
+    def rebuild_remaining(job_id: str, payload: dict[str, Any] | None = None):
+        return _job_action(job_id, "rebuild_remaining", payload=payload)
+
+    @app.post("/api/items/{work_uid}/retry")
+    def retry_item(work_uid: str):
+        try:
+            with batch_jobs_lock:
+                parts = work_uid.split(":")
+                if len(parts) != 5:
+                    return _error(400, "WORK_UID_MISMATCH")
+                if parts[1] in domain_mutating:
+                    return _error(409, "ACTIVE_JOB_CONFLICT")
+                child = engine.retry_single_item(work_uid)
+            proc_manager.reset_stop()
+            return _dispatch(child)
+        except KeyError:
+            return _error(404, "WORK_NOT_FOUND")
+        except JobConflictError as exc:
+            return _error(409, "ACTIVE_JOB_CONFLICT", str(exc))
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -569,7 +1002,8 @@ def create_app(
         proxy_raw = str(net.get("youtube_proxy") or "").strip()
         from corpus_factory.config import mask_proxy_url
 
-        cp = paths.youtube_cookies_path
+        health_state = auth.snapshot()
+        cp = auth.cookies_path
         has_cookies = False
         cookies_count = 0
         size_bytes = 0
@@ -588,6 +1022,8 @@ def create_app(
         return {
             "platform": "youtube",
             "status": "cookies_loaded" if has_cookies else "direct",
+            "cookie_health": health_state["cookie_health"],
+            "platform_verification_state": health_state["platform_verification_state"],
             "has_cookies": has_cookies,
             "cookies_count": cookies_count,
             "cookies_size_bytes": size_bytes,
@@ -664,16 +1100,12 @@ def create_app(
                 status_code=400,
                 content={"error": err_msg or "未识别到有效的 Netscape Cookie 记录。", "code": "COOKIES_INVALID"},
             )
-        paths.youtube_cookies_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_cp = paths.youtube_cookies_path.with_suffix(".txt.tmp")
-        tmp_cp.write_text(text.replace("\r\n", "\n"), encoding="utf-8")
-        tmp_cp.replace(paths.youtube_cookies_path)
+        auth.upload(text.replace("\r\n", "\n"))
         return JSONResponse({"ok": True, **_youtube_auth_status_payload()})
 
     @app.delete("/api/auth/youtube/cookies")
     def delete_youtube_cookies() -> JSONResponse:
-        if paths.youtube_cookies_path.is_file():
-            paths.youtube_cookies_path.unlink()
+        auth.delete()
         return JSONResponse({"ok": True, **_youtube_auth_status_payload()})
 
     @app.post("/api/auth/youtube/test")
@@ -705,11 +1137,17 @@ def create_app(
             kwargs["proxy"] = eff_proxy
 
         def _probe() -> dict[str, Any]:
+            snapshot = auth.snapshot()
             t0 = _time.perf_counter()
             try:
                 with _httpx.Client(**kwargs) as client:
                     resp = client.get("https://www.youtube.com/generate_204")
                 ms = int(round((_time.perf_counter() - t0) * 1000))
+                code = classify_error(getattr(resp, "text", ""), "youtube").error_code
+                if code == "YT_COOKIES_EXPIRED":
+                    auth.mark_expired(snapshot)
+                elif code == "YT_BOT_OR_LOGIN":
+                    auth.mark_bot_verification(snapshot)
                 if resp.status_code in (200, 204, 301, 302):
                     return {
                         "ok": True,
@@ -857,7 +1295,16 @@ def create_app(
     async def update_settings(request: Request) -> JSONResponse:
         try:
             payload = await request.json()
-            updated = config_store.update(payload)
+            with batch_jobs_lock:
+                if isinstance(payload, dict) and "paths" in payload and registry.has_active_work():
+                    return _error(409, "ACTIVE_JOB_CONFLICT")
+                updated = config_store.update(payload)
+                if "paths" in payload:
+                    engine.library = config_store.get_corpus_library_dir()
+                    engine.paths = replace(paths, media_archive_dir=config_store.get_media_archive_dir(),
+                                           model_cache_dir=config_store.get_model_cache_dir())
+                if "network" in payload:
+                    engine.adapters = _build_registry()
             apply_cache_env(paths, model_cache_dir=config_store.get_model_cache_dir())
             if isinstance(payload, dict):
                 if isinstance(payload.get("compute"), dict) and "device_mode" in payload["compute"]:
@@ -952,6 +1399,8 @@ def create_app(
         committed = False
         prev_domains_backup: list[dict[str, Any]] | None = None
         try:
+            if engine.has_active_job_conflict(domain=safe_slug):
+                return _error(409, "ACTIVE_JOB_CONFLICT")
             item_count = db.count_by_domain(safe_slug)
             doc_count = _count_domain_docs(safe_slug)
             is_builtin = bool(meta.get("is_builtin"))
@@ -1148,7 +1597,8 @@ def create_app(
         }
 
     def _clear_suspended_sync(task_id: str = "") -> JSONResponse:
-        cleared_count = suspended_store.clear(task_id)
+        with projection_lock:
+            cleared_count = suspended_store.clear_projection(task_id, paused_jobs=_paused_jobs())
         reg = _build_registry()
         dy = reg.get("douyin")
         if dy is not None and hasattr(dy, "stop_manual_verification"):
@@ -1199,12 +1649,14 @@ def create_app(
 
     @app.post("/api/tasks/stop")
     def stop_tasks() -> JSONResponse:
+        registry.cancel_all()
         res = proc_manager.stop_all()
         reg = _build_registry()
         dy = reg.get("douyin")
         if dy is not None and hasattr(dy, "stop_manual_verification"):
             dy.stop_manual_verification(wait_timeout=4.0)
-        cleared_sus = suspended_store.clear()
+        with projection_lock:
+            cleared_sus = suspended_store.clear_projection(paused_jobs=_paused_jobs())
         task_state.last_stop_result = res
         if not res["stopped"] or res.get("watermark_errors"):
             task_state.set(
@@ -1217,6 +1669,7 @@ def create_app(
                     **res,
                     "suspended_cleared": True,
                     "cleared_suspended_count": cleared_sus,
+                    "suspended_tasks": [],
                     "suspended_task": None,
                     "task": task_state.to_dict(),
                 },
@@ -1228,6 +1681,7 @@ def create_app(
                 **res,
                 "suspended_cleared": True,
                 "cleared_suspended_count": cleared_sus,
+                "suspended_tasks": [],
                 "suspended_task": None,
                 "task": task_state.to_dict(),
             }
@@ -1249,7 +1703,7 @@ def create_app(
             return "该挂起记录来自已停止或异常中断的历史任务，已自动清理。"
         if kind not in ("creator_harvest", "single_capture", "redownload_media"):
             return f"未知挂起任务类型（{kind or '空'}），已自动清理。"
-        if platform not in ("douyin", "youtube"):
+        if platform not in reg or not reg[platform].implemented:
             return f"挂起任务平台非法（{platform or '空'}），已自动清理。"
         if not isinstance(payload, dict):
             return "挂起任务参数已损坏，已自动清理。"
@@ -1314,12 +1768,14 @@ def create_app(
         return await run_in_threadpool(_resume_tasks_sync, requested_task_id)
 
     def _resume_tasks_sync(requested_task_id: str = "") -> JSONResponse:
+        nonlocal invalid_startup_context
         # M-R2-06: Acquire resume_lock BEFORE inspecting queue or resetting stop_event!
         if not suspended_store.resume_lock.acquire(blocking=False):
             return JSONResponse(status_code=409, content={"error": "已有挂起任务正在恢复执行，请勿重复点击。"})
         try:
-            if suspended_store.has_corrupt_file():
-                suspended_store.clear()
+            if suspended_store.has_corrupt_file() or (invalid_startup_context and not suspended_store.list_all()):
+                invalid_startup_context = False
+                suspended_store.quarantine_corrupt_file()
                 proc_manager.reset_stop()
                 msg = "挂起任务上下文文件已损坏，已自动清理。请重新发起采集。"
                 task_state.set_if_not_running("idle", msg)
@@ -1334,6 +1790,7 @@ def create_app(
                     },
                 )
 
+            invalid_startup_context = False
             all_sus = suspended_store.list_all()
             if not requested_task_id and len(all_sus) > 1:
                 return JSONResponse(
@@ -1364,9 +1821,23 @@ def create_app(
 
             reg = _build_registry()
             task_id = str(suspended.get("task_id") or "")
-            invalid_reason = _validate_suspended_record(suspended, reg)
+            if suspended.get("job_id"):
+                job = db.get_job(suspended["job_id"])
+                if (job and job["status"] == "paused_auth" and
+                        job["execution_gen"] == suspended.get("execution_gen") and job["target_url"].strip()
+                        and _json.loads(job["cursor_json"]).get("stop_reason") not in ("stopped", "error")):
+                    proc_manager.reset_stop()
+                    response = _job_action(job["job_id"], "resume")
+                    if response.status_code == 202:
+                        return JSONResponse({**_json.loads(response.body), "resumed": True,
+                                             "resumed_task_id": task_id, "resumed_task_kind": job["job_kind"],
+                                             "suspended_task": suspended_store.load()}, status_code=202)
+                    return response
+                invalid_reason = "挂起作业已失效。"
+            else:
+                invalid_reason = _validate_suspended_record(suspended, reg)
             if invalid_reason:
-                suspended_store.clear(task_id)
+                suspended_store.clear_projection(task_id)
                 proc_manager.reset_stop()
                 task_state.set_if_not_running("idle", invalid_reason)
                 return JSONResponse(
@@ -1389,12 +1860,12 @@ def create_app(
             payload = dict(suspended.get("payload") or {})
             cursor = dict(suspended.get("cursor") or {})
             if kind == "creator_harvest":
-                resp = _harvest_creator_sync(payload, resume_cursor=cursor, resume_task_id=task_id)
+                resp = _registered("capture_job", payload, _harvest_creator_sync, payload, resume_cursor=cursor, resume_task_id=task_id)
             elif kind == "single_capture":
-                resp = _capture_single_sync(payload, resume_task_id=task_id)
+                resp = _registered("single_capture", payload, _capture_single_sync, payload, resume_task_id=task_id)
             elif kind == "redownload_media":
                 item_id = str(payload.get("item_id") or "")
-                resp = _redownload_media_sync(item_id, payload, resume_task_id=task_id)
+                resp = _registered("redownload_media", payload, _redownload_media_sync, item_id, payload, resume_task_id=task_id)
             else:
                 suspended_store.clear(task_id)
                 return JSONResponse(
@@ -1639,6 +2110,8 @@ def create_app(
             return JSONResponse(status_code=404, content={"error": "未找到对应的已采集条目记录（仅支持移动已入库素材）。"})
         if not src_domain:
             return JSONResponse(status_code=400, content={"error": "源条目缺少专题信息。"})
+        if engine.has_active_job_conflict(work_uid=rec["work_uid"]):
+            return _error(409, "ACTIVE_JOB_CONFLICT")
         if src_domain == target_domain:
             return JSONResponse({"ok": True, "moved": False, "item": rec, "message": "条目已在目标专题中。"})
 
@@ -1669,6 +2142,8 @@ def create_app(
         csv_touched = False
         committed = False
         try:
+            if engine.has_active_job_conflict(work_uid=old_uid) or engine.has_active_job_conflict(work_uid=new_uid):
+                return _error(409, "ACTIVE_JOB_CONFLICT")
             # --- Pre-flight ALL checks BEFORE touching disk or DB (H01 + M01) ---
             try:
                 _json.dumps(rec, allow_nan=False)
@@ -1906,6 +2381,8 @@ def create_app(
             )
 
         try:
+            if rec and engine.has_active_job_conflict(work_uid=rec["work_uid"]):
+                return _error(409, "ACTIVE_JOB_CONFLICT")
             if rec is None:
                 if doc_file is not None and doc_file.is_file() and doc_file.suffix.lower() == ".md":
                     if doc_file.name == "_domain_lens.md":
@@ -2052,7 +2529,11 @@ def create_app(
             body = await request.json() if (request.headers.get("content-length") or "0") != "0" else {}
         except Exception:
             body = {}
-        return await run_in_threadpool(_redownload_media_sync, item_id, body or {})
+        if not isinstance(body, dict):
+            return _error(400, "INVALID_CAPTURE")
+        if body.get("async_mode") is True or request.query_params.get("async_mode") == "true":
+            return await run_in_threadpool(_submit_capture, body, "redownload_media", item_id)
+        return await run_in_threadpool(_registered, "redownload_media", body, _redownload_media_sync, item_id, body or {})
 
     def _redownload_media_sync(item_id: str, body: dict[str, Any], *, resume_task_id: str = "") -> JSONResponse:
         work_uid_hint = str(body.get("work_uid") or item_id).strip()
@@ -2120,16 +2601,15 @@ def create_app(
                     canonical_url,
                     domain=str(record["domain"]),
                     creator_slug=str(record["creator_slug"]),
-                    stop_event=proc_manager.stop_event,
+                    stop_event=operation.get().cancel_event,
                 )
             else:
-                resolved = adapter.resolve_single(
-                    canonical_url,
-                    domain=str(record["domain"]),
-                    creator_slug=str(record["creator_slug"]),
+                resolved = _call_compatible(
+                    adapter.resolve_single, canonical_url, domain=str(record["domain"]),
+                    creator_slug=str(record["creator_slug"]), cancel_event=operation.get().cancel_event,
                 )
         except VerificationRequiredError as exc:
-            if proc_manager.stop_event.is_set():
+            if operation.get().cancel_event.is_set():
                 if resume_task_id:
                     suspended_store.clear(resume_task_id)
                 return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
@@ -2177,9 +2657,9 @@ def create_app(
         try:
             if resolved.work_type == "image" and resolved.image_urls and platform == "douyin":
                 try:
-                    staged_images = adapter.download_images(resolved, stage_dir, stop_event=proc_manager.stop_event)
+                    staged_images = adapter.download_images(resolved, stage_dir, stop_event=operation.get().cancel_event)
                 except VerificationRequiredError as exc:
-                    if proc_manager.stop_event.is_set():
+                    if operation.get().cancel_event.is_set():
                         if resume_task_id:
                             suspended_store.clear(resume_task_id)
                         return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
@@ -2200,9 +2680,10 @@ def create_app(
                 shutil.copy2(src_p, staged_file)
             elif platform == "youtube" and resolved.video_url.startswith(("http://", "https://")):
                 try:
-                    staged_file = adapter.download_media(canonical_url, stage_dir, item_id=str(record["item_id"]))
+                    staged_file = _call_compatible(adapter.download_media, canonical_url, stage_dir,
+                                                   item_id=str(record["item_id"]), cancel_event=operation.get().cancel_event)
                 except VerificationRequiredError as exc:
-                    if proc_manager.stop_event.is_set():
+                    if operation.get().cancel_event.is_set():
                         if resume_task_id:
                             suspended_store.clear(resume_task_id)
                         return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
@@ -2218,9 +2699,9 @@ def create_app(
                     return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
             elif platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
                 try:
-                    staged_file = adapter.download_media(resolved, stage_dir, stop_event=proc_manager.stop_event)
+                    staged_file = adapter.download_media(resolved, stage_dir, stop_event=operation.get().cancel_event)
                 except VerificationRequiredError as exc:
-                    if proc_manager.stop_event.is_set():
+                    if operation.get().cancel_event.is_set():
                         if resume_task_id:
                             suspended_store.clear(resume_task_id)
                         return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
@@ -2412,6 +2893,7 @@ def create_app(
                 model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
                 app_dir=paths.app_dir,
                 proc_manager=proc_manager,
+                cancel_event=operation.get().cancel_event,
             )
             md_path = write_raw_markdown_and_index(
                 corpus_library_dir=lib_dir,
@@ -2497,7 +2979,11 @@ def create_app(
             payload = await request.json()
         except Exception:
             return JSONResponse(status_code=400, content={"error": "请求体必须为合法 JSON。"})
-        return await run_in_threadpool(_capture_single_sync, payload)
+        if not isinstance(payload, dict):
+            return _error(400, "INVALID_CAPTURE")
+        if payload.get("async_mode") is True or request.query_params.get("async_mode") == "true":
+            return await run_in_threadpool(_submit_capture, payload, "single_capture")
+        return await run_in_threadpool(_registered, "single_capture", payload, _capture_single_sync, payload)
 
     def _capture_single_sync(payload: dict[str, Any], *, resume_task_id: str = "") -> JSONResponse:
         try:
@@ -2562,16 +3048,17 @@ def create_app(
                                 resolve_url,
                                 domain=domain,
                                 creator_slug="_singles",
-                                stop_event=proc_manager.stop_event,
+                                stop_event=operation.get().cancel_event,
                             )
                         else:
-                            resolved = adapter.resolve_single(resolve_url, domain=domain, creator_slug="_singles")
+                            resolved = _call_compatible(adapter.resolve_single, resolve_url, domain=domain,
+                                                        creator_slug="_singles", cancel_event=operation.get().cancel_event)
                     except ValueError as exc:
                         if "不一致" in str(exc) or "拒绝盲选" in str(exc):
                             return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
                         raise
                     except VerificationRequiredError as exc:
-                        if proc_manager.stop_event.is_set():
+                        if operation.get().cancel_event.is_set():
                             if resume_task_id:
                                 suspended_store.clear(resume_task_id)
                             raise InterruptedError("任务已被用户停止。")
@@ -2709,7 +3196,7 @@ def create_app(
                         if work.work_type == "image" and work.image_urls and parsed.platform == "douyin":
                             content_type = "image_carousel"
                             images_to_process = adapter.download_images(
-                                work, stage_dl_dir, stop_event=proc_manager.stop_event
+                                work, stage_dl_dir, stop_event=operation.get().cancel_event
                             )
                         elif resolved.video_url and Path(resolved.video_url).is_file():
                             media_to_process = Path(resolved.video_url)
@@ -2717,7 +3204,8 @@ def create_app(
                             if has_direct_subs and not visual_demo and not retain_raw:
                                 media_to_process = None
                             elif resolved.video_url.startswith(("http://", "https://")):
-                                media_to_process = adapter.download_media(parsed.canonical_url, stage_dl_dir, item_id=work.item_id)
+                                media_to_process = _call_compatible(adapter.download_media, parsed.canonical_url, stage_dl_dir,
+                                                                    item_id=work.item_id, cancel_event=operation.get().cancel_event)
                         elif parsed.platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
                             groups = build_fallback_stream_groups(work, prefer_clear_720p=visual_demo, max_switches=2)
                             if not groups:
@@ -2732,7 +3220,7 @@ def create_app(
                                         stage_dl_dir,
                                         candidate_urls=grp,
                                         prefer_clear_720p=visual_demo,
-                                        stop_event=proc_manager.stop_event,
+                                        stop_event=operation.get().cancel_event,
                                     )
                                     try:
                                         base_dir = lib_dir / domain / "_singles"
@@ -2764,6 +3252,7 @@ def create_app(
                                             model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
                                             app_dir=paths.app_dir,
                                             proc_manager=proc_manager,
+                                            cancel_event=operation.get().cancel_event,
                                             progress_cb=_make_media_progress_cb(
                                                 "single_capture",
                                                 task_id=task_id,
@@ -2829,7 +3318,7 @@ def create_app(
                                     }
                                 )
                     except VerificationRequiredError as exc:
-                        if proc_manager.stop_event.is_set():
+                        if operation.get().cancel_event.is_set():
                             if resume_task_id:
                                 suspended_store.clear(resume_task_id)
                             raise InterruptedError("任务已被用户停止。")
@@ -2910,6 +3399,7 @@ def create_app(
                             model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
                             app_dir=paths.app_dir,
                             proc_manager=proc_manager,
+                            cancel_event=operation.get().cancel_event,
                             progress_cb=_make_media_progress_cb(
                                 "single_capture",
                                 task_id=task_id,
@@ -3018,7 +3508,11 @@ def create_app(
             payload = await request.json()
         except Exception:
             return JSONResponse(status_code=400, content={"error": "请求体必须为合法 JSON。"})
-        return await run_in_threadpool(_harvest_creator_sync, payload)
+        if not isinstance(payload, dict):
+            return _error(400, "INVALID_CAPTURE")
+        if payload.get("async_mode") is True or request.query_params.get("async_mode") == "true":
+            return await run_in_threadpool(_submit_capture, payload, "creator_harvest")
+        return await run_in_threadpool(_registered, "capture_job", payload, _harvest_creator_sync, payload)
 
     def _derive_safe_creator_slug(
         raw_slug: str,
@@ -3133,7 +3627,7 @@ def create_app(
                         creator_slug=creator_slug,
                         tracker=tracker,
                         is_completed_fn=lambda iid: db.is_completed(parsed.platform, domain, iid),
-                        stop_event=proc_manager.stop_event,
+                        stop_event=operation.get().cancel_event,
                         start_page_index=resume_page_index,
                         seed_works=discovered,
                     )
@@ -3147,7 +3641,7 @@ def create_app(
                         suspended_store.clear(resume_task_id)
                     raise
                 except VerificationRequiredError as exc:
-                    if proc_manager.stop_event.is_set():
+                    if operation.get().cancel_event.is_set():
                         if resume_task_id:
                             suspended_store.clear(resume_task_id)
                         raise InterruptedError("任务已被用户停止。")
@@ -3197,7 +3691,7 @@ def create_app(
             processed_ids: list[str] = []
             total_disc = len(discovered)
             for w_idx, work in enumerate(discovered, start=1):
-                if proc_manager.stop_event.is_set():
+                if operation.get().cancel_event.is_set():
                     if resume_task_id:
                         suspended_store.clear(resume_task_id)
                     raise InterruptedError("任务已被用户停止。")
@@ -3226,7 +3720,8 @@ def create_app(
                     # H-R2-04 / H06: Re-resolve expired/suspended Douyin work URLs AND strictly verify platform/item_id!
                     if work.platform == "douyin" and work.item_id in needs_refresh_ids:
                         try:
-                            fresh = adapter.resolve_single(work.canonical_url, domain=domain, creator_slug=creator_slug)
+                            fresh = adapter.resolve_single(work.canonical_url, domain=domain, creator_slug=creator_slug,
+                                                           stop_event=operation.get().cancel_event)
                         except ValueError as val_exc:
                             if "不一致" in str(val_exc):
                                 return JSONResponse(status_code=409, content={"ok": False, "error": str(val_exc)})
@@ -3258,7 +3753,7 @@ def create_app(
                         video_path: Path | None = None
                         has_direct_subs = False
                         if work.work_type == "image" and work.image_urls and work.platform == "douyin":
-                            images_list = adapter.download_images(work, stage_dir, stop_event=proc_manager.stop_event)
+                            images_list = adapter.download_images(work, stage_dir, stop_event=operation.get().cancel_event)
                         elif work.platform == "douyin":
                             groups = build_fallback_stream_groups(work, prefer_clear_720p=visual_demo, max_switches=2)
                             if not groups and work.video_url:
@@ -3273,7 +3768,7 @@ def create_app(
                                         stage_dir,
                                         candidate_urls=grp,
                                         prefer_clear_720p=visual_demo,
-                                        stop_event=proc_manager.stop_event,
+                                        stop_event=operation.get().cancel_event,
                                     )
                                 except (VerificationRequiredError, InterruptedError):
                                     raise
@@ -3299,6 +3794,7 @@ def create_app(
                                         model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
                                         app_dir=paths.app_dir,
                                         proc_manager=proc_manager,
+                                        cancel_event=operation.get().cancel_event,
                                         progress_cb=_make_media_progress_cb(
                                             "creator_harvest",
                                             task_id=task_id,
@@ -3318,17 +3814,23 @@ def create_app(
                         elif work.platform == "youtube":
                             # P0-5: YouTube batch subtitle fast-path (skip download & Whisper when subtitles exist)
                             if not work.subtitles and hasattr(adapter, "fetch_subtitles_via_ytdlp"):
-                                try:
-                                    sub_tmp = stage_dir / "subs"
-                                    work.subtitles = adapter.fetch_subtitles_via_ytdlp(work.canonical_url, sub_tmp)
-                                except Exception:
-                                    pass
+                                sub = _normalize_subtitle_fetch_result(_call_compatible(
+                                    adapter.fetch_subtitles_via_ytdlp, work.canonical_url, stage_dir / "subs",
+                                    cancel_event=operation.get().cancel_event))
+                                if sub.status == "auth_required":
+                                    raise VerificationRequiredError(sub.error_code)
+                                if sub.status == "permanent_unavailable":
+                                    raise RuntimeError(sub.error_code)
+                                if sub.status not in ("ok", "no_tracks"):
+                                    logging.warning("字幕提取失败，旧同步入口将尝试原片转写 %s", sub.error_code)
+                                work.subtitles = sub.segments
                             has_direct_subs = any((s.text or "").strip() for s in (work.subtitles or []))
                             if has_direct_subs and not visual_demo and not retain_raw:
                                 video_path = None
                             else:
-                                video_path = adapter.download_media(
-                                    work.canonical_url, stage_dir, item_id=work.item_id
+                                video_path = _call_compatible(
+                                    adapter.download_media, work.canonical_url, stage_dir, item_id=work.item_id,
+                                    cancel_event=operation.get().cancel_event
                                 )
 
                         if images_list or (work.platform != "douyin" and (video_path is not None or (has_direct_subs and not visual_demo and not retain_raw))):
@@ -3351,6 +3853,7 @@ def create_app(
                                 model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
                                 app_dir=paths.app_dir,
                                 proc_manager=proc_manager,
+                                cancel_event=operation.get().cancel_event,
                                 progress_cb=_make_media_progress_cb(
                                     "creator_harvest",
                                     task_id=task_id,
@@ -3395,7 +3898,7 @@ def create_app(
                         suspended_store.clear(resume_task_id)
                     raise
                 except VerificationRequiredError as exc:
-                    if proc_manager.stop_event.is_set():
+                    if operation.get().cancel_event.is_set():
                         if resume_task_id:
                             suspended_store.clear(resume_task_id)
                         raise InterruptedError("任务已被用户停止。")
@@ -3599,7 +4102,7 @@ def create_app(
     @app.post("/api/distill/run_single")
     async def run_distill_single(request: Request) -> JSONResponse:
         payload = await request.json()
-        return await run_in_threadpool(_run_distill_single_sync, payload)
+        return await run_in_threadpool(_registered, "distill_single", payload, _run_distill_single_sync, payload)
 
     def _run_distill_single_sync(payload: dict[str, Any]) -> JSONResponse:
         cfg = config_store.get_internal()
@@ -3713,6 +4216,7 @@ def create_app(
 
         try:
             res = distill_single_work_mode_a(
+                cancel_event=operation.get().cancel_event,
                 provider=provider,
                 lens=lens,
                 content_type=content_type,
@@ -3812,7 +4316,15 @@ def create_app(
         domain_dir = lib_dir / domain
         creator_map: dict[str, list[dict[str, Any]]] = {}
 
-        for row in db.list_works(domain=domain, harvest_scope="creator", limit=1000):
+        # 回扫磁盘上的历史 Markdown 时也要排除永久跳过项，包括首千条之外的记录。
+        with db.transaction() as con:
+            skipped = {(r[0], r[1]) for r in con.execute(
+                "SELECT creator_slug,item_id FROM works WHERE domain=? AND harvest_scope='creator' "
+                "AND status='skipped_permanent'", (domain,))}
+            rows = db.list_works_in_tx(con, domain=domain, harvest_scope="creator", limit=1000)
+        for row in rows:
+            if row.get("status") == "skipped_permanent":
+                continue
             cslug = str(row.get("creator_slug") or "").strip()
             if not cslug or cslug == "_singles":
                 continue
@@ -3855,7 +4367,8 @@ def create_app(
                     raw_txt = md_file.read_text(encoding="utf-8", errors="replace")
                     fm, body = _strip_frontmatter_body(raw_txt)
                     iid = str(fm.get("item_id") or md_file.stem)
-                    if iid in existing_ids:
+                    if (iid in existing_ids or (sub.name, iid) in skipped
+                            or fm.get("status") == "skipped_permanent"):
                         continue
                     cstatus = str(fm.get("content_status") or "ready")
                     kfs, imgs = _load_visual_assets_for_work(lib_dir, domain, sub.name, iid)
@@ -4882,7 +5395,7 @@ def create_app(
     async def run_distill_batched(request: Request) -> JSONResponse:
         """Web API entry point for checkpoint-resumable Mode A batched creator distillation (H-R2-02/03/07/09/M-R2-07)."""
         payload = await request.json()
-        return await run_in_threadpool(_run_distill_batched_sync, payload)
+        return await run_in_threadpool(_registered, "distill_batched", payload, _run_distill_batched_sync, payload)
 
     def _run_distill_batched_sync(payload: dict[str, Any]) -> JSONResponse:
         import shutil as _shutil
@@ -4978,7 +5491,7 @@ def create_app(
                     output_language=output_lang,
                     batch_size=batch_size,
                     incremental_from_date=str(payload.get("incremental_from_date") or ""),
-                    stop_event=proc_manager.stop_event,
+                    cancel_event=operation.get().cancel_event,
                     allow_compensation=bool(payload.get("allow_compensation", False)),
                 )
                 return JSONResponse({"ok": True, **res})
@@ -5303,7 +5816,7 @@ def create_app(
                     output_language=output_lang,
                     batch_size=batch_size,
                     incremental_from_date=str(entry.get("incremental_from_date") or ""),
-                    stop_event=proc_manager.stop_event,
+                    cancel_event=operation.get().cancel_event,
                     initial_cost_usd=initial_other_cost,
                     preserve_fusion_watermark=str(entry.get("preserve_fusion_watermark") or ""),
                     preserve_fused_item_ids=entry.get("preserve_fused_item_ids"),
@@ -5415,7 +5928,7 @@ def create_app(
     @app.post("/api/distill/fuse")
     async def run_fusion(request: Request) -> JSONResponse:
         payload = await request.json()
-        return await run_in_threadpool(_run_fusion_sync, payload)
+        return await run_in_threadpool(_registered, "distill_fusion", payload, _run_fusion_sync, payload)
 
     def _run_fusion_sync(payload: dict[str, Any]) -> JSONResponse:
         cfg = config_store.get_internal()
@@ -5431,6 +5944,7 @@ def create_app(
         proc_manager.reset_stop()
         try:
             res = run_incremental_fusion_mode_a(
+                cancel_event=operation.get().cancel_event,
                 domain_dir=domain_dir,
                 lens=lens,
                 provider=_make_provider(cfg),

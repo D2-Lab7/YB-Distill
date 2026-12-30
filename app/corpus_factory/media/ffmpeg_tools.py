@@ -3,11 +3,93 @@
 from __future__ import annotations
 
 import json
+import os
+import time
+import subprocess
+from threading import Event, Thread
 from pathlib import Path
 
 from corpus_factory.media.base import MediaProbeInfo
 from corpus_factory.paths import resolve_binary
 from corpus_factory.proc_guard import ProcessTreeManager
+
+
+def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
+                 output_path=None, use_suspended=None):
+    """结构化 stdout 或产物增长计作进展，stderr 警告不续期。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("任务已取消")
+    native = os.name == "nt" and hasattr(pm, "spawn_suspended") and use_suspended is not False
+    if not native and (not hasattr(pm, "spawn") or cancel_event is None and not stall_timeout):
+        result = pm.run_managed(cmd, timeout=timeout)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("任务已取消")
+        return result
+    start = last = time.monotonic()
+    done = Event()
+    errors = []
+
+    def progress(channel, size):
+        nonlocal last
+        if channel == "stdout" and size:
+            last = time.monotonic()
+
+    proc = (pm.spawn_suspended(cmd, progress_callback=progress) if native else
+            pm.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+
+    def watch():
+        nonlocal last
+        prev = 0
+        try:
+            while not done.wait(0.05):
+                if (cancel_event and cancel_event.is_set()) or pm.stop_event.is_set():
+                    raise InterruptedError("任务已取消")
+                now = time.monotonic()
+                if now - start >= timeout:
+                    raise TimeoutError("PROC_HARD_TIMEOUT")
+                if output_path:
+                    try:
+                        size = (sum(p.stat().st_size for p in output_path.iterdir() if p.is_file())
+                                if output_path.is_dir() else output_path.stat().st_size)
+                    except FileNotFoundError:
+                        size = 0
+                    if size > prev:
+                        last = now
+                    prev = size
+                if stall_timeout and now - last >= stall_timeout:
+                    raise TimeoutError("PROC_STALL_TIMEOUT")
+        except Exception as exc:
+            errors.append(exc)
+            if native:
+                proc.stop(timeout=3)
+            else:
+                from corpus_factory.proc_guard import _kill_process_tree
+                _kill_process_tree(proc.pid)
+
+    watcher = Thread(target=watch)
+    watcher.start()
+    try:
+        if native:
+            result = proc.wait(timeout=timeout + 4)
+            if result.still_alive:
+                result = proc.stop(timeout=3)
+            if not result.stopped:
+                raise RuntimeError(f"子进程未收敛 {result}")
+            out, err = proc.stdout, proc.stderr
+            if proc.stdout_spill_path:
+                proc.stdout_spill_path.unlink(missing_ok=True)
+        else:
+            out, err = proc.communicate()
+    finally:
+        done.set()
+        watcher.join()
+        if not native or not proc.hProcess:
+            pm.unregister(proc)
+    if errors:
+        raise errors[0]
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("任务已取消")
+    return subprocess.CompletedProcess(cmd, proc.returncode, out.decode("utf8", "replace"), err.decode("utf8", "replace"))
 
 
 class MediaDecodeError(RuntimeError):
@@ -23,6 +105,8 @@ def probe_media_info(
     *,
     app_dir: Path | None = None,
     proc_manager: ProcessTreeManager | None = None,
+    cancel_event=None,
+    use_suspended=None,
 ) -> MediaProbeInfo:
     if not media_path.is_file() or media_path.stat().st_size == 0:
         raise MediaDecodeError(f"媒体文件不存在或为空：{media_path}")
@@ -38,7 +122,7 @@ def probe_media_info(
         "json",
         str(media_path),
     ]
-    proc = pm.run_managed(cmd, timeout=60.0)
+    proc = run_observed(pm, cmd, timeout=30, cancel_event=cancel_event, use_suspended=use_suspended)
     if proc.returncode != 0:
         raise MediaDecodeError(f"FFprobe 校验失败（{media_path.name}）：{(proc.stderr or proc.stdout).strip()[:300]}")
     data = json.loads(proc.stdout or "{}")
@@ -65,10 +149,13 @@ def extract_wav_16k_mono(
     *,
     app_dir: Path | None = None,
     proc_manager: ProcessTreeManager | None = None,
+    cancel_event=None,
+    use_suspended=None,
+    stall_timeout=60,
 ) -> Path:
     """Extract 16kHz mono PCM16 WAV placing -vn BEFORE -i to isolate corrupted video frames."""
     pm = proc_manager or ProcessTreeManager()
-    info = probe_media_info(video_path, app_dir=app_dir, proc_manager=pm)
+    info = probe_media_info(video_path, app_dir=app_dir, proc_manager=pm, cancel_event=cancel_event, use_suspended=use_suspended)
     if "audio" not in info.streams:
         raise NoAudioTrackError(f"视频不包含音轨：{video_path.name}")
 
@@ -98,7 +185,8 @@ def extract_wav_16k_mono(
         "1",
         str(wav_path),
     ]
-    proc = pm.run_managed(cmd, timeout=180.0)
+    proc = run_observed(pm, cmd, timeout=180, cancel_event=cancel_event, use_suspended=use_suspended,
+                        stall_timeout=stall_timeout, output_path=wav_path)
     if proc.returncode != 0:
         if wav_path.exists():
             wav_path.unlink()
@@ -120,6 +208,9 @@ def extract_video_frames_raw(
     duration_sec: float = 0.0,
     app_dir: Path | None = None,
     proc_manager: ProcessTreeManager | None = None,
+    cancel_event=None,
+    use_suspended=None,
+    stall_timeout=60,
 ) -> list[tuple[float, Path]]:
     """Sample frames via FFmpeg adapting fps for long videos so raw samples stay capped (M02)."""
     ffmpeg_bin = resolve_binary("ffmpeg", app_dir=app_dir)
@@ -152,7 +243,8 @@ def extract_video_frames_raw(
         "3",
         str(out_dir / "sample_%05d.jpg"),
     ]
-    proc = pm.run_managed(cmd, timeout=300.0)
+    proc = run_observed(pm, cmd, timeout=240, cancel_event=cancel_event, use_suspended=use_suspended,
+                        stall_timeout=stall_timeout, output_path=out_dir)
     if proc.returncode != 0:
         raise MediaDecodeError(f"FFmpeg 抽帧失败（{video_path.name}）：{(proc.stderr or proc.stdout).strip()[:300]}")
 
