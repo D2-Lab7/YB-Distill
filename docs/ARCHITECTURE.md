@@ -1,4 +1,4 @@
-# YB-Distill 系统架构与扩展契约（v1.0.1 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.0.2 · D² Lab）
 
 本文档定义 YB-Distill 的三层物理隔离拓扑、四大核心扩展接口契约、四轨自适应媒体转译规则、11 个内置初始专题规则以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 
@@ -68,9 +68,10 @@ flowchart TB
 - 所有写操作接口（`POST` / `PUT` / `PATCH` / `DELETE`）强制校验 `Host` 与 `Origin` / `Referer` 同源（仅允许 `http://127.0.0.1` 与 `http://localhost`），阻断恶意外部网页跨域调用本地接口。
 - 所有文件名与目录路径经过 `validate_safe_slug` 与 `resolve_safe_subpath` 拦截路径穿越、绝对路径与 Windows 非法字符/保留设备名。
 - `GET /api/settings` 永不向前端明文回显完整 API Key 或代理密码，统一掩码为 `sk-****xxxx` / `http://user:****@host:port`。写回含 `****` 的掩码占位值时自动保留原真密钥。
-- 任务急停接口 `POST /api/tasks/stop` 按 Windows 进程树递归终止 `ffmpeg` / `ffprobe` / `yt-dlp` 子进程并核验实际退出状态与水位线回调结果，长耗时任务经线程池执行防止阻塞急停响应；下载与转译前校验所有目标写入卷剩余空间（默认 `< 2.0 GB` 立即 Fail-Loud 暂停）。
+- 任务急停接口 `POST /api/tasks/stop` 按 Windows 进程树递归终止 `ffmpeg` / `ffprobe` / `yt-dlp` 子进程并核验实际退出状态与水位线回调结果，同步原子清理 `user_data/tmp/suspended_task.json`；长耗时任务经线程池执行防止阻塞急停响应；下载与转译前校验所有目标写入卷剩余空间（默认 `< 2.0 GB` 立即 Fail-Loud 暂停）。
 - 数据主键严格采用复合 `work_uid`（`platform:domain:harvest_scope:creator_slug:item_id`），跨赛道同作品补下与重提严禁按裸 `item_id` 串写。
-- 抖音单条在线解析在未完成持久化会话或触发滑块时抛出 `VerificationRequiredError`，落库 `status="waiting_verification"` 并返回 HTTP 202；用户完成人工验证后可点击「继续任务」恢复执行。
+- 仅当平台适配器真实抛出 `VerificationRequiredError`（抖音滑块/登录失效，或 YouTube 人机校验/登录限制）时才允许写入 `suspended_task.json` 与 `status="waiting_verification"`（HTTP 202）；用户主动停止（`InterruptedError`）或普通异常（`RuntimeError`）严禁落盘挂起文件。新增 `DELETE /api/tasks/suspended` 与 `POST /api/tasks/suspended/clear` 供用户一键放弃挂起任务并复位 `stop_event`；`POST /api/tasks/resume` 在恢复前强制清除残留 `stop_event` 并校验上下文合法性，损坏/过期/假挂起自动清理防死锁。
+- Windows 桌面端启动本机隔离 Edge/Chrome 时显式启用 `chromium_sandbox=True` 并屏蔽 `--no-sandbox` 与 `--disable-setuid-sandbox`，仅非 Windows 的 Linux root/容器环境按需附加。
 - 网络分流：抖音适配器默认强制 `trust_env=False` + IPv4 直连（`local_address="0.0.0.0"`）；YouTube 与外部 LLM API 支持各自独立配置本地 HTTP/SOCKS 代理。
 
 ---

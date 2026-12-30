@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import ssl
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from corpus_factory.adapters.base import (
     IncrementalStopTracker,
     ParsedTarget,
     PlatformAdapter,
+    VerificationRequiredError,
     filter_works_by_range,
 )
 from corpus_factory.adapters.douyin.parser import (
@@ -61,19 +63,45 @@ _CAPTCHA_TEXT_MARKERS = (
 )
 
 
-class VerificationRequiredError(RuntimeError):
-    """Raised when Douyin requires manual captcha or login completion before continuing."""
+def build_browser_launch_options(
+    *,
+    platform_name: str | None = None,
+    is_root: bool | None = None,
+    in_container: bool | None = None,
+) -> dict[str, Any]:
+    """Build Chromium/Edge launch options; never disable sandbox on Windows desktops."""
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    base_args = [
+        "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-infobars",
+    ]
+    if plat.startswith("win"):
+        return {
+            "chromium_sandbox": True,
+            "args": list(base_args),
+            "ignore_default_args": ["--enable-automation", "--no-sandbox", "--disable-setuid-sandbox"],
+        }
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        partial_works: list[WorkMetadata] | None = None,
-        cursor: dict[str, Any] | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.partial_works: list[WorkMetadata] = list(partial_works or [])
-        self.cursor: dict[str, Any] = dict(cursor or {})
+    eff_root = (hasattr(os, "geteuid") and os.geteuid() == 0) if is_root is None else bool(is_root)
+    eff_container = (
+        (Path("/.dockerenv").exists() or bool(os.environ.get("CONTAINER")))
+        if in_container is None
+        else bool(in_container)
+    )
+    if plat.startswith("linux") and (eff_root or eff_container):
+        return {
+            "chromium_sandbox": False,
+            "args": [*base_args, "--no-sandbox", "--disable-setuid-sandbox"],
+            "ignore_default_args": ["--enable-automation"],
+        }
+
+    return {
+        "chromium_sandbox": True,
+        "args": list(base_args),
+        "ignore_default_args": ["--enable-automation", "--no-sandbox", "--disable-setuid-sandbox"],
+    }
 
 
 @dataclass
@@ -273,6 +301,7 @@ class DouyinAdapter(PlatformAdapter):
         )
 
     def _launch_persistent_context(self, playwright: Any) -> tuple[Any, str]:
+        launch_opts = build_browser_launch_options()
         last_err: Exception | None = None
         for channel in self.channels:
             try:
@@ -280,13 +309,9 @@ class DouyinAdapter(PlatformAdapter):
                     user_data_dir=str(self.profile_dir),
                     channel=channel,
                     headless=False,
-                    args=[
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                        "--disable-infobars",
-                    ],
-                    ignore_default_args=["--enable-automation"],
+                    chromium_sandbox=launch_opts["chromium_sandbox"],
+                    args=launch_opts["args"],
+                    ignore_default_args=launch_opts["ignore_default_args"],
                     viewport={"width": 1280, "height": 860},
                     locale="zh-CN",
                 )
@@ -434,8 +459,9 @@ class DouyinAdapter(PlatformAdapter):
                 "message": str(exc),
             }
 
+        eff_url = (target_url or DOUYIN_HOME_URL).strip() or DOUYIN_HOME_URL
         self._shared.verify_stop_event.clear()
-        reason = "请在弹出的浏览器窗口中完成扫码登录或滑块验证，完成后点击「刷新登录状态」或「继续任务」。"
+        reason = "如页面出现滑块或登录弹窗，请完成操作后再点继续（或刷新登录状态）。"
         with self._shared.state_lock:
             self._shared.verification_active = True
             self._shared.verification_reason = reason
@@ -448,7 +474,7 @@ class DouyinAdapter(PlatformAdapter):
                     ctx, _ch = self._launch_persistent_context(p)
                     try:
                         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                        page.goto(target_url or DOUYIN_HOME_URL, wait_until="domcontentloaded", timeout=35000)
+                        page.goto(eff_url, wait_until="domcontentloaded", timeout=35000)
                         deadline = time.monotonic() + 300.0
                         last_cookie_sync = 0.0
                         while time.monotonic() < deadline and not self._shared.verify_stop_event.is_set():
@@ -490,6 +516,7 @@ class DouyinAdapter(PlatformAdapter):
             "started": True,
             "platform": "douyin",
             "profile_isolated": True,
+            "target_url": eff_url,
             "message": reason,
         }
 
@@ -708,6 +735,8 @@ class DouyinAdapter(PlatformAdapter):
                     page.wait_for_timeout(2500)
 
                     logged_in, _nick = self._inspect_login_on_context(ctx, page)
+                    if eff_stop.is_set():
+                        raise InterruptedError("任务已被用户停止。")
                     if not logged_in:
                         partial_login = filter_works_by_range(
                             collected,
@@ -834,8 +863,11 @@ class DouyinAdapter(PlatformAdapter):
         *,
         domain: str = "",
         creator_slug: str = "_singles",
+        stop_event: threading.Event | None = None,
     ) -> WorkMetadata:
         target = self.parse_target(canonical_url)
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("任务已被用户停止。")
 
         def _assert_identity(res: WorkMetadata, expected_id: str) -> WorkMetadata:
             if res.platform != "douyin":
@@ -909,8 +941,13 @@ class DouyinAdapter(PlatformAdapter):
                     page.wait_for_timeout(1800)
 
                     cap = self._detect_captcha_on_page(page)
+                    if stop_event is not None and stop_event.is_set():
+                        raise InterruptedError("任务已被用户停止。")
                     if cap:
-                        raise VerificationRequiredError(f"{cap} 请完成验证后点击「继续任务」。")
+                        raise VerificationRequiredError(
+                            f"{cap} 请完成验证后点击「继续任务」。",
+                            cursor={"canonical_url": target.canonical_url if target.item_id else target.raw_url},
+                        )
 
                     def _extract_verifiable_page_item_id() -> str:
                         uid_from_url = extract_douyin_item_id(page.url or "")
@@ -952,6 +989,8 @@ class DouyinAdapter(PlatformAdapter):
                     captured = _pick_matching()
                     deadline = time.monotonic() + 6.0
                     while captured is None and time.monotonic() < deadline:
+                        if stop_event is not None and stop_event.is_set():
+                            raise InterruptedError("任务已被用户停止。")
                         if not resolved_id:
                             resolved_id = _extract_verifiable_page_item_id()
                             if resolved_id:
@@ -1028,9 +1067,12 @@ class DouyinAdapter(PlatformAdapter):
                             raise ValueError(
                                 f"Fail-Loud：抖音详情响应作品 ID 与目标不一致（expected={resolved_id}, actual={distinct_ids}）。"
                             )
+                        if stop_event is not None and stop_event.is_set():
+                            raise InterruptedError("任务已被用户停止。")
                         raise VerificationRequiredError(
                             f"抖音作品 {target.canonical_url} 需通过本机隔离浏览器会话完成登录或滑块验证后解析直链。"
-                            "请点击「打开人工验证窗口」完成后点击「继续任务」。"
+                            "请点击「打开人工验证窗口」完成后点击「继续任务」。",
+                            cursor={"canonical_url": target.canonical_url if target.item_id else target.raw_url},
                         )
 
                     _assert_identity(captured, resolved_id)

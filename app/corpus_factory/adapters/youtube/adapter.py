@@ -12,6 +12,7 @@ from corpus_factory.adapters.base import (
     IncrementalStopTracker,
     ParsedTarget,
     PlatformAdapter,
+    VerificationRequiredError,
 )
 from corpus_factory.adapters.youtube.parser import (
     clean_overlapping_subtitles,
@@ -22,6 +23,49 @@ from corpus_factory.paths import resolve_binary
 from corpus_factory.proc_guard import ProcessTreeManager
 
 
+def _decode_ytdlp_stream(val: str | bytes | None) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        for enc in ("utf-8", "gb18030"):
+            try:
+                return val.decode(enc)
+            except UnicodeDecodeError:
+                continue
+        return val.decode("utf-8", errors="replace")
+    return val
+
+
+def is_ytdlp_verification_error(
+    stdout: str | bytes | None,
+    stderr: str | bytes | None,
+) -> bool:
+    """Return True only when yt-dlp output indicates a bot check or login requirement."""
+    low = f"{_decode_ytdlp_stream(stderr)}\n{_decode_ytdlp_stream(stdout)}".lower()
+    if any(
+        k in low
+        for k in (
+            "private video",
+            "video unavailable",
+            "has been removed",
+            "not available in your country",
+            "geo-restricted",
+            "members-only",
+        )
+    ):
+        return False
+    return any(
+        k in low
+        for k in (
+            "sign in to confirm",
+            "not a bot",
+            "confirm your age",
+            "login required",
+            "use --cookies",
+        )
+    )
+
+
 def format_ytdlp_error(
     returncode: int,
     stdout: str | bytes | None,
@@ -30,20 +74,8 @@ def format_ytdlp_error(
     action: str = "执行失败",
 ) -> str:
     """Merge stdout/stderr from yt-dlp and translate common failures into actionable Chinese advice."""
-    def _to_text(val: str | bytes | None) -> str:
-        if val is None:
-            return ""
-        if isinstance(val, bytes):
-            for enc in ("utf-8", "gb18030"):
-                try:
-                    return val.decode(enc)
-                except UnicodeDecodeError:
-                    continue
-            return val.decode("utf-8", errors="replace")
-        return val
-
-    err_text = _to_text(stderr).strip()
-    out_text = _to_text(stdout).strip()
+    err_text = _decode_ytdlp_stream(stderr).strip()
+    out_text = _decode_ytdlp_stream(stdout).strip()
 
     def _is_trivial_stdout(text: str) -> bool:
         if not text:
@@ -170,7 +202,8 @@ class YouTubeAdapter(PlatformAdapter):
         return {
             "started": False,
             "platform": "youtube",
-            "message": "YouTube 支持在系统设置页导入 cookies.txt 应对人机校验。",
+            "action": "open_youtube_modal",
+            "message": "请打开「YouTube 连接与凭证管理」核对代理连通性或更新 cookies.txt，完成后再点击继续任务。",
         }
 
     def _run_ytdlp_json(self, args: list[str]) -> dict[str, Any]:
@@ -178,7 +211,10 @@ class YouTubeAdapter(PlatformAdapter):
         cmd = [str(ytdlp_bin), *self.build_ytdlp_base_args(), *args]
         proc = self.proc_manager.run_managed(cmd, timeout=180.0)
         if proc.returncode != 0:
-            raise RuntimeError(format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="获取视频信息失败"))
+            msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="获取视频信息失败")
+            if is_ytdlp_verification_error(proc.stdout, proc.stderr):
+                raise VerificationRequiredError(msg)
+            raise RuntimeError(msg)
         return json.loads(proc.stdout or "{}")
 
     def _info_to_work(self, info: dict[str, Any], *, domain: str, creator_slug: str) -> WorkMetadata:
@@ -347,7 +383,10 @@ class YouTubeAdapter(PlatformAdapter):
         ]
         proc = self.proc_manager.run_managed(cmd, timeout=600.0)
         if proc.returncode != 0:
-            raise RuntimeError(format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="下载视频失败"))
+            msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="下载视频失败")
+            if is_ytdlp_verification_error(proc.stdout, proc.stderr):
+                raise VerificationRequiredError(msg, cursor={"canonical_url": canonical_url})
+            raise RuntimeError(msg)
         matches = sorted(dest_dir.glob(f"{item_id}.*"))
         media_files = [m for m in matches if m.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
         if not media_files:

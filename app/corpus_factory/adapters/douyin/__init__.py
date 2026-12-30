@@ -3,6 +3,7 @@
 from corpus_factory.adapters.douyin.adapter import (
     DouyinAdapter,
     VerificationRequiredError,
+    build_browser_launch_options,
     build_douyin_direct_client,
 )
 from corpus_factory.adapters.douyin.parser import (
@@ -21,6 +22,7 @@ __all__ = [
     "DouyinAdapter",
     "DouyinScrollEngine",
     "VerificationRequiredError",
+    "build_browser_launch_options",
     "build_douyin_direct_client",
     "build_fallback_stream_groups",
     "extract_douyin_item_id",

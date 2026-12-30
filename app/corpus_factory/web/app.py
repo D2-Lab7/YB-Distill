@@ -13,7 +13,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -1147,6 +1147,56 @@ def create_app(
             "suspended_tasks": suspended_store.list_all(),
         }
 
+    def _clear_suspended_sync(task_id: str = "") -> JSONResponse:
+        cleared_count = suspended_store.clear(task_id)
+        reg = _build_registry()
+        dy = reg.get("douyin")
+        if dy is not None and hasattr(dy, "stop_manual_verification"):
+            dy.stop_manual_verification(wait_timeout=4.0)
+        proc_manager.reset_stop()
+        msg = "已放弃挂起任务，状态已恢复就绪。"
+        task_state.set_if_not_running("idle", msg)
+        return JSONResponse(
+            {
+                "ok": True,
+                "cleared_count": cleared_count,
+                "suspended_task": suspended_store.load(),
+                "suspended_tasks": suspended_store.list_all(),
+                "task": task_state.to_dict(),
+                "message": msg,
+            }
+        )
+
+    async def _extract_optional_task_id(request: Request) -> tuple[str | None, JSONResponse | None]:
+        query_tid = str(request.query_params.get("task_id") or "").strip()
+        raw_bytes = (await request.body()).strip()
+        if not raw_bytes:
+            return query_tid, None
+        try:
+            raw_body = _json.loads(raw_bytes.decode("utf-8"))
+        except Exception as exc:
+            return None, JSONResponse(status_code=400, content={"error": f"Fail-Loud：请求体必须为合法 JSON：{exc}"})
+        if not isinstance(raw_body, dict):
+            return None, JSONResponse(status_code=400, content={"error": "Fail-Loud：请求体必须为 JSON 对象。"})
+        tid_val = raw_body.get("task_id")
+        if tid_val is not None and not isinstance(tid_val, str):
+            return None, JSONResponse(status_code=400, content={"error": "Fail-Loud：task_id 必须为字符串。"})
+        return str(tid_val or query_tid).strip(), None
+
+    @app.delete("/api/tasks/suspended")
+    async def delete_suspended_task(request: Request) -> JSONResponse:
+        tid, err_resp = await _extract_optional_task_id(request)
+        if err_resp is not None:
+            return err_resp
+        return await run_in_threadpool(_clear_suspended_sync, tid or "")
+
+    @app.post("/api/tasks/suspended/clear")
+    async def clear_suspended_task(request: Request) -> JSONResponse:
+        tid, err_resp = await _extract_optional_task_id(request)
+        if err_resp is not None:
+            return err_resp
+        return await run_in_threadpool(_clear_suspended_sync, tid or "")
+
     @app.post("/api/tasks/stop")
     def stop_tasks() -> JSONResponse:
         res = proc_manager.stop_all()
@@ -1154,21 +1204,100 @@ def create_app(
         dy = reg.get("douyin")
         if dy is not None and hasattr(dy, "stop_manual_verification"):
             dy.stop_manual_verification(wait_timeout=4.0)
+        cleared_sus = suspended_store.clear()
         task_state.last_stop_result = res
         if not res["stopped"] or res.get("watermark_errors"):
             task_state.set(
                 "error",
                 f"停止任务时遇到异常（残留 PID：{res['lingering_pids']}；进度保存异常：{res.get('watermark_errors')}）",
             )
-            return JSONResponse(status_code=500, content={**res, "task": task_state.to_dict()})
+            return JSONResponse(
+                status_code=500,
+                content={
+                    **res,
+                    "suspended_cleared": True,
+                    "cleared_suspended_count": cleared_sus,
+                    "suspended_task": None,
+                    "task": task_state.to_dict(),
+                },
+            )
         wm_note = "采集进度已保存" if res["watermark_saved"] else "当前没有需要刷新的进度"
         task_state.set("stopped", f"已停止当前任务并清理 {res['killed_count']} 个子进程树，{wm_note}。")
-        return JSONResponse({**res, "task": task_state.to_dict()})
+        return JSONResponse(
+            {
+                **res,
+                "suspended_cleared": True,
+                "cleared_suspended_count": cleared_sus,
+                "suspended_task": None,
+                "task": task_state.to_dict(),
+            }
+        )
+
+    def _validate_suspended_record(suspended: dict[str, Any], reg: dict[str, Any]) -> str | None:
+        if not isinstance(suspended, dict):
+            return "挂起任务上下文格式非法，已自动清理。请重新发起采集。"
+        kind = str(suspended.get("task_kind") or "").strip()
+        platform = str(suspended.get("platform") or "").strip().lower()
+        payload = suspended.get("payload")
+        cursor = suspended.get("cursor") or {}
+        suspend_reason = str(suspended.get("suspend_reason") or "")
+        stop_reason = str((cursor if isinstance(cursor, dict) else {}).get("stop_reason") or "").strip().lower()
+
+        if stop_reason in ("stopped", "error"):
+            return "该挂起记录来自已停止或异常中断的历史任务，已自动清理。"
+        if any(tok in suspend_reason for tok in ("任务已被用户停止", "已被用户急停", "扫描异常中断")):
+            return "该挂起记录来自已停止或异常中断的历史任务，已自动清理。"
+        if kind not in ("creator_harvest", "single_capture", "redownload_media"):
+            return f"未知挂起任务类型（{kind or '空'}），已自动清理。"
+        if platform not in ("douyin", "youtube"):
+            return f"挂起任务平台非法（{platform or '空'}），已自动清理。"
+        if not isinstance(payload, dict):
+            return "挂起任务参数已损坏，已自动清理。"
+
+        suspended_at = str(suspended.get("suspended_at") or "").strip()
+        if suspended_at:
+            try:
+                dt = datetime.fromisoformat(suspended_at.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                age_sec = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+                if age_sec > 7 * 86400:
+                    return "挂起任务已超过 7 天过期，已自动清理。请重新发起采集。"
+            except Exception:
+                return "挂起任务时间戳已损坏，已自动清理。请重新发起采集。"
+
+        if kind in ("creator_harvest", "single_capture"):
+            raw_url = str(payload.get("url") or "").strip()
+            if not raw_url:
+                return "挂起任务缺少目标链接，已自动清理。请重新发起采集。"
+            try:
+                detect_platform_adapter(raw_url, reg)
+            except ValueError:
+                return "挂起任务目标链接已无法识别平台，已自动清理。请重新发起采集。"
+        elif kind == "redownload_media":
+            item_id = str(payload.get("item_id") or "").strip()
+            work_uid = str(payload.get("work_uid") or "").strip()
+            if not item_id and not work_uid:
+                return "挂起补下任务缺少作品标识，已自动清理。"
+            rec = db.get_by_uid(work_uid) if work_uid else None
+            if rec is None and item_id:
+                rec = db.get_by_item_id(item_id)
+            if rec is None:
+                return "挂起补下任务对应的作品记录已不存在，已自动清理。"
+        return None
+
+    def _is_safe_douyin_verify_url(raw_url: str) -> bool:
+        try:
+            u = urlparse((raw_url or "").strip())
+            if u.scheme != "https":
+                return False
+            host = (u.hostname or "").lower()
+            return host == "douyin.com" or host.endswith(".douyin.com") or host == "iesdouyin.com" or host.endswith(".iesdouyin.com")
+        except Exception:
+            return False
 
     @app.post("/api/tasks/resume")
     async def resume_tasks(request: Request) -> JSONResponse:
-        import json as _json
-
         requested_task_id = ""
         raw_bytes = (await request.body()).strip()
         if raw_bytes:
@@ -1189,6 +1318,22 @@ def create_app(
         if not suspended_store.resume_lock.acquire(blocking=False):
             return JSONResponse(status_code=409, content={"error": "已有挂起任务正在恢复执行，请勿重复点击。"})
         try:
+            if suspended_store.has_corrupt_file():
+                suspended_store.clear()
+                proc_manager.reset_stop()
+                msg = "挂起任务上下文文件已损坏，已自动清理。请重新发起采集。"
+                task_state.set_if_not_running("idle", msg)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "code": "SUSPENDED_CONTEXT_INVALID",
+                        "error": msg,
+                        "suspended_task": None,
+                        "task": task_state.to_dict(),
+                    },
+                )
+
             all_sus = suspended_store.list_all()
             if not requested_task_id and len(all_sus) > 1:
                 return JSONResponse(
@@ -1215,10 +1360,27 @@ def create_app(
                 if dy is not None and hasattr(dy, "stop_manual_verification"):
                     dy.stop_manual_verification(wait_timeout=6.0)
                 task_state.set_if_not_running("idle", "已重置急停状态，可断点续跑。")
-                return JSONResponse({"ok": True, "resumed": False, "task": task_state.to_dict()})
+                return JSONResponse({"ok": True, "resumed": False, "suspended_task": None, "task": task_state.to_dict()})
+
+            reg = _build_registry()
+            task_id = str(suspended.get("task_id") or "")
+            invalid_reason = _validate_suspended_record(suspended, reg)
+            if invalid_reason:
+                suspended_store.clear(task_id)
+                proc_manager.reset_stop()
+                task_state.set_if_not_running("idle", invalid_reason)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "code": "SUSPENDED_CONTEXT_INVALID",
+                        "error": invalid_reason,
+                        "suspended_task": suspended_store.load(),
+                        "task": task_state.to_dict(),
+                    },
+                )
 
             proc_manager.reset_stop()
-            reg = _build_registry()
             dy = reg.get("douyin")
             if dy is not None and hasattr(dy, "stop_manual_verification"):
                 dy.stop_manual_verification(wait_timeout=6.0)
@@ -1226,7 +1388,6 @@ def create_app(
             kind = str(suspended.get("task_kind") or "")
             payload = dict(suspended.get("payload") or {})
             cursor = dict(suspended.get("cursor") or {})
-            task_id = str(suspended.get("task_id") or "")
             if kind == "creator_harvest":
                 resp = _harvest_creator_sync(payload, resume_cursor=cursor, resume_task_id=task_id)
             elif kind == "single_capture":
@@ -1236,16 +1397,25 @@ def create_app(
                 resp = _redownload_media_sync(item_id, payload, resume_task_id=task_id)
             else:
                 suspended_store.clear(task_id)
-                return JSONResponse(status_code=400, content={"error": f"未知挂起任务类型：{kind}"})
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "code": "SUSPENDED_CONTEXT_INVALID",
+                        "error": f"未知挂起任务类型：{kind}",
+                        "suspended_task": suspended_store.load(),
+                        "task": task_state.to_dict(),
+                    },
+                )
 
-            if resp.status_code == 200:
+            if resp.status_code != 202:
                 suspended_store.clear(task_id)
-            import json as _json
 
             body = _json.loads(bytes(resp.body).decode("utf-8"))
             body["resumed"] = True
             body["resumed_task_kind"] = kind
             body["resumed_task_id"] = task_id
+            body["suspended_task"] = suspended_store.load()
             body["task"] = task_state.to_dict()
             return JSONResponse(status_code=resp.status_code, content=body)
         finally:
@@ -1262,26 +1432,38 @@ def create_app(
         except Exception:
             body = {}
         mode = str(body.get("mode") or "").strip().lower()
+        req_task_id = str(body.get("task_id") or "").strip()
+        req_target_url = str(body.get("target_url") or "").strip()
         reg = _build_registry()
         adapter = reg.get(platform)
         if adapter is None:
             return JSONResponse(status_code=404, content={"error": f"未知平台：{platform}"})
+        if platform == "youtube":
+            res = adapter.start_manual_verification()
+            return JSONResponse(res)
         target_url = ""
         if platform == "douyin":
             if mode == "login":
                 target_url = "https://www.douyin.com/"
             else:
-                sus = suspended_store.load()
-                if sus and str(sus.get("platform") or "") == "douyin":
-                    cur = sus.get("cursor") or {}
-                    pl = sus.get("payload") or {}
-                    target_url = str(cur.get("canonical_url") or cur.get("creator_url") or pl.get("url") or "").strip()
-        if platform == "douyin" and target_url:
+                if req_target_url and _is_safe_douyin_verify_url(req_target_url):
+                    target_url = req_target_url
+                else:
+                    sus = suspended_store.load(req_task_id) if req_task_id else suspended_store.load()
+                    if sus and str(sus.get("platform") or "") == "douyin":
+                        cur = sus.get("cursor") or {}
+                        pl = sus.get("payload") or {}
+                        cand_url = str(cur.get("canonical_url") or cur.get("creator_url") or pl.get("url") or "").strip()
+                        if cand_url and _is_safe_douyin_verify_url(cand_url):
+                            target_url = cand_url
+                if not target_url:
+                    target_url = "https://www.douyin.com/"
             res = adapter.start_manual_verification(target_url=target_url)
+            res.setdefault("target_url", target_url)
         else:
             res = adapter.start_manual_verification()
         if res.get("started") and mode != "login":
-            task_state.set("waiting_verification", str(res.get("message") or "等待人工验证"))
+            task_state.set("waiting_verification", str(res.get("message") or "如页面出现滑块或登录弹窗，请完成操作后再点继续"))
         return JSONResponse(res)
 
     @app.post("/api/diagnostics/export")
@@ -1933,12 +2115,24 @@ def create_app(
 
         canonical_url = str(record["canonical_url"])
         try:
-            resolved = adapter.resolve_single(
-                canonical_url,
-                domain=str(record["domain"]),
-                creator_slug=str(record["creator_slug"]),
-            )
+            if platform == "douyin":
+                resolved = adapter.resolve_single(
+                    canonical_url,
+                    domain=str(record["domain"]),
+                    creator_slug=str(record["creator_slug"]),
+                    stop_event=proc_manager.stop_event,
+                )
+            else:
+                resolved = adapter.resolve_single(
+                    canonical_url,
+                    domain=str(record["domain"]),
+                    creator_slug=str(record["creator_slug"]),
+                )
         except VerificationRequiredError as exc:
+            if proc_manager.stop_event.is_set():
+                if resume_task_id:
+                    suspended_store.clear(resume_task_id)
+                return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
             suspended_store.save(
                 task_kind="redownload_media",
                 platform=platform,
@@ -1985,6 +2179,10 @@ def create_app(
                 try:
                     staged_images = adapter.download_images(resolved, stage_dir, stop_event=proc_manager.stop_event)
                 except VerificationRequiredError as exc:
+                    if proc_manager.stop_event.is_set():
+                        if resume_task_id:
+                            suspended_store.clear(resume_task_id)
+                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
                     suspended_store.save(
                         task_kind="redownload_media",
                         platform=platform,
@@ -2001,11 +2199,31 @@ def create_app(
                 staged_file = stage_dir / f"{record['item_id']}{src_p.suffix or '.mp4'}"
                 shutil.copy2(src_p, staged_file)
             elif platform == "youtube" and resolved.video_url.startswith(("http://", "https://")):
-                staged_file = adapter.download_media(canonical_url, stage_dir, item_id=str(record["item_id"]))
+                try:
+                    staged_file = adapter.download_media(canonical_url, stage_dir, item_id=str(record["item_id"]))
+                except VerificationRequiredError as exc:
+                    if proc_manager.stop_event.is_set():
+                        if resume_task_id:
+                            suspended_store.clear(resume_task_id)
+                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
+                    suspended_store.save(
+                        task_kind="redownload_media",
+                        platform=platform,
+                        payload={"item_id": item_id, "work_uid": str(record["work_uid"]), "reextract_visual_demo": reextract},
+                        suspend_reason=str(exc),
+                        cursor={"canonical_url": canonical_url},
+                        task_id=resume_task_id,
+                    )
+                    task_state.set_if_not_running("waiting_verification", str(exc))
+                    return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
             elif platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
                 try:
                     staged_file = adapter.download_media(resolved, stage_dir, stop_event=proc_manager.stop_event)
                 except VerificationRequiredError as exc:
+                    if proc_manager.stop_event.is_set():
+                        if resume_task_id:
+                            suspended_store.clear(resume_task_id)
+                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
                     suspended_store.save(
                         task_kind="redownload_media",
                         platform=platform,
@@ -2339,12 +2557,24 @@ def create_app(
                     )
                     try:
                         resolve_url = parsed.canonical_url if parsed.item_id else parsed.raw_url
-                        resolved = adapter.resolve_single(resolve_url, domain=domain, creator_slug="_singles")
+                        if parsed.platform == "douyin":
+                            resolved = adapter.resolve_single(
+                                resolve_url,
+                                domain=domain,
+                                creator_slug="_singles",
+                                stop_event=proc_manager.stop_event,
+                            )
+                        else:
+                            resolved = adapter.resolve_single(resolve_url, domain=domain, creator_slug="_singles")
                     except ValueError as exc:
                         if "不一致" in str(exc) or "拒绝盲选" in str(exc):
                             return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
                         raise
                     except VerificationRequiredError as exc:
+                        if proc_manager.stop_event.is_set():
+                            if resume_task_id:
+                                suspended_store.clear(resume_task_id)
+                            raise InterruptedError("任务已被用户停止。")
                         suspended_store.save(
                             task_kind="single_capture",
                             platform=parsed.platform,
@@ -2599,6 +2829,10 @@ def create_app(
                                     }
                                 )
                     except VerificationRequiredError as exc:
+                        if proc_manager.stop_event.is_set():
+                            if resume_task_id:
+                                suspended_store.clear(resume_task_id)
+                            raise InterruptedError("任务已被用户停止。")
                         suspended_store.save(
                             task_kind="single_capture",
                             platform=parsed.platform,
@@ -2763,6 +2997,8 @@ def create_app(
                 if stage_dl_dir.exists():
                     shutil.rmtree(stage_dl_dir, ignore_errors=True)
         except InterruptedError as exc:
+            if resume_task_id:
+                suspended_store.clear(resume_task_id)
             task_closed = task_state.finish_task(task_id, task_gen, "stopped", str(exc)) or True
             return JSONResponse(status_code=499, content={"error": str(exc), "status": "stopped"})
         except DiskSpaceLowError as exc:
@@ -2904,58 +3140,17 @@ def create_app(
                     discovered = _merge_works_preserving_order(discovered, list(disc.works))
                     stop_reason = disc.stop_reason or "completed"
                     discovery_complete = bool(disc.extra.get("discovery_complete", True)) and not stop_reason.startswith("incomplete_")
-                    if not discovery_complete:
-                        next_cursor_page = int(disc.extra.get("resume_page_index") or resume_page_index)
-                        suspended_store.save(
-                            task_kind="creator_harvest",
-                            platform=parsed.platform,
-                            payload=payload,
-                            suspend_reason=disc.stop_message or f"扫描未完全完成（{stop_reason}），已保存断点。",
-                            cursor={
-                                "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                                "completed_item_ids": sorted(completed_ids),
-                                "needs_refresh_ids": sorted(needs_refresh_ids),
-                                "stop_reason": stop_reason,
-                                "resume_page_index": next_cursor_page,
-                                "discovery_complete": False,
-                            },
-                            task_id=resume_task_id,
-                        )
-                        task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", disc.stop_message or "扫描未完全完成，已保存断点。") or True
-                        return JSONResponse(
-                            status_code=202,
-                            content={
-                                "ok": False,
-                                "status": "waiting_verification",
-                                "stop_reason": stop_reason,
-                                "creator_slug": creator_slug,
-                                "discovered_count": len(discovered),
-                                "processed_count": len(completed_ids),
-                                "message": disc.stop_message or "扫描未到底，已保留断点。",
-                            },
-                        )
-                except InterruptedError as exc:
-                    partial_int = list(getattr(exc, "partial_works", None) or [])
-                    extra_cur = dict(getattr(exc, "cursor", None) or {})
-                    discovered = _merge_works_preserving_order(discovered, partial_int)
-                    suspended_store.save(
-                        task_kind="creator_harvest",
-                        platform=parsed.platform,
-                        payload=payload,
-                        suspend_reason=str(exc),
-                        cursor={
-                            "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                            "completed_item_ids": sorted(completed_ids),
-                            "needs_refresh_ids": sorted(needs_refresh_ids),
-                            "stop_reason": "stopped",
-                            "resume_page_index": int(extra_cur.get("resume_page_index") or resume_page_index),
-                            **extra_cur,
-                            "discovery_complete": False,
-                        },
-                        task_id=resume_task_id,
-                    )
+                    if not discovery_complete and not discovered:
+                        raise RuntimeError(disc.stop_message or f"扫描未获取到有效作品（{stop_reason}），请稍后重试。")
+                except InterruptedError:
+                    if resume_task_id:
+                        suspended_store.clear(resume_task_id)
                     raise
                 except VerificationRequiredError as exc:
+                    if proc_manager.stop_event.is_set():
+                        if resume_task_id:
+                            suspended_store.clear(resume_task_id)
+                        raise InterruptedError("任务已被用户停止。")
                     discovered = _merge_works_preserving_order(discovered, list(exc.partial_works or []))
                     for pw in discovered:
                         pw.domain = domain
@@ -2971,6 +3166,9 @@ def create_app(
                         payload=payload,
                         suspend_reason=str(exc),
                         cursor={
+                            "creator_url": parsed.canonical_url,
+                            "canonical_url": parsed.canonical_url,
+                            "creator_slug": creator_slug,
                             "discovered_works": [serialize_work_metadata(w) for w in discovered],
                             "completed_item_ids": sorted(completed_ids),
                             "needs_refresh_ids": sorted(needs_refresh_ids),
@@ -2992,28 +3190,7 @@ def create_app(
                             "message": str(exc),
                         },
                     )
-                except Exception as exc:
-                    # H3-03: Preserve partial_works & resume_page_index on ANY unexpected pagination error (TimeoutError/RuntimeError/etc.)!
-                    partial_err = list(getattr(exc, "partial_works", None) or [])
-                    extra_err_cur = dict(getattr(exc, "cursor", None) or {})
-                    if partial_err or extra_err_cur or discovered:
-                        discovered = _merge_works_preserving_order(discovered, partial_err)
-                        suspended_store.save(
-                            task_kind="creator_harvest",
-                            platform=parsed.platform,
-                            payload=payload,
-                            suspend_reason=f"扫描异常中断：{exc}",
-                            cursor={
-                                "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                                "completed_item_ids": sorted(completed_ids),
-                                "needs_refresh_ids": sorted(needs_refresh_ids),
-                                "stop_reason": "error",
-                                "resume_page_index": int(extra_err_cur.get("resume_page_index") if extra_err_cur.get("resume_page_index") is not None else resume_page_index),
-                                **extra_err_cur,
-                                "discovery_complete": False,
-                            },
-                            task_id=resume_task_id,
-                        )
+                except Exception:
                     raise
 
             base_dir = lib_dir / domain / creator_slug
@@ -3021,21 +3198,9 @@ def create_app(
             total_disc = len(discovered)
             for w_idx, work in enumerate(discovered, start=1):
                 if proc_manager.stop_event.is_set():
-                    suspended_store.save(
-                        task_kind="creator_harvest",
-                        platform=parsed.platform,
-                        payload=payload,
-                        suspend_reason="任务已被用户急停，可点击继续任务续跑。",
-                        cursor={
-                            "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                            "completed_item_ids": sorted(completed_ids),
-                            "needs_refresh_ids": sorted(needs_refresh_ids),
-                            "stop_reason": "stopped",
-                            "discovery_complete": True,
-                        },
-                        task_id=resume_task_id,
-                    )
-                    raise InterruptedError("创作者整号采集已急停并保存断点。")
+                    if resume_task_id:
+                        suspended_store.clear(resume_task_id)
+                    raise InterruptedError("任务已被用户停止。")
 
                 if work.item_id in completed_ids:
                     continue
@@ -3225,23 +3390,15 @@ def create_app(
                         )
                     completed_ids.add(work.item_id)
                     processed_ids.append(work.item_id)
-                except InterruptedError as exc:
-                    suspended_store.save(
-                        task_kind="creator_harvest",
-                        platform=parsed.platform,
-                        payload=payload,
-                        suspend_reason=str(exc),
-                        cursor={
-                            "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                            "completed_item_ids": sorted(completed_ids),
-                            "needs_refresh_ids": sorted(needs_refresh_ids),
-                            "stop_reason": "stopped",
-                            "discovery_complete": True,
-                        },
-                        task_id=resume_task_id,
-                    )
+                except InterruptedError:
+                    if resume_task_id:
+                        suspended_store.clear(resume_task_id)
                     raise
                 except VerificationRequiredError as exc:
+                    if proc_manager.stop_event.is_set():
+                        if resume_task_id:
+                            suspended_store.clear(resume_task_id)
+                        raise InterruptedError("任务已被用户停止。")
                     needs_refresh_ids.add(work.item_id)
                     ex_uid = make_work_uid(work.platform, domain, "creator", creator_slug, work.item_id)
                     ex_rec = db.get_by_uid(ex_uid)
@@ -3253,6 +3410,9 @@ def create_app(
                         payload=payload,
                         suspend_reason=str(exc),
                         cursor={
+                            "creator_url": parsed.canonical_url,
+                            "canonical_url": work.canonical_url or parsed.canonical_url,
+                            "creator_slug": creator_slug,
                             "discovered_works": [serialize_work_metadata(w) for w in discovered],
                             "completed_item_ids": sorted(completed_ids),
                             "needs_refresh_ids": sorted(needs_refresh_ids),
@@ -3273,28 +3433,7 @@ def create_app(
                             "message": str(exc),
                         },
                     )
-                except Exception as exc:
-                    # H3-03: Preserve partial_works & resume_page_index on ANY unexpected pagination error (TimeoutError/RuntimeError/etc.)!
-                    partial_err = list(getattr(exc, "partial_works", None) or [])
-                    extra_err_cur = dict(getattr(exc, "cursor", None) or {})
-                    if partial_err or extra_err_cur or discovered:
-                        discovered = _merge_works_preserving_order(discovered, partial_err)
-                        suspended_store.save(
-                            task_kind="creator_harvest",
-                            platform=parsed.platform,
-                            payload=payload,
-                            suspend_reason=f"扫描异常中断：{exc}",
-                            cursor={
-                                "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                                "completed_item_ids": sorted(completed_ids),
-                                "needs_refresh_ids": sorted(needs_refresh_ids),
-                                "stop_reason": "error",
-                                "resume_page_index": int(extra_err_cur.get("resume_page_index") if extra_err_cur.get("resume_page_index") is not None else resume_page_index),
-                                **extra_err_cur,
-                                "discovery_complete": False,
-                            },
-                            task_id=resume_task_id,
-                        )
+                except Exception:
                     raise
                 finally:
                     if stage_dir.exists():
@@ -3314,6 +3453,8 @@ def create_app(
                 }
             )
         except InterruptedError as exc:
+            if resume_task_id:
+                suspended_store.clear(resume_task_id)
             task_closed = task_state.finish_task(task_id, task_gen, "stopped", str(exc)) or True
             return JSONResponse(status_code=499, content={"error": str(exc), "status": "stopped"})
         except DiskSpaceLowError as exc:

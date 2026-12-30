@@ -1,11 +1,11 @@
-# PROJECT_STATE · YB-Distill (`v1.0.1`)
+# PROJECT_STATE · YB-Distill (`v1.0.2`)
 
 - **项目名称**：`YB-Distill`（元宝视频知识蒸馏工坊）
 - **出品方**：`D² Lab` (`328608614+D2-Lab7@users.noreply.github.com`)
-- **当前版本**：`v1.0.1`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release 已发布）
-- **正式便携包**：`dist/YB-Distill-v1.0.1-win64-portable.zip`
-  - **体积**：`355.35 MB`（`372,612,719 bytes`）
-  - **SHA-256**：`5add164abbdd49205ce2b0dc1ed734870516d562048035f6d31ee1e1166dd535`
+- **当前版本**：`v1.0.2`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release 已发布）
+- **正式便携包**：`dist/YB-Distill-v1.0.2-win64-portable.zip`
+  - **体积**：`355.35 MB`（`372,616,497 bytes`）
+  - **SHA-256**：`9265cd25c327b83664dbcc66cbcc138be74a9625f313792fd69b7d1d94707dba`
   - **内存扫描**：`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS`（`third_party_build_refs=53`，已随包打包 `docs/` 离线文档与截图）
 - **本地热测入口**：仓库根目录 `本地热测启动.bat` / `run_dev.bat`（仅在 `app_id + instance_id + listening PID` 三要素一致时平滑重启 `18765`，否则自动顺延 `18766..18795` 防误杀外部进程）
 - **许可证**：`MIT License` + `Anti-Anthropic / No-Claude-Training Exclusion Clause`（见根目录 `LICENSE` 与 `ai.txt`）
@@ -46,9 +46,10 @@
 
 | 门禁 | 实测结果 |
 | --- | --- |
-| 语法与差异检查（`node --check`、62 个 Python AST） | `PASS` |
-| Gate 1–3 全量 `pytest -q`（含零 Emoji、令牌与禁词守卫、双语词典对称、`1280×800`/`1920×1080` 双语欢迎弹窗几何硬断言、全弹窗零溢出、`Cache-Control: no-cache`、Playwright Edge `pageerror == 0` & `console.error == 0`） | **`192 passed in 62.38s`** |
+| 语法与差异检查（`node --check`、42 个 `app/` Python AST） | `PASS`（零 `1.0.1` 残留） |
+| Gate 1–3 全量 `pytest -q`（含零 Emoji、令牌与禁词守卫、双语词典对称、`v1.0.2` 5 项挂起死锁/放弃/恢复/分流/无 `--no-sandbox` 回归、Playwright Edge `pageerror == 0` & `console.error == 0`） | **`197 passed in 69.59s`** |
+| `v1.0.2` 专项修复核验 | 急停原子清理 `suspended_task.json`；`DELETE /api/tasks/suspended` 与 `POST /api/tasks/suspended/clear` 持久生效；`resume` 自动清 `stop_event` 并自愈损坏/假挂起上下文；YouTube 分流管理弹窗零误弹抖音；Windows 启用 `chromium_sandbox=True` 且零 `--no-sandbox` |
 | `v1.0.1` 欢迎弹窗实测几何值（`zh` / `en` × `1280×800` / `1920×1080`） | `btn_w: 41.4px / 50px`、`h2_w: 506px`、`p_w: 506px`、`img: 200×200px`、零重叠、零横向溢出 |
-| Codex 单轮只读终审（`codex_final_v1_0_0_signoff.md`） | 原始裁定 `FAIL`（0 致命 / 5 高危 H01–H05 / 6 中危 M01–M06 / 3 建议）；**已按单轮熔断原则在本地一次性修净全部 H01–H05、M01–M06 及建议 1–3**，新增专项回归测试并复跑 192/192 全绿、重打便携包与 Gate 4 全绿（未启第 2 轮 Codex 循环） |
+| Codex 单轮只读终审（`codex_final_v1_0_0_signoff.md`） | 原始裁定 `FAIL`（0 致命 / 5 高危 H01–H05 / 6 中危 M01–M06 / 3 建议）；**已按单轮熔断原则在本地一次性修净全部 H01–H05、M01–M06 及建议 1–3**，新增专项回归测试并复跑全绿 |
 | Gate 4 裸机净室验收（`verify_portable_cleanroom.ps1`） | **`ALL PASS`**（空 PATH + 无 CUDA 平滑降级 CPU、`11` 个初始专题、`/static/i18n.js` 200、内置 `ffmpeg`/`ffprobe`/`yt-dlp` 正常、单实例防多开、覆盖 `app/` 零损失升级） |
-| 原自用仓库隔离校验 | 严格 `0 diff` / 未改动（`LastWriteTime: 2026-12-27 01:43:07`） |
+| 原自用仓库隔离校验 | 严格 `0 diff` / 未改动（`LastWriteTime: 2026-12-28 19:15:03`） |

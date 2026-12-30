@@ -10,6 +10,7 @@ from corpus_factory.adapters.base import (
     IncrementalStopTracker,
     ParsedTarget,
     PlatformAdapter,
+    VerificationRequiredError,
     filter_works_by_range,
 )
 from corpus_factory.adapters.douyin import DouyinAdapter
@@ -27,6 +28,7 @@ __all__ = [
     "ParsedTarget",
     "PlatformAdapter",
     "TikTokAdapter",
+    "VerificationRequiredError",
     "XiaohongshuAdapter",
     "YouTubeAdapter",
     "build_adapter_registry",

@@ -46,6 +46,21 @@ class AuthCheckResult:
         }
 
 
+class VerificationRequiredError(RuntimeError):
+    """Raised when a platform requires manual captcha, bot check, or login completion before continuing."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_works: list[WorkMetadata] | None = None,
+        cursor: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_works: list[WorkMetadata] = list(partial_works or [])
+        self.cursor: dict[str, Any] = dict(cursor or {})
+
+
 @dataclass
 class DiscoveryResult:
     works: list[WorkMetadata]

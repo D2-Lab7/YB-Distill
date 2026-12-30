@@ -670,6 +670,30 @@ textarea:focus {
   font-weight: 600;
 }
 
+.banner-warn-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cf-space-1);
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.banner-warn-meta {
+  font-size: var(--cf-text-xs);
+  font-weight: 400;
+  color: var(--cf-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.banner-warn .actions-row {
+  flex: 0 0 auto;
+}
+
+.banner-warn .actions-row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .banner-info {
   display: flex;
   flex-wrap: wrap;

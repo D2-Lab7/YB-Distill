@@ -141,7 +141,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = p.chromium.launch(channel="msedge", headless=True, chromium_sandbox=True)
             context = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True, locale="zh-CN")
             page = context.new_page()
             page.on("pageerror", lambda exc: page_errors.append(str(exc)))
@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.0.1', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.0.2', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
@@ -461,7 +461,38 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.wait_for_timeout(300)
             assert "已重置急停状态" in page.inner_text("#captureStatusText")
 
-            # Suspended banner binds task_id when resuming
+            # Suspended banner: YouTube opens YouTube modal (zero Douyin verify requests) + discard persists across reload
+            yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            app.state.suspended_store.save(
+                task_kind="single_capture",
+                platform="youtube",
+                payload={"url": yt_url, "domain": "coding_ai"},
+                suspend_reason="Sign in to confirm you're not a bot",
+                cursor={"canonical_url": yt_url},
+                task_id="sus_ui_yt_1",
+            )
+            page.reload(wait_until="networkidle")
+            assert page.locator("#suspendedBanner:not(.hidden)").is_visible()
+            banner_txt = page.inner_text("#suspendedBanner")
+            assert "YouTube" in banner_txt and yt_url in banner_txt
+            assert page.locator("#btnBannerDiscard").is_visible()
+            dy_verify_hits: list[str] = []
+            page.on(
+                "request",
+                lambda req: dy_verify_hits.append(req.url) if "/api/adapters/douyin/verify" in req.url else None,
+            )
+            page.click("#btnBannerVerify")
+            page.wait_for_selector("#youtubeModal:not(.hidden)")
+            assert dy_verify_hits == [], f"YouTube suspended task triggered Douyin verify: {dy_verify_hits}"
+            page.click("#btnCloseYoutubeModal")
+            page.wait_for_selector("#youtubeModal.hidden", state="attached")
+            page.click("#btnBannerDiscard")
+            page.wait_for_timeout(400)
+            assert not page.locator("#suspendedBanner:not(.hidden)").is_visible()
+            page.reload(wait_until="networkidle")
+            assert not page.locator("#suspendedBanner:not(.hidden)").is_visible()
+
+            # Suspended banner binds task_id when resuming Douyin task
             sus = app.state.suspended_store.save(
                 task_kind="single_capture",
                 platform="douyin",
@@ -478,6 +509,10 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             )
             page.reload(wait_until="networkidle")
             assert page.locator("#suspendedBanner:not(.hidden)").is_visible()
+            dy_banner_txt = page.inner_text("#suspendedBanner")
+            assert "抖音" in dy_banner_txt and (
+                "7477777777777777777" in dy_banner_txt or "7488888888888888888" in dy_banner_txt
+            )
             resume_req_ids: list[str] = []
             page.on(
                 "request",

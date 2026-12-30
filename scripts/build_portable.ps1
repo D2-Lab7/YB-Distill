@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    构建 YB-Distill v1.0.1 免安装 Windows x64 便携版（输出至 ./dist/，不入 Git 仓）。
+    构建 YB-Distill v1.0.2 免安装 Windows x64 便携版（输出至 ./dist/，不入 Git 仓）。
 .DESCRIPTION
     - 严禁依赖本机硬编码路径，自动解析 Python、FFmpeg、csc.exe。
     - 零 PyTorch 依赖，不捆绑 Chromium（复用本机 Edge/Chrome），压缩包体积目标 < 500 MB。
-    - 生成 YB-Distill-v1.0.1-win64-portable.zip 与 .sha256 校验文件。
+    - 生成 YB-Distill-v1.0.2-win64-portable.zip 与 .sha256 校验文件。
 #>
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.1",
+    [string]$Version = "1.0.2",
     [string]$FfmpegDir = "",
     [int]$MaxZipMB = 500,
     [switch]$AllowCustomFfmpeg
@@ -266,7 +266,7 @@ using System.Threading;
 [assembly: AssemblyCompany("D² Lab")]
 [assembly: AssemblyProduct("YB-Distill")]
 [assembly: AssemblyCopyright("Copyright (c) 2026-present D² Lab")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
 
 internal static class YtDlpShim
 {
@@ -388,8 +388,8 @@ using System.Windows.Forms;
 [assembly: AssemblyCompany("D² Lab")]
 [assembly: AssemblyProduct("YB-Distill")]
 [assembly: AssemblyCopyright("Copyright (c) 2026-present D² Lab")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 internal static class YBDistillLauncher
 {

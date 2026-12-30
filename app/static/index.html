@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css?v=1.0.1" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.0.1" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.0.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.0.2" />
 </head>
 <body>
   <header class="topbar">
@@ -86,10 +86,14 @@
 
       <div class="card">
         <div id="suspendedBanner" class="banner-warn hidden" role="alert">
-          <span id="suspendedBannerText" data-i18n="capture.banner_verify">需要完成平台验证 -> 点击打开验证窗口，完成后点此继续</span>
+          <div class="banner-warn-body">
+            <span id="suspendedBannerText" data-i18n="capture.banner_verify">需要完成平台验证：如页面出现滑块或登录弹窗，请完成操作后再点继续</span>
+            <span id="suspendedBannerMeta" class="banner-warn-meta hidden"></span>
+          </div>
           <div class="actions-row compact">
             <button class="btn btn-secondary btn-sm" id="btnBannerVerify" type="button" data-i18n="capture.banner_open_verify">打开验证窗口</button>
             <button class="btn btn-primary btn-sm" id="btnBannerResume" type="button" data-i18n="capture.banner_resume">完成后点此继续</button>
+            <button class="btn btn-link-danger btn-sm" id="btnBannerDiscard" type="button" data-i18n="capture.banner_discard">放弃此任务</button>
           </div>
         </div>
 
@@ -903,7 +907,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=1.0.1"></script>
-  <script src="/static/app.js?v=1.0.1"></script>
+  <script src="/static/i18n.js?v=1.0.2"></script>
+  <script src="/static/app.js?v=1.0.2"></script>
 </body>
 </html>

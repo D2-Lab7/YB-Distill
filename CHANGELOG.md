@@ -2,6 +2,15 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.0.2] - 2026-12-30
+
+### 紧急修复与稳定性加固
+- **根治挂起验证死锁（严格区分「用户主动停止」与「真实平台验证挂起」）**：将 `VerificationRequiredError` 上移至 `adapters/base.py` 统一源，仅在适配器真实抛出该异常时才允许写入 `user_data/tmp/suspended_task.json`；用户点击急停（`POST /api/tasks/stop`）、`InterruptedError` 或普通异常（`RuntimeError`）严禁落盘挂起文件，且急停时同步原子清理已存在的 `suspended_task.json`。
+- **新增「放弃此任务」逃生口并修复「完成后点此继续」死循环**：后端新增 `DELETE /api/tasks/suspended` 与 `POST /api/tasks/suspended/clear` 原子删除挂起文件并复位 `stop_event` 与运行态；前端黄色挂起提示条清晰展示所属平台（抖音 / YouTube）、目标链接/博主及具体原因，并列「放弃此任务」按钮；`POST /api/tasks/resume` 恢复前强制清除残留 `stop_event` 并校验上下文合法性，遇到损坏 JSON、残缺参数、超 7 天过期或旧版「任务已被用户停止」假挂起时自动清理并返回明确提示（`SUSPENDED_CONTEXT_INVALID`）。
+- **按真实平台精准分流验证动作**：抖音挂起点击「打开验证窗口」优先导航至触发风控的实际博主主页或单条视频 URL，并明确提示滑块/登录操作指引；YouTube 触发人机校验/登录限制时抛出 `VerificationRequiredError` 并落盘 `platform="youtube"`，点击验证直接打开前端「YouTube 连接与凭证管理」弹窗核对代理连通性或更新 `cookies.txt`，严禁弹出抖音浏览器窗口。
+- **移除 Windows 桌面端 `--no-sandbox` 警告**：新增 `build_browser_launch_options()`，在 Windows 及普通桌面环境显式启用 `chromium_sandbox=True` 并移除/屏蔽 `--no-sandbox` 与 `--disable-setuid-sandbox`（仅非 Windows 的 Linux root/容器环境按需附加），消除 Edge 顶部不受支持的命令行标志安全横幅。
+- **静态资源缓存刷新与专项回归测试**：前端 `?v=1.0.2` 同步更新，新增 `tests/test_v1_0_2_bugfixes.py` 覆盖 5 项确定性回归并扩展 Playwright 真浏览器测试验证 YouTube 分流、放弃持久性与零控制台错误。
+
 ## [1.0.1] - 2026-12-28
 
 ### 修复与体验防复发加固

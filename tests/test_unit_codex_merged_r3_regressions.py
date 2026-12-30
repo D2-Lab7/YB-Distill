@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from corpus_factory.adapters.base import IncrementalStopTracker
+from corpus_factory.adapters.base import IncrementalStopTracker, VerificationRequiredError
 from corpus_factory.adapters.douyin import DouyinAdapter
 from corpus_factory.distill.core_sop import (
     INCREMENTAL_LOG_HEADING,
@@ -214,10 +214,29 @@ def test_h3_02_short_link_without_verifiable_id_rejects_blind_selection(tmp_path
 
 
 def test_h3_03_page_iterator_interrupt_preserves_prior_page_works(tmp_path: Path) -> None:
+    class _VerifyOnPage2:
+        def fetch_creator_pages(self, *_a, **_kw):
+            yield {"status_code": 0, "has_more": True, "aweme_list": [{"aweme_id": "22222222", "desc": "p1", "create_time": 1751328000, "video": {"play_addr": {"url_list": ["https://example.com/1.mp4"]}}}]}
+            raise VerificationRequiredError("分页拉取第2页触发验证")
+
     class _InterruptOnPage2:
         def fetch_creator_pages(self, *_a, **_kw):
             yield {"status_code": 0, "has_more": True, "aweme_list": [{"aweme_id": "22222222", "desc": "p1", "create_time": 1751328000, "video": {"play_addr": {"url_list": ["https://example.com/1.mp4"]}}}]}
             raise InterruptedError("分页拉取第2页中断")
+
+    app_ver = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "ud_v"), douyin_transport=_VerifyOnPage2())
+    c_ver = TestClient(app_ver)
+    r202 = c_ver.post(
+        "/api/creators/harvest",
+        headers=HDR,
+        json={"url": "https://www.douyin.com/user/MS4wLjAB_r3", "domain": "tutorial_skills", "creator_slug": "dy_r3"},
+    )
+    assert r202.status_code == 202
+    sus = app_ver.state.suspended_store.load()
+    assert sus is not None
+    assert [x["item_id"] for x in sus["cursor"]["discovered_works"]] == ["22222222"]
+    assert sus["cursor"]["resume_page_index"] == 1
+    assert sus["cursor"]["discovery_complete"] is False
 
     app = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "ud"), douyin_transport=_InterruptOnPage2())
     c = TestClient(app)
@@ -227,11 +246,7 @@ def test_h3_03_page_iterator_interrupt_preserves_prior_page_works(tmp_path: Path
         json={"url": "https://www.douyin.com/user/MS4wLjAB_r3", "domain": "tutorial_skills", "creator_slug": "dy_r3"},
     )
     assert r499.status_code == 499
-    sus = app.state.suspended_store.load()
-    assert sus is not None
-    assert [x["item_id"] for x in sus["cursor"]["discovered_works"]] == ["22222222"]
-    assert sus["cursor"]["resume_page_index"] == 1
-    assert sus["cursor"]["discovery_complete"] is False
+    assert app.state.suspended_store.load() is None
 
 
 def test_h3_04_cross_day_unfused_c_plus_specific_rebuild_d_both_enter_fusion(tmp_path: Path) -> None:
@@ -453,8 +468,7 @@ def test_targeted_audit_8_residual_closures(tmp_path: Path, monkeypatch) -> None
     c_err = TestClient(app_err)
     r_err = c_err.post("/api/creators/harvest", headers=HDR, json={"url": "https://www.douyin.com/user/MS4wLjAB_err", "domain": "tutorial_skills", "creator_slug": "dy_e"})
     assert r_err.status_code == 400
-    sus_e = app_err.state.suspended_store.load()
-    assert sus_e is not None and [x["item_id"] for x in sus_e["cursor"]["discovered_works"]] == ["33333333"]
+    assert app_err.state.suspended_store.load() is None
 
     # 3. H3-04: Backfilled OLDER date (20260701) after 20260702 fusion + 20260703 unfused C -> MUST fuse cleanly (200)!
     _write_raw_md(lib_dir, "tutorial_skills", "bf_c", "bf_A", "20260702", "A")

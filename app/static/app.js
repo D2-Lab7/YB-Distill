@@ -14,6 +14,7 @@
     pendingMoveItem: null,
     pendingDeleteItem: null,
     currentSuspendedTaskId: "",
+    currentSuspendedTask: null,
     incompleteJob: null,
     lastActiveTab: "capture",
     distillSingles: [],
@@ -103,6 +104,7 @@
     updateYoutubeCapsuleUi(state._lastYtAuth || { has_cookies: false, cookies_count: 0, updated_at: "" });
     if (state._lastHardware) renderGpuChip(state._lastHardware);
     if (state._lastTask) renderTaskProgressFromRuntime(state._lastTask);
+    if (state.currentSuspendedTask) updateSuspendedBanner(state.currentSuspendedTask);
     if (state.currentDoc) {
       $("readerTitle").textContent = state.currentDoc.name;
       $("btnReaderRedownload").textContent = state.currentDoc.media_exists
@@ -640,19 +642,56 @@
 
   function updateSuspendedBanner(sus) {
     const banner = $("suspendedBanner");
+    const metaEl = $("suspendedBannerMeta");
+    const verifyBtn = $("btnBannerVerify");
     if (!sus || !sus.task_id) {
       state.currentSuspendedTaskId = "";
+      state.currentSuspendedTask = null;
+      if (metaEl) {
+        metaEl.textContent = "";
+        metaEl.classList.add("hidden");
+      }
+      if (verifyBtn) verifyBtn.textContent = t("capture.banner_open_verify");
       banner.classList.add("hidden");
       return;
     }
     state.currentSuspendedTaskId = String(sus.task_id);
+    state.currentSuspendedTask = sus;
+    const plat = String(sus.platform || "").toLowerCase();
+    const platLabel = plat === "youtube"
+      ? t("platform.youtube")
+      : (plat === "douyin" ? t("platform.douyin") : (plat || "-"));
     const cursor = sus.cursor || {};
+    const payload = sus.payload || {};
     const done = Array.isArray(cursor.completed_item_ids) ? cursor.completed_item_ids.length : 0;
     const total = Array.isArray(cursor.discovered_works) ? cursor.discovered_works.length : 0;
     const progressHint = total > 0 ? ` (${done}/${total})` : "";
-    const reason = sus.suspend_reason || "";
-    const reasonPart = (state.lang !== "en" && reason) ? ` · ${reason}` : "";
-    $("suspendedBannerText").textContent = `${t("capture.banner_verify")}${progressHint}${reasonPart}`;
+    const headlineKey = plat === "youtube"
+      ? "capture.banner_verify_youtube"
+      : (plat === "douyin" ? "capture.banner_verify_douyin" : "capture.banner_verify");
+    $("suspendedBannerText").textContent = `${t(headlineKey, { platform: platLabel })}${progressHint}`;
+
+    const target = String(
+      cursor.canonical_url || cursor.creator_url || payload.url || payload.creator_slug || payload.item_id || ""
+    ).trim();
+    const reason = String(sus.suspend_reason || "").trim();
+    const metaParts = [];
+    if (target) metaParts.push(t("capture.banner_meta_target", { target }));
+    if (reason) metaParts.push(t("capture.banner_meta_reason", { reason }));
+    if (metaEl) {
+      if (metaParts.length > 0) {
+        metaEl.textContent = metaParts.join(" | ");
+        metaEl.classList.remove("hidden");
+      } else {
+        metaEl.textContent = "";
+        metaEl.classList.add("hidden");
+      }
+    }
+    if (verifyBtn) {
+      verifyBtn.textContent = plat === "youtube"
+        ? t("capture.banner_open_verify_yt")
+        : t("capture.banner_open_verify");
+    }
     banner.classList.remove("hidden");
   }
 
@@ -1369,6 +1408,12 @@
     }
   }
 
+  async function openYoutubeModal() {
+    await refreshYoutubeAuthStatus();
+    $("ytConnTestResult").textContent = "";
+    $("youtubeModal").classList.remove("hidden");
+  }
+
   async function triggerResumeFlow() {
     try {
       const body = state.currentSuspendedTaskId ? { task_id: state.currentSuspendedTaskId } : {};
@@ -1379,19 +1424,56 @@
       } else {
         showToast((res.task && res.task.message) || res.message || "OK");
       }
-      await refreshStatus();
       await loadItems();
       await loadLibraryTree($("libSearchInput").value);
     } catch (err) {
       showToast(formatErr(err), true);
+    } finally {
+      await refreshStatus().catch(() => {});
     }
   }
 
-  async function triggerVerifyDouyin(mode = "") {
+  async function triggerDiscardSuspendedTask() {
+    const btn = $("btnBannerDiscard");
+    if (btn) btn.disabled = true;
     try {
+      await apiFetch("/api/tasks/suspended", { method: "DELETE" });
+      updateSuspendedBanner(null);
+      showToast(t("capture.banner_discarded"));
+      await refreshStatus();
+    } catch (err) {
+      showToast(formatErr(err), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function triggerVerifySuspendedTask() {
+    const sus = state.currentSuspendedTask;
+    const plat = sus ? String(sus.platform || "").toLowerCase() : "douyin";
+    if (plat === "youtube") {
+      await openYoutubeModal();
+      showToast(t("capture.banner_verify_youtube", { platform: t("platform.youtube") }));
+      return;
+    }
+    const cursor = (sus && sus.cursor) || {};
+    const payload = (sus && sus.payload) || {};
+    const targetUrl = String(cursor.canonical_url || cursor.creator_url || payload.url || "").trim();
+    await triggerVerifyDouyin("", {
+      taskId: state.currentSuspendedTaskId || "",
+      targetUrl,
+    });
+  }
+
+  async function triggerVerifyDouyin(mode = "", { taskId = "", targetUrl = "" } = {}) {
+    try {
+      const reqBody = {};
+      if (mode) reqBody.mode = mode;
+      if (taskId) reqBody.task_id = taskId;
+      if (targetUrl) reqBody.target_url = targetUrl;
       const res = await (await apiFetch("/api/adapters/douyin/verify", {
         method: "POST",
-        body: mode ? { mode } : {},
+        body: reqBody,
       })).json();
       showToast(res.message || "OK");
       await refreshStatus();
@@ -1527,11 +1609,7 @@
     $("btnDouyinLogin").addEventListener("click", () => triggerVerifyDouyin("login"));
     $("btnDouyinRefreshAuth").addEventListener("click", () => refreshDouyinAuthStatus({ quiet: false }));
 
-    const openYtModal = async () => {
-      await refreshYoutubeAuthStatus();
-      $("ytConnTestResult").textContent = "";
-      $("youtubeModal").classList.remove("hidden");
-    };
+    const openYtModal = () => openYoutubeModal();
     $("btnYoutubeCapsule").addEventListener("click", openYtModal);
     $("btnOpenYtModalFromSettings").addEventListener("click", openYtModal);
     $("btnCloseYoutubeModal").addEventListener("click", () => $("youtubeModal").classList.add("hidden"));
@@ -1684,6 +1762,7 @@
     $("btnStopTask").addEventListener("click", async () => {
       try {
         const res = await (await apiFetch("/api/tasks/stop", { method: "POST" })).json();
+        updateSuspendedBanner(null);
         showToast(res.task.message);
         stopTaskPolling();
         await refreshStatus();
@@ -1699,10 +1778,13 @@
     $("btnOpenTopicManager").addEventListener("click", openTopicManagerModal);
     $("btnCloseTopicManager").addEventListener("click", () => $("topicManagerModal").classList.add("hidden"));
 
-    // Resume / Verify
+    // Resume / Verify / Discard
     $("btnResumeTask").addEventListener("click", triggerResumeFlow);
     $("btnBannerResume").addEventListener("click", triggerResumeFlow);
-    $("btnBannerVerify").addEventListener("click", () => triggerVerifyDouyin(""));
+    $("btnBannerVerify").addEventListener("click", triggerVerifySuspendedTask);
+    if ($("btnBannerDiscard")) {
+      $("btnBannerDiscard").addEventListener("click", triggerDiscardSuspendedTask);
+    }
 
     // Add topic modal (auto-prefill universal 5-rule skeleton)
     $("btnOpenDomainModal").addEventListener("click", async () => {

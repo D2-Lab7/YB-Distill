@@ -73,10 +73,29 @@ class SuspendedTaskStore:
         self._lock = threading.Lock()
         self.resume_lock = threading.Lock()
 
+    def has_corrupt_file(self) -> bool:
+        with self._lock:
+            if not self.file_path.is_file():
+                return False
+            try:
+                raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+            except Exception:
+                return True
+            if not isinstance(raw, dict):
+                return True
+            if "tasks" in raw:
+                return not isinstance(raw["tasks"], dict)
+            if raw and not raw.get("task_id"):
+                return True
+            return False
+
     def _read_all_unlocked(self) -> dict[str, dict[str, Any]]:
         if not self.file_path.is_file():
             return {}
-        raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
         if not isinstance(raw, dict):
             return {}
         # Migrate legacy single-record format transparently
@@ -91,6 +110,9 @@ class SuspendedTaskStore:
         if not tasks:
             if self.file_path.exists():
                 self.file_path.unlink()
+            tmp = self.file_path.with_suffix(".json.tmp")
+            if tmp.exists():
+                tmp.unlink()
             return
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.file_path.with_suffix(".json.tmp")
@@ -137,12 +159,32 @@ class SuspendedTaskStore:
                 return None
             return sorted(tasks.values(), key=lambda x: str(x.get("suspended_at") or ""), reverse=True)[0]
 
-    def clear(self, task_id: str = "") -> None:
+    def clear(self, task_id: str = "") -> int:
         with self._lock:
+            tmp = self.file_path.with_suffix(".json.tmp")
+            if not self.file_path.is_file():
+                if not task_id and tmp.exists():
+                    tmp.unlink()
+                return 0
+            try:
+                raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+                corrupt = not isinstance(raw, dict) or ("tasks" in raw and not isinstance(raw["tasks"], dict))
+            except Exception:
+                raw = None
+                corrupt = True
+            if corrupt:
+                if self.file_path.exists():
+                    self.file_path.unlink()
+                if tmp.exists():
+                    tmp.unlink()
+                return 1
             tasks = self._read_all_unlocked()
             if not task_id:
+                removed = len(tasks)
                 self._write_all_unlocked({})
-                return
+                return removed
             if task_id in tasks:
                 tasks.pop(task_id, None)
                 self._write_all_unlocked(tasks)
+                return 1
+            return 0
