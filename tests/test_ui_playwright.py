@@ -714,6 +714,67 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.click("#btnLangToggle")
             page.wait_for_timeout(150)
 
+            # P1-05: Blank max_items form submission omits max_items (no 400 error)
+            import json as _json
+            captured_bodies: list[dict] = []
+            def _mock_capture(route):
+                try:
+                    captured_bodies.append(_json.loads(route.request.post_data or "{}"))
+                except Exception:
+                    captured_bodies.append({})
+                route.fulfill(
+                    status=202,
+                    content_type="application/json",
+                    body=_json.dumps({
+                        "ok": True,
+                        "job": {
+                            "job_id": "ui_blank_max_job",
+                            "status": "completed",
+                            "total_discovered": 1,
+                            "succeeded_count": 1,
+                            "skipped_existing_count": 0,
+                            "skipped_permanent_count": 0,
+                            "failed_retryable_count": 0,
+                            "failed_fatal_count": 0,
+                            "cancelled_count": 0,
+                        },
+                    }),
+                )
+            def _mock_job_detail(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_json.dumps({
+                        "ok": True,
+                        "job": {
+                            "job_id": "ui_blank_max_job",
+                            "status": "completed",
+                            "total_discovered": 1,
+                            "succeeded_count": 1,
+                            "skipped_existing_count": 0,
+                            "skipped_permanent_count": 0,
+                            "failed_retryable_count": 0,
+                            "failed_fatal_count": 0,
+                            "cancelled_count": 0,
+                        },
+                        "items": [],
+                        "total": 1,
+                        "filtered_total": 1,
+                        "offset": 0,
+                        "limit": 50,
+                    }),
+                )
+            page.route("**/api/jobs/capture", _mock_capture)
+            page.route("**/api/jobs/ui_blank_max_job*", _mock_job_detail)
+            page.fill("#creatorUrlInput", "https://www.youtube.com/@blankmaxdemo/videos")
+            page.fill("#creatorMaxItems", "")
+            page.click("#btnHarvestCreator")
+            page.wait_for_timeout(400)
+            assert len(captured_bodies) == 1
+            assert "max_items" not in captured_bodies[0], f"Unexpected max_items sent: {captured_bodies[0]}"
+            page.unroute("**/api/jobs/capture", _mock_capture)
+            page.unroute("**/api/jobs/ui_blank_max_job*", _mock_job_detail)
+
             browser.close()
     finally:
         server.should_exit = True

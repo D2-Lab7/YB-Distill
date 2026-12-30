@@ -294,6 +294,27 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+def verify_fts5_available() -> bool:
+    """Authoritative SQLite FTS5 availability probe shared by runtime, build, and cleanroom."""
+    try:
+        con = sqlite3.connect(":memory:")
+        try:
+            opts = {str(r[0]).upper() for r in con.execute("PRAGMA compile_options").fetchall()}
+            if not any("ENABLE_FTS5" in o for o in opts):
+                return False
+            con.execute("CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(content)")
+            con.execute("INSERT INTO temp._fts5_probe VALUES ('yb distill probe')")
+            row = con.execute(
+                "SELECT count(*) FROM temp._fts5_probe WHERE _fts5_probe MATCH 'distill'"
+            ).fetchone()
+            con.execute("DROP TABLE temp._fts5_probe")
+            return bool(row and row[0] == 1)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
 def make_work_uid(platform: str, domain: str, harvest_scope: str, creator_slug: str, item_id: str) -> str:
     return f"{platform}:{domain}:{harvest_scope}:{creator_slug}:{item_id}"
 
@@ -773,6 +794,8 @@ class StateDB:
         ocr_status: str | None = None,
         ocr_chars: int | None = None,
         error_message: str | None = None,
+        delivery_mode: str | None = None,
+        last_job_id: str | None = None,
     ) -> bool:
         with self.transaction() as con:
             return self.update_media_archive_in_tx(
@@ -781,7 +804,8 @@ class StateDB:
                 keyframe_count=keyframe_count, output_md_path=output_md_path,
                 subtitle_source=subtitle_source, vad_speech_ratio=vad_speech_ratio,
                 transcript_chars=transcript_chars, ocr_status=ocr_status,
-                ocr_chars=ocr_chars, error_message=error_message
+                ocr_chars=ocr_chars, error_message=error_message,
+                delivery_mode=delivery_mode, last_job_id=last_job_id,
             )
 
     def update_media_archive_in_tx(
@@ -800,6 +824,8 @@ class StateDB:
         ocr_status: str | None = None,
         ocr_chars: int | None = None,
         error_message: str | None = None,
+        delivery_mode: str | None = None,
+        last_job_id: str | None = None,
     ) -> bool:
         """Strictly update ONE row matched by primary key work_uid (H05)."""
         if status == "failed":
@@ -817,6 +843,8 @@ class StateDB:
             ("ocr_status", ocr_status),
             ("ocr_chars", int(ocr_chars) if ocr_chars is not None else None),
             ("error_message", error_message),
+            ("delivery_mode", delivery_mode),
+            ("last_job_id", last_job_id),
         )
         for col, val in optional_fields:
             if val is not None:

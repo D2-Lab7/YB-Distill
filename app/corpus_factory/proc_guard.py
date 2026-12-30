@@ -126,9 +126,18 @@ class ProcessTreeManager:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._active: dict[int, subprocess.Popen[Any] | Win32SuspendedProcess] = {}
+        self._active: dict[int, subprocess.Popen[Any] | Win32SuspendedProcess | DegradedManagedProcess] = {}
+        self._unsettled: dict[int, Win32SuspendedProcess] = {}
         self.stop_event = threading.Event()
         self._watermark_callbacks: list[Callable[[], Any]] = []
+        forced_degraded = os.environ.get("CF_FORCE_JOB_OBJECT_DEGRADED") == "1"
+        self.job_object_mode = "degraded" if forced_degraded else "job_object"
+        self.job_isolation_mode = "degraded_psutil_taskkill" if forced_degraded else "job_object"
+
+    def unsettled_pids(self) -> list[int]:
+        with self._lock:
+            pids = set(self._unsettled.keys()) | set(_UNSETTLED.keys())
+        return sorted(pids)
 
     def reset_stop(self) -> None:
         self.stop_event.clear()
@@ -155,13 +164,28 @@ class ProcessTreeManager:
         with self._lock:
             if self.stop_event.is_set():
                 raise InterruptedError("任务已被用户停止。")
+            if self.job_object_mode == "degraded":
+                proc = DegradedManagedProcess(cmd, **kwargs)
+                self._active[proc.pid] = proc
+                return proc
             try:
                 proc = Win32SuspendedProcess(cmd, **kwargs)
             except OSError as exc:
                 result = getattr(exc, "stop_result", None)
                 if result and result.still_alive:
                     for pid in result.lingering_pids:
-                        self._active[pid] = _UNSETTLED[pid]
+                        if pid in _UNSETTLED:
+                            self._active[pid] = _UNSETTLED[pid]
+                            self._unsettled[pid] = _UNSETTLED[pid]
+                    raise
+                if getattr(exc, "assign_access_denied", False) and (result is None or (result.stopped and not result.still_alive)):
+                    import logging
+                    logging.warning("宿主拒绝嵌套 Job Object（ERROR_ACCESS_DENIED），显式降级至 degraded_psutil_taskkill。")
+                    self.job_object_mode = "degraded"
+                    self.job_isolation_mode = "degraded_psutil_taskkill"
+                    proc = DegradedManagedProcess(cmd, **kwargs)
+                    self._active[proc.pid] = proc
+                    return proc
                 raise
             self._active[proc.pid] = proc
             return proc
@@ -219,18 +243,24 @@ class ProcessTreeManager:
         """Set stop flag, verify full tree termination, and execute watermark callbacks."""
         self.stop_event.set()
         with self._lock:
-            items = list(self._active.items())
+            items = dict(self._active)
+            for pid, uproc in self._unsettled.items():
+                items.setdefault(pid, uproc)
+            for pid, uproc in _UNSETTLED.items():
+                items.setdefault(pid, uproc)
             callbacks = list(self._watermark_callbacks)
 
         killed_pids: list[int] = []
         lingering_pids: list[int] = []
         deadline = time.monotonic() + timeout
-        for pid, proc in items:
-            if isinstance(proc, Win32SuspendedProcess):
+        for pid, proc in list(items.items()):
+            if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)):
                 result = proc.stop(stop_deadline=deadline)
-                if result.stopped:
+                if result is not None and result.stopped:
                     killed_pids.append(pid)
                     self.unregister(proc)
+                    with self._lock:
+                        self._unsettled.pop(pid, None)
                 else:
                     lingering_pids.append(pid)
                 continue
@@ -245,6 +275,10 @@ class ProcessTreeManager:
             else:
                 killed_pids.append(pid)
                 self.unregister(proc)
+
+        rem_unsettled = self.unsettled_pids()
+        if rem_unsettled:
+            lingering_pids.extend(rem_unsettled)
 
         watermark_saved = False
         watermark_errors: list[str] = []
@@ -367,7 +401,12 @@ class Win32SuspendedProcess:
         self.last_result = None
         try:
             self._launch(cwd, env)
-            _require(_assign(self.hJob, self.hProcess))
+            if not _assign(self.hJob, self.hProcess):
+                assign_err = ct.get_last_error()
+                err = ct.WinError(assign_err)
+                err.assign_error = assign_err  # type: ignore[attr-defined]
+                err.assign_access_denied = (assign_err == 5)  # type: ignore[attr-defined]
+                raise err
             self._bound = True
             if _resume(self.hThread) == WAIT_FAILED:
                 raise ct.WinError(ct.get_last_error())
@@ -574,3 +613,124 @@ class Win32SuspendedProcess:
                 except OSError as exc:
                     return self._pending(-1, str(exc))
             time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+
+class DegradedManagedProcess:
+    """Fallback managed subprocess when nested Job Objects are denied by the host environment."""
+
+    mode = "degraded_psutil_taskkill"
+
+    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None):
+        self.cmd = list(cmd)
+        self.tmp_dir = tmp_dir
+        self.progress_callback = progress_callback
+        self.hProcess = None
+        self.hJob = None
+        self.stdout_spill_path = None
+        self._stdout = bytearray()
+        self._stderr = bytearray()
+        self._eof = set()
+        self._errors = []
+        self._lock = threading.Lock()
+        self.last_result = None
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        self._proc = subprocess.Popen(
+            self.cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=os.fspath(cwd) if cwd else None,
+            env=env,
+            creationflags=creationflags,
+        )
+        self.pid = self._proc.pid
+        self.returncode = None
+        self._threads = []
+        for channel, stream in (("stdout", self._proc.stdout), ("stderr", self._proc.stderr)):
+            t = threading.Thread(target=self._pump, args=(channel, stream), daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def _pump(self, channel, stream):
+        spill = None
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                if channel == "stderr":
+                    self._stderr.extend(chunk)
+                    del self._stderr[:-(2 << 20)]
+                else:
+                    if spill is None and len(self._stdout) + len(chunk) > 4 << 20:
+                        spill = tempfile.NamedTemporaryFile(dir=self.tmp_dir, suffix=".stdout_spill.tmp", delete=False)
+                        self.stdout_spill_path = Path(spill.name)
+                        spill.write(self._stdout)
+                        self._stdout.clear()
+                    if spill:
+                        spill.write(chunk)
+                    else:
+                        self._stdout.extend(chunk)
+                if self.progress_callback:
+                    self.progress_callback(channel, len(chunk))
+            self._eof.add(channel)
+        except Exception as exc:
+            self._errors.append(f"{channel}: {exc!r}")
+        finally:
+            if spill:
+                try:
+                    spill.close()
+                except OSError as exc:
+                    self._errors.append(f"stdout: {exc!r}")
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    @property
+    def stdout(self):
+        return self.stdout_spill_path.read_bytes() if self.stdout_spill_path else bytes(self._stdout)
+
+    @property
+    def stderr(self):
+        return bytes(self._stderr)
+
+    def stop(self, timeout=5.0, *, stop_deadline=None):
+        deadline = time.monotonic() + timeout if stop_deadline is None else stop_deadline
+        with self._lock:
+            leftovers = _kill_process_tree(self.pid)
+            try:
+                rem = max(0.1, deadline - time.monotonic())
+                self.returncode = self._proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                if self.pid not in leftovers:
+                    leftovers.append(self.pid)
+            for t in self._threads:
+                t.join(max(0.0, deadline - time.monotonic()))
+            eof = len(self._eof) == len(self._threads)
+            stopped = not leftovers and not any(t.is_alive() for t in self._threads) and not self._errors
+            self.last_result = StopResult(
+                stopped=stopped,
+                still_alive=bool(leftovers),
+                active_processes_remaining=len(leftovers),
+                eof_ok=eof,
+                io_errors=tuple(self._errors),
+                lingering_pids=tuple(sorted(set(leftovers))),
+            )
+            return self.last_result
+
+    def wait(self, timeout=180.0):
+        deadline = time.monotonic() + timeout
+        try:
+            self.returncode = self._proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self.last_result = StopResult(False, True, 1, False, ("WAIT_TIMEOUT",), (self.pid,))
+            return self.last_result
+        for t in self._threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        eof = len(self._eof) == len(self._threads)
+        stopped = not any(t.is_alive() for t in self._threads) and not self._errors
+        self.last_result = StopResult(stopped, False, 0, eof, tuple(self._errors), ())
+        return self.last_result

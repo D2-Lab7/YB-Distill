@@ -25,7 +25,7 @@ from corpus_factory.db import StateDB, StaleExecutionGenError
 from corpus_factory.distill.llm_provider import OpenAICompatibleProvider
 from corpus_factory.engine.error_classifier import YouTubeAuthStateStore, classify_error
 from corpus_factory.engine.job_engine import (ACTIVE_JOB_STATUSES, ITEM_ALLOWED_TRANSITIONS,
-                                             ActiveWorkRegistry, CaptureJobEngine, JobConflictError)
+                                             ActiveWorkRegistry, CaptureJobEngine, JobConflictError, JobRunToken)
 from corpus_factory.engine.recovery import item_fields
 from corpus_factory.media import whisper_engine as whisper
 from corpus_factory.media.ffmpeg_tools import run_observed
@@ -799,3 +799,260 @@ def test_p2_07_permanent_skip_cannot_reenter_from_disk(runtime):
     (folder / "old.md").write_text('---\nitem_id: "1"\n---\nold body', "utf8")
     res = TestClient(app).get("/api/distill/creators?domain=d")
     assert res.status_code == 200 and res.json()["creators"] == []
+
+
+def test_stage5_r2_max_items_optional_and_validation(runtime, monkeypatch):
+    """P1-05: max_items omitted / None / '' accepted with 202; bool / <=0 / non-int rejected with 400."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    monkeypatch.setattr(engine.adapters["youtube"], "discover_page", lambda *a, **kw: DiscoveryResult([work(1)]))
+    monkeypatch.setattr(engine, "_process_adapter", lambda *a: {})
+    client = TestClient(app, base_url="http://localhost")
+    for idx, extra in enumerate([{}, {"max_items": None}, {"max_items": ""}]):
+        resp = client.post("/api/jobs/capture", json={
+            "url": "https://www.youtube.com/@demo",
+            "domain": "d",
+            "client_request_id": f"opt_{idx}",
+            **extra,
+        })
+        assert resp.status_code == 202, resp.text
+        wait_idle(engine.registry)
+    for bad in (0, -5, True, "abc", 1.5):
+        resp = client.post("/api/jobs/capture", json={
+            "url": "https://www.youtube.com/@demo",
+            "domain": "d",
+            "max_items": bad,
+        })
+        assert resp.status_code == 400, f"bad max_items={bad!r} got {resp.status_code}"
+
+
+def test_stage5_r2_single_slot_serial_execution(runtime, monkeypatch):
+    """P1-06: Two concurrent jobs with distinct client_request_id execute strictly serially."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    active_count = {"cur": 0, "max": 0}
+    lock = threading.Lock()
+    entered_first = threading.Event()
+    release_first = threading.Event()
+
+    def slow_proc(row, token, job, stack):
+        with lock:
+            active_count["cur"] += 1
+            active_count["max"] = max(active_count["max"], active_count["cur"])
+            cur = active_count["max"]
+        if not entered_first.is_set():
+            entered_first.set()
+            assert release_first.wait(5)
+        else:
+            time.sleep(0.05)
+        with lock:
+            active_count["cur"] -= 1
+        assert cur == 1
+        return {}
+
+    monkeypatch.setattr(engine, "_process_adapter", slow_proc)
+    j1 = engine.create_job(platform="youtube", domain="d", items=[work(1)], client_request_id="slot_1")
+    j2 = engine.create_job(platform="youtube", domain="d", items=[work(2)], client_request_id="slot_2")
+    e1 = engine.submit_job(j1["job_id"])
+    assert entered_first.wait(3)
+    e2 = engine.submit_job(j2["job_id"])
+    time.sleep(0.1)
+    assert engine.db.get_job(j2["job_id"])["status"] == "queued"
+    release_first.set()
+    assert e1.wait(5) and e2.wait(5)
+    assert active_count["max"] == 1
+    assert engine.db.get_job(j1["job_id"])["status"] == "completed"
+    assert engine.db.get_job(j2["job_id"])["status"] == "completed"
+
+
+def test_stage5_r2_config_snapshot_and_redownload_metadata_preservation(runtime, monkeypatch):
+    """P1-09: Async capture inherits config.yaml snapshot; redownload preserves existing metadata."""
+    app = create_app(runtime_paths=runtime)
+    app.state.config_store.update({
+        "compute": {"whisper_model": "small", "asr_language": "en", "device_mode": "cpu"},
+        "network": {"model_mirror": "official"},
+        "server": {"min_free_disk_gb": 1.5},
+    })
+    engine = app.state.job_engine
+    client = TestClient(app, base_url="http://localhost")
+    w = WorkMetadata(
+        platform="youtube",
+        item_id="meta_keep_1",
+        domain="d",
+        creator_slug="_singles",
+        work_type="video",
+        canonical_url="https://www.youtube.com/watch?v=metakeep001",
+        title="Original Precious Title",
+        harvest_scope="single",
+        publish_date="20250410",
+        publish_ts=1744243200,
+        user_note="Keep this note intact",
+        single_perspective="tooling_workflow",
+    )
+    uid = app.state.db.upsert_work(w, status="completed", content_type="speech_standard", output_md_path="d/_singles/raw/orig.md")
+
+    (runtime.default_corpus_library_dir / "d").mkdir(parents=True, exist_ok=True)
+    src_video = runtime.tmp_dir / "fake_src.mp4"
+    src_video.parent.mkdir(parents=True, exist_ok=True)
+    src_video.write_bytes(b"FAKE_VIDEO_PAYLOAD")
+    monkeypatch.setattr(
+        engine.adapters["youtube"], "resolve_single",
+        lambda *a, **kw: replace(w, title="Overwritten Bad Title", publish_date="20990101", user_note="", video_url=str(src_video)),
+    )
+    monkeypatch.setattr("corpus_factory.media.ffmpeg_tools.probe_media_info", lambda *a, **kw: SimpleNamespace(streams={"video", "audio"}, duration_sec=10.0, width=1280, height=720))
+
+    r_rd = client.post(f"/api/items/{uid}/redownload_media", json={"async_mode": True})
+    assert r_rd.status_code == 202
+    jid = r_rd.json()["job"]["job_id"]
+    opts = json.loads(engine.db.get_job(jid)["options_json"])
+    assert opts["whisper_model"] == "small"
+    assert opts["asr_language"] == "en"
+    assert opts["device_mode"] == "cpu"
+    assert opts["model_mirror"] == "official"
+    assert opts["min_free_disk_gb"] == 1.5
+    wait_idle(engine.registry)
+    assert engine.db.get_job(jid)["status"] == "completed"
+    after = app.state.db.get_by_uid(uid)
+    assert after["title"] == "Original Precious Title"
+    assert after["publish_date"] == "20250410"
+    assert after["user_note"] == "Keep this note intact"
+    assert after["single_perspective"] == "tooling_workflow"
+    assert after["status"] == "completed"
+    assert after["media_retained"] == 1
+    assert after["delivery_mode"] == "media_retained"
+
+
+def test_stage5_r2_discard_single_paused_job_and_domain_retry_pool(runtime, monkeypatch):
+    """P2-03 & P2-04: Discard cancels matching paused_auth job only; domain retry aggregates across jobs."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    client = TestClient(app, base_url="http://localhost")
+    j_a = engine.create_job(job_id="paused_a", platform="youtube", domain="d1", creator_slug="c1", items=[replace(work(1), domain="d1", creator_slug="c1")])
+    j_b = engine.create_job(job_id="paused_b", platform="youtube", domain="d2", creator_slug="c2", items=[replace(work(2), domain="d2", creator_slug="c2")])
+    engine.db.update_job("paused_a", 0, status="paused_auth")
+    engine.db.update_job("paused_b", 0, status="paused_auth")
+    r_del = client.delete("/api/tasks/suspended?task_id=paused_a")
+    assert r_del.status_code == 200
+    assert engine.db.get_job("paused_a")["status"] == "cancelled"
+    assert engine.db.get_job("paused_b")["status"] == "paused_auth"
+
+    # P2-04: Cross-history aggregation with exact YT_PREMIERE_UPCOMING check
+    engine.create_job(job_id="hist_1", platform="youtube", domain="coding_ai", creator_slug="ca", items=[replace(work(10), domain="coding_ai", creator_slug="ca")])
+    engine.create_job(job_id="hist_2", platform="youtube", domain="coding_ai", creator_slug="ca", items=[replace(work(11), domain="coding_ai", creator_slug="ca")])
+    with engine.db.transaction() as con:
+        con.execute("UPDATE capture_job_items SET status='failed_retryable', error_code='NET_TIMEOUT' WHERE job_id='hist_1'")
+        engine.db.update_job_in_tx(con, "hist_1", 0, status="completed_with_issues", failed_retryable_count=1, pending_count=0)
+        con.execute("UPDATE capture_job_items SET status='skipped_permanent', error_code='YT_PREMIERE_UPCOMING' WHERE job_id='hist_2'")
+        engine.db.update_job_in_tx(con, "hist_2", 0, status="completed_with_issues", skipped_permanent_count=1, pending_count=0)
+    monkeypatch.setattr(engine, "_process_adapter", lambda *a: {})
+    r_pool = client.post("/api/domains/coding_ai/retry_failed", json={"include_upcoming": True})
+    assert r_pool.status_code == 202
+    assert r_pool.json()["total_items"] == 2
+    wait_idle(engine.registry)
+
+
+def test_stage5_r2_discover_probe_respects_max_items(runtime):
+    """P2-05: Resume head probe MUST NOT enqueue past max_items."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    w1, w2, w3 = work(1), work(2), work(3)
+    job = engine.create_job(
+        job_id="probe_cap",
+        platform="youtube",
+        domain="d",
+        creator_slug="c",
+        options={"max_items": 1, "auto_consume": False},
+        discovery_complete=0,
+    )
+    engine.db.update_job("probe_cap", 0, status="discovering", resumed_count=1, cursor_json=json.dumps({"next_page_index": 1, "boundary_anchor_ids": ["99"]}))
+    token = JobRunToken("probe_cap", 0)
+    engine.discover_pages(token, lambda idx, _t: DiscoveryResult([w1, w2, w3], extra={"discovery_complete": False}))
+    final = engine.db.get_job("probe_cap")
+    assert final["total_discovered"] == 1
+    assert final["discovery_stop_reason"] == "max_items"
+
+
+def test_stage5_r2_multivolume_staging_and_rollback(runtime, tmp_path):
+    """P1-08: Multi-volume publish_journal stages each artifact on its target volume (anchor match)."""
+    from corpus_factory.engine.recovery import build_manifest_entry, publish_artifacts_with_journal, run_startup_recovery
+    import shutil
+
+    # Dynamically pick TEMP volume if distinct from runtime library volume; otherwise test same-anchor multi-artifact rollback
+    temp_root = Path(os.environ.get("TEMP") or os.environ.get("TMP") or str(tmp_path))
+    temp_anchor = temp_root.anchor
+    alt_base = None
+    if os.name == "nt" and temp_anchor and runtime.default_corpus_library_dir.anchor.lower() != temp_anchor.lower():
+        cand = temp_root / f"yb_mv_{os.getpid()}_{time.time_ns()}"
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            alt_base = cand
+        except OSError:
+            alt_base = None
+    try:
+        lib_dir = runtime.default_corpus_library_dir / "d"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        lib_stage = lib_dir / ".staging" / "j_mv"
+        lib_stage.mkdir(parents=True, exist_ok=True)
+        md_staged = lib_stage / "a.md"
+        md_target = lib_dir / "a.md"
+        md_staged.write_text("# new md\n", encoding="utf-8")
+
+        media_root = (alt_base or runtime.media_archive_dir) / "media_archive"
+        media_root.mkdir(parents=True, exist_ok=True)
+        media_stage = media_root / ".staging" / "j_mv"
+        media_stage.mkdir(parents=True, exist_ok=True)
+        media_staged = media_stage / "v.mp4"
+        media_target = media_root / "v.mp4"
+        media_staged.write_bytes(b"NEW_MP4_BYTES")
+        media_target.write_bytes(b"OLD_MP4_BYTES")
+
+        # Cross-volume single entry MUST still be rejected if alt_base is a distinct volume
+        if alt_base is not None:
+            with pytest.raises(ValueError):
+                build_manifest_entry("media_archive", md_staged, media_target, "j_bad")
+
+        w = work(90)
+        uid = item_fields(w)["work_uid"]
+        app = create_app(runtime_paths=runtime)
+        db = app.state.db
+        artifacts = [
+            {"kind": "raw_markdown", "staged_path": md_staged, "target_path": md_target},
+            {"kind": "media_archive", "staged_path": media_staged, "target_path": media_target},
+        ]
+        # Mid-replace crash after first file triggers startup recovery rollback across BOTH volumes
+        with pytest.raises(RuntimeError, match="boom"):
+            publish_artifacts_with_journal(
+                db, artifacts,
+                {"work": w, "work_fields": {"status": "completed", "output_md_path": "d/a.md"}},
+                work_uid=uid, journal_id="j_mv_fail",
+                _publish_fault_hook=lambda st: (_ for _ in ()).throw(RuntimeError("boom")) if st == "after_replace:0" else None,
+            )
+        run_startup_recovery(db, runtime, media_archive_dir=media_root)
+        assert db.get_journal("j_mv_fail")["phase"] == "rolled_back"
+        assert not md_target.exists()
+        assert media_target.read_bytes() == b"OLD_MP4_BYTES"
+
+        # Clean commit succeeds across both volumes
+        md_stage_ok = lib_dir / ".staging" / "j_mv_ok"
+        media_stage_ok = media_root / ".staging" / "j_mv_ok"
+        md_stage_ok.mkdir(parents=True, exist_ok=True)
+        media_stage_ok.mkdir(parents=True, exist_ok=True)
+        md_staged_ok = md_stage_ok / "a.md"
+        media_staged_ok = media_stage_ok / "v.mp4"
+        md_staged_ok.write_text("# new md\n", encoding="utf-8")
+        media_staged_ok.write_bytes(b"NEW_MP4_BYTES")
+        res = publish_artifacts_with_journal(
+            db,
+            [
+                {"kind": "raw_markdown", "staged_path": md_staged_ok, "target_path": md_target},
+                {"kind": "media_archive", "staged_path": media_staged_ok, "target_path": media_target},
+            ],
+            {"work": w, "work_fields": {"status": "completed", "output_md_path": "d/a.md", "media_retained": True}},
+            work_uid=uid, journal_id="j_mv_ok",
+        )
+        assert res["phase"] == "committed"
+        assert md_target.read_text(encoding="utf-8") == "# new md\n"
+        assert media_target.read_bytes() == b"NEW_MP4_BYTES"
+    finally:
+        if alt_base is not None and alt_base.exists():
+            shutil.rmtree(alt_base, ignore_errors=True)

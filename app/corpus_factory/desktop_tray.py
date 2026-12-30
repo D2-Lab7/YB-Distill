@@ -78,6 +78,64 @@ def _describe_active_ops(ops: list[dict[str, Any]], lang: str) -> str:
     return sep.join(parts) if parts else ("active tasks" if lang == "en" else "运行中任务")
 
 
+def format_drain_blocked_summary(
+    ops: list[dict[str, Any]],
+    lingering_pids: list[int],
+    block_reasons: list[str] | None,
+    elapsed_sec: float,
+    lang: str,
+) -> str:
+    """Build actionable bilingual DRAIN_BLOCKED diagnostic message (RFC P3-02)."""
+    reason_labels_zh = {
+        "active_ops": "在途任务未结束",
+        "lingering_processes": "子进程树未退出",
+        "douyin_verify_browser": "抖音验证浏览器线程未退出",
+        "uvicorn_server_alive": "内部 HTTP 服务线程仍在运行",
+        "wal_checkpoint_busy": "SQLite WAL 检查点繁忙或失败",
+    }
+    reason_labels_en = {
+        "active_ops": "active tasks still running",
+        "lingering_processes": "child processes still alive",
+        "douyin_verify_browser": "Douyin verification browser thread still alive",
+        "uvicorn_server_alive": "local HTTP server thread still alive",
+        "wal_checkpoint_busy": "SQLite WAL checkpoint busy or failed",
+    }
+    rtable = reason_labels_en if lang == "en" else reason_labels_zh
+    elapsed_txt = f"{max(0.0, float(elapsed_sec)):.1f}s"
+    lines: list[str] = []
+    if lang == "en":
+        lines.append(f"Shutdown drain blocked after {elapsed_txt} (locks remain held for data safety).")
+        if ops:
+            lines.append(f"Tasks ({len(ops)}): {_describe_active_ops(ops, 'en')}")
+            for op in ops[:5]:
+                st = str(op.get("last_stage") or "-")
+                lines.append(f"  - {op.get('op_kind')} | stage={st} | waited={float(op.get('elapsed_sec') or elapsed_sec):.1f}s")
+        if lingering_pids:
+            lines.append(f"Lingering processes ({len(lingering_pids)}): {lingering_pids}")
+        if block_reasons:
+            lines.append("Reasons: " + "; ".join(rtable.get(r, r) for r in block_reasons))
+        lines.append("")
+        lines.append("Retry: Wait another 15 seconds")
+        lines.append("Ignore: Return to read-only window (close again once settled)")
+        lines.append("Abort: Force terminate child processes and exit")
+    else:
+        lines.append(f"退出排空已等待 {elapsed_txt} 仍未收敛（为保护数据安全，锁文件与运行标记未释放）。")
+        if ops:
+            lines.append(f"阻塞任务（{len(ops)} 项）：{_describe_active_ops(ops, 'zh-CN')}")
+            for op in ops[:5]:
+                st = str(op.get("last_stage") or "-")
+                lines.append(f"  - {_describe_active_ops([op], 'zh-CN')} | 阶段={st} | 已等待={float(op.get('elapsed_sec') or elapsed_sec):.1f}s")
+        if lingering_pids:
+            lines.append(f"残余进程（{len(lingering_pids)} 个）：{lingering_pids}")
+        if block_reasons:
+            lines.append("阻断项：" + "；".join(rtable.get(r, r) for r in block_reasons))
+        lines.append("")
+        lines.append("重试：继续等待 15 秒排空")
+        lines.append("忽略：回到只读告警界面（任务结束后可再次关闭退出）")
+        lines.append("中止：强杀受管子进程后立即退出")
+    return "\n".join(lines)
+
+
 class DesktopCloseCoordinator:
     """Thread-safe two-phase closing coordinator with DRAIN_BLOCKED safety guard (RFC P0-03)."""
 
@@ -108,8 +166,11 @@ class DesktopCloseCoordinator:
         self._state = CloseState.RUNNING
         self._final_close_approved = False
         self._drain_thread: threading.Thread | None = None
+        self._drain_worker_count = 0
         self.last_blocked_ops: list[dict[str, Any]] = []
         self.last_lingering_pids: list[int] = []
+        self.last_block_reasons: list[str] = []
+        self.drain_elapsed_sec: float = 0.0
         self.locks_released_allowed = False
 
         self.registry = active_work_registry
@@ -146,9 +207,20 @@ class DesktopCloseCoordinator:
         with self.close_state_lock:
             return self._state == CloseState.RUNNING
 
+    def approve_final_close(self) -> bool:
+        """Called strictly on WinForms STA thread AFTER NotifyIcon hide/Dispose (RFC P1-03)."""
+        with self.close_state_lock:
+            if self._state != CloseState.READY_TO_DESTROY:
+                return False
+            self._final_close_approved = True
+            self.locks_released_allowed = True
+            return True
+
     def can_release_process_locks(self) -> bool:
         with self.close_state_lock:
-            return self._state in (CloseState.READY_TO_DESTROY, CloseState.CLOSED)
+            return self._state == CloseState.CLOSED or (
+                self._state == CloseState.READY_TO_DESTROY and self._final_close_approved
+            )
 
     def _safe_call(self, fn: Callable[..., Any] | None, *args: Any) -> None:
         if fn is None:
@@ -158,45 +230,56 @@ class DesktopCloseCoordinator:
         except Exception as exc:
             logging.warning("桌面关闭回调异常：%s", exc)
 
-    def _start_drain_worker(self) -> None:
+    def _prepare_drain_worker_locked(self) -> threading.Thread | None:
+        """Ensure at most ONE background drain coordinator thread exists at any time."""
+        if self._drain_thread is not None and self._drain_thread.is_alive():
+            return None
         t = threading.Thread(target=self._run_shutdown_drain, name="yb-shutdown-drain", daemon=False)
-        with self.close_state_lock:
-            self._drain_thread = t
-        t.start()
+        self._drain_thread = t
+        self._drain_worker_count += 1
+        return t
 
-    def _enter_shutting_down(self, *, hide_window: bool = True) -> None:
+    def _enter_shutting_down(self, worker: threading.Thread | None, *, hide_window: bool = True) -> None:
         lang = self.lang_getter()
         self._safe_call(self.save_window_state_fn)
         if hide_window:
             self._safe_call(self.hide_window_fn)
         tip = "YB-Distill: Shutting down..." if lang == "en" else "YB-Distill: 正在安全退出..."
         self._safe_call(self.update_tray_fn, truncate_tray_text(tip))
-        self._start_drain_worker()
+        if worker is not None:
+            worker.start()
 
     def handle_closing_event(self) -> bool:
-        """Called on WinForms closing event. Always returns False except in final approved phase."""
+        """Called on WinForms closing event. Always returns False except after STA approval."""
+        worker: threading.Thread | None = None
+        action = "ignore"
+        active_ops: list[dict[str, Any]] = []
+        # Strict lock order: close_state_lock -> active_work_registry_lock
         with self.close_state_lock:
             if self._final_close_approved:
                 self._state = CloseState.CLOSED
                 return True
-            if self._state in (CloseState.PROMPTING_CLOSE, CloseState.SHUTTING_DOWN, CloseState.DRAIN_BLOCKED):
+            if self._state in (CloseState.PROMPTING_CLOSE, CloseState.SHUTTING_DOWN, CloseState.READY_TO_DESTROY):
                 return False
-
-        idle, active_ops = self.registry.try_begin_shutdown_if_idle()
-        if idle:
-            with self.close_state_lock:
-                if self._state != CloseState.RUNNING:
-                    return False
+            if self._state == CloseState.DRAIN_BLOCKED:
+                # Re-evaluate all 4 convergence gates instead of trapping user in read-only dead end (P1-02)
                 self._state = CloseState.SHUTTING_DOWN
-            self._enter_shutting_down(hide_window=True)
-            return False
+                worker = self._prepare_drain_worker_locked()
+                action = "drain"
+            else:
+                idle, active_ops = self.registry.try_begin_shutdown_if_idle()
+                if idle:
+                    self._state = CloseState.SHUTTING_DOWN
+                    worker = self._prepare_drain_worker_locked()
+                    action = "drain"
+                else:
+                    self._state = CloseState.PROMPTING_CLOSE
+                    action = "prompt"
 
-        with self.close_state_lock:
-            if self._state != CloseState.RUNNING:
-                return False
-            self._state = CloseState.PROMPTING_CLOSE
-        lang = self.lang_getter()
-        if self.prompt_close_choice_fn is not None:
+        if action == "drain":
+            self._enter_shutting_down(worker, hide_window=True)
+        elif action == "prompt" and self.prompt_close_choice_fn is not None:
+            lang = self.lang_getter()
             self._safe_call(self.prompt_close_choice_fn, active_ops, lang, self._apply_close_choice)
         return False
 
@@ -215,15 +298,16 @@ class DesktopCloseCoordinator:
             return
 
         if norm == "stop_and_exit":
+            worker: threading.Thread | None = None
             with self.close_state_lock:
                 if self._state != CloseState.PROMPTING_CLOSE:
                     return
                 self._state = CloseState.SHUTTING_DOWN
-            # Atomically close accepting gate inside registry lock and cancel all active ops
-            with self.registry.active_work_registry_lock:
-                self.registry._accepting_new_work = False
+                with self.registry.active_work_registry_lock:
+                    self.registry._accepting_new_work = False
+                worker = self._prepare_drain_worker_locked()
             self.registry.cancel_all()
-            self._enter_shutting_down(hide_window=True)
+            self._enter_shutting_down(worker, hide_window=True)
             return
 
         with self.close_state_lock:
@@ -235,31 +319,46 @@ class DesktopCloseCoordinator:
         return self.handle_closing_event()
 
     def request_idle_shutdown(self) -> dict[str, Any]:
-        """Graceful shutdown hook for --restart (refuses to kill active work)."""
+        """Graceful shutdown hook for --restart (atomic single-transition, single worker)."""
+        worker: threading.Thread | None = None
         with self.close_state_lock:
-            if self._state != CloseState.RUNNING:
+            if self._state == CloseState.DRAIN_BLOCKED:
+                if self.registry.has_active_work():
+                    return {
+                        "ok": False,
+                        "code": "DRAIN_BLOCKED",
+                        "state": self._state.value,
+                        "active_ops": self.registry.snapshot(),
+                    }
+                self._state = CloseState.SHUTTING_DOWN
+                worker = self._prepare_drain_worker_locked()
+            elif self._state != CloseState.RUNNING:
                 return {"ok": False, "code": "SHUTDOWN_IN_PROGRESS", "state": self._state.value}
-        idle, active_ops = self.registry.try_begin_shutdown_if_idle()
-        if not idle:
-            return {
-                "ok": False,
-                "code": "ACTIVE_WORK_RUNNING",
-                "active_ops": active_ops,
-            }
-        with self.close_state_lock:
-            self._state = CloseState.SHUTTING_DOWN
-        self._enter_shutting_down(hide_window=True)
+            else:
+                idle, active_ops = self.registry.try_begin_shutdown_if_idle()
+                if not idle:
+                    return {
+                        "ok": False,
+                        "code": "ACTIVE_WORK_RUNNING",
+                        "active_ops": active_ops,
+                    }
+                self._state = CloseState.SHUTTING_DOWN
+                worker = self._prepare_drain_worker_locked()
+        self._enter_shutting_down(worker, hide_window=True)
         return {"ok": True, "shutting_down": True}
 
     def apply_drain_blocked_decision(self, decision: str) -> None:
         """Handle user decision when DRAIN_BLOCKED occurs."""
         norm = str(decision or "return_readonly").strip().lower()
         if norm == "wait_more":
+            worker: threading.Thread | None = None
             with self.close_state_lock:
                 if self._state != CloseState.DRAIN_BLOCKED:
                     return
                 self._state = CloseState.SHUTTING_DOWN
-            self._start_drain_worker()
+                worker = self._prepare_drain_worker_locked()
+            if worker is not None:
+                worker.start()
             return
         if norm == "force_exit":
             if self.proc_manager is not None:
@@ -269,103 +368,158 @@ class DesktopCloseCoordinator:
                     pass
             self.force_exit_fn(2)
             return
-        # Default: keep DRAIN_BLOCKED, do NOT release locks, show main window read-only alert
+        # Keep DRAIN_BLOCKED (locks held); user may retry closing later or via tray exit (P1-02)
         self._safe_call(self.show_window_fn)
+
+    def _enter_drain_blocked(
+        self,
+        still_alive_ops: list[dict[str, Any]],
+        lingering_pids: list[int],
+        block_reasons: list[str],
+        elapsed_sec: float,
+    ) -> None:
+        with self.close_state_lock:
+            self._state = CloseState.DRAIN_BLOCKED
+            self.last_blocked_ops = still_alive_ops
+            self.last_lingering_pids = lingering_pids
+            self.last_block_reasons = list(block_reasons)
+            self.drain_elapsed_sec = elapsed_sec
+            self.locks_released_allowed = False
+            self._final_close_approved = False
+        logging.error(
+            "优雅退出进入 DRAIN_BLOCKED：理由=%s 未收敛任务=%d 残留进程=%s 已等待=%.1fs（严禁释锁或删运行文件）",
+            block_reasons,
+            len(still_alive_ops),
+            lingering_pids,
+            elapsed_sec,
+        )
+        self._safe_call(self.show_window_fn)
+        if self.prompt_drain_blocked_fn is not None:
+            self._safe_call(
+                self.prompt_drain_blocked_fn,
+                still_alive_ops,
+                lingering_pids,
+                self.lang_getter(),
+                self.apply_drain_blocked_decision,
+            )
 
     def _run_shutdown_drain(self) -> None:
         start_mono = time.monotonic()
         budget_deadline = start_mono + self.shutdown_budget_sec
         drain_deadline = min(budget_deadline, start_mono + self.drain_timeout_sec)
 
-        # 1. Cancel all active registered operations (capture, single, redownload, distill, fusion)
+        # Gate 1: Cancel all active registered operations & wait for cooperative drain
         try:
             self.registry.cancel_all()
         except Exception as exc:
             logging.warning("通知在途任务取消异常：%s", exc)
 
-        # 2. Wait for cooperative drain within drain_timeout_sec (<= 15s)
         while time.monotonic() < drain_deadline:
             if not self.registry.has_active_work():
                 break
             time.sleep(0.05)
 
-        # 3. Terminate managed Job Object subprocess trees
+        # Gate 2: Terminate global proc_manager trees (incl. unsettled Win32 handles) & Douyin verify thread
         lingering_pids: list[int] = []
+        block_reasons: list[str] = []
         if self.proc_manager is not None:
             rem = max(0.5, budget_deadline - time.monotonic())
             try:
                 stop_res = self.proc_manager.stop_all(timeout=rem)
                 lingering_pids = list(stop_res.get("lingering_pids") or [])
+                if hasattr(self.proc_manager, "unsettled_pids"):
+                    for upid in self.proc_manager.unsettled_pids():
+                        if upid not in lingering_pids:
+                            lingering_pids.append(upid)
                 if not stop_res.get("stopped", True) and not lingering_pids:
                     lingering_pids = [-1]
             except Exception as exc:
                 logging.warning("停止子进程树异常：%s", exc)
                 lingering_pids = [-1]
 
-        # 4. Stop manual verification browser if active
+        douyin_stopped = True
         if self.douyin_stop_fn is not None:
             rem_dy = max(0.5, min(3.0, budget_deadline - time.monotonic()))
             try:
-                self.douyin_stop_fn(rem_dy)
+                res_dy = self.douyin_stop_fn(rem_dy)
+                douyin_stopped = True if res_dy is None else bool(res_dy)
             except Exception as exc:
                 logging.warning("停止抖音验证浏览器异常：%s", exc)
+                douyin_stopped = False
 
-        # 5. Re-check convergence before touching locks/files/checkpoint
         still_alive_ops = self.registry.snapshot()
-        if still_alive_ops or lingering_pids:
-            with self.close_state_lock:
-                self._state = CloseState.DRAIN_BLOCKED
-                self.last_blocked_ops = still_alive_ops
-                self.last_lingering_pids = lingering_pids
-                self.locks_released_allowed = False
-            logging.error(
-                "优雅退出进入 DRAIN_BLOCKED：未收敛任务=%d，残留进程=%s（严禁释锁或删运行文件）",
-                len(still_alive_ops),
-                lingering_pids,
-            )
-            self._safe_call(self.show_window_fn)
-            if self.prompt_drain_blocked_fn is not None:
-                self._safe_call(
-                    self.prompt_drain_blocked_fn,
-                    still_alive_ops,
-                    lingering_pids,
-                    self.lang_getter(),
-                    self.apply_drain_blocked_decision,
-                )
+        if still_alive_ops:
+            block_reasons.append("active_ops")
+        if lingering_pids:
+            block_reasons.append("lingering_processes")
+        if not douyin_stopped:
+            block_reasons.append("douyin_verify_browser")
+
+        if block_reasons:
+            self._enter_drain_blocked(still_alive_ops, sorted(set(lingering_pids)), block_reasons, time.monotonic() - start_mono)
             return
 
-        # 6. Converged: stop uvicorn, checkpoint WAL, remove own instance files, approve STA close
+        # Gate 3: Stop uvicorn and REQUIRE thread exit (P1-01)
         if self.uvicorn_server is not None:
             try:
                 self.uvicorn_server.should_exit = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.warning("设置 uvicorn should_exit 异常：%s", exc)
         if self.uvicorn_thread is not None and self.uvicorn_thread.is_alive():
-            self.uvicorn_thread.join(timeout=max(0.5, budget_deadline - time.monotonic()))
+            rem_uv = max(0.2, budget_deadline - time.monotonic())
+            self.uvicorn_thread.join(timeout=rem_uv)
+            if self.uvicorn_thread.is_alive():
+                self._enter_drain_blocked(
+                    self.registry.snapshot(),
+                    sorted(set(lingering_pids)),
+                    ["uvicorn_server_alive"],
+                    time.monotonic() - start_mono,
+                )
+                return
 
+        # Gate 4: Autocommit WAL checkpoint TRUNCATE must return busy == 0 (P1-01)
         if self.db is not None or (self.paths is not None and Path(self.paths.state_db_path).is_file()):
             import sqlite3
 
             db_path = Path(self.paths.state_db_path) if self.paths is not None else Path(self.db.db_path)
             if db_path.is_file():
                 try:
-                    # WAL checkpoint cannot execute inside an explicit BEGIN IMMEDIATE transaction.
                     cp_con = sqlite3.connect(str(db_path), timeout=2.0, isolation_level=None)
                     try:
-                        cp_con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        cp_row = cp_con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                     finally:
                         cp_con.close()
+                    if cp_row is None or int(cp_row[0]) != 0:
+                        logging.error("WAL checkpoint 返回 busy=%s，阻断退出。", cp_row)
+                        self._enter_drain_blocked(
+                            self.registry.snapshot(),
+                            sorted(set(lingering_pids)),
+                            ["wal_checkpoint_busy"],
+                            time.monotonic() - start_mono,
+                        )
+                        return
                 except Exception as exc:
                     logging.warning("关闭前 WAL checkpoint 异常：%s", exc)
+                    self._enter_drain_blocked(
+                        self.registry.snapshot(),
+                        sorted(set(lingering_pids)),
+                        ["wal_checkpoint_busy"],
+                        time.monotonic() - start_mono,
+                    )
+                    return
 
+        # All 4 convergence gates satisfied: remove own instance files and request STA tray disposal.
+        # _final_close_approved MUST stay False until STA finishes NotifyIcon.Dispose() (P1-03).
         if self.paths is not None:
             _unlink_own_file(self.paths.instance_file_path, expected_pid=self.own_pid)
             _unlink_own_file(self.paths.wake_key_path)
 
         with self.close_state_lock:
             self._state = CloseState.READY_TO_DESTROY
-            self._final_close_approved = True
-            self.locks_released_allowed = True
+            self._final_close_approved = False
+            self.locks_released_allowed = False
+            self.last_block_reasons = []
+            self.drain_elapsed_sec = time.monotonic() - start_mono
 
         self._safe_call(self.finalize_sta_close_fn)
 

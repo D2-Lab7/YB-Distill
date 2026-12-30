@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import threading
 import tempfile
+import time
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -81,14 +83,20 @@ class ActiveWorkRegistry:
         self._ops = {}
         self._accepting_new_work = True
 
-    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage=""):
         if op_kind not in self.kinds:
             raise ValueError(op_kind)
         with self.active_work_registry_lock:
             if not self._accepting_new_work or op_id in self._ops:
                 return False
-            self._ops[op_id] = (op_kind, domain, cancel_event, thread_ref, token)
+            self._ops[op_id] = [op_kind, domain, cancel_event, thread_ref, token, time.monotonic(), str(stage or "")]
             return True
+
+    def update_stage(self, op_id, stage):
+        with self.active_work_registry_lock:
+            entry = self._ops.get(op_id)
+            if entry is not None:
+                entry[6] = str(stage or "")
 
     def unregister(self, op_id):
         with self.active_work_registry_lock:
@@ -96,15 +104,26 @@ class ActiveWorkRegistry:
 
     def cancel_all(self):
         with self.active_work_registry_lock:
-            for _, _, event, _, token in self._ops.values():
+            for entry in self._ops.values():
+                event, token = entry[2], entry[4]
                 if token:
                     token.cancel_requested = True
                 event.set()
             return len(self._ops)
 
     def _snapshot(self):
-        return [dict(op_id=k, op_kind=v[0], domain=v[1], cancelling=v[2].is_set())
-                for k, v in self._ops.items()]
+        now = time.monotonic()
+        return [
+            dict(
+                op_id=k,
+                op_kind=v[0],
+                domain=v[1],
+                cancelling=v[2].is_set(),
+                elapsed_sec=round(max(0.0, now - v[5]), 2),
+                last_stage=v[6],
+            )
+            for k, v in self._ops.items()
+        ]
 
     def snapshot(self):
         with self.active_work_registry_lock:
@@ -115,6 +134,8 @@ class ActiveWorkRegistry:
 
     def try_begin_shutdown_if_idle(self):
         with self.active_work_registry_lock:
+            if not self._accepting_new_work:
+                return False, self._snapshot()
             if self._ops:
                 return False, self._snapshot()
             self._accepting_new_work = False
@@ -169,10 +190,13 @@ def _item(db, con, token, row, status, **fields):
 
 class CaptureJobEngine:
     def __init__(self, db, paths=None, *, corpus_library_dir=None, registry=None, adapters=None,
-                 _publish_fault_hook=None, backoff=(1, 2)):
+                 proc_manager=None, config_store=None, media_processor=None, _publish_fault_hook=None, backoff=(1, 2)):
         self.db = db
         self.paths = paths
         self.adapters = adapters
+        self.proc_manager = proc_manager
+        self.config_store = config_store
+        self.media_processor = media_processor
         self.library = Path(corpus_library_dir or paths.default_corpus_library_dir) if (
             corpus_library_dir or paths) else None
         self.registry = registry or ActiveWorkRegistry()
@@ -180,6 +204,14 @@ class CaptureJobEngine:
         self._lock = threading.RLock()
         self._tokens = {}
         self.backoff = backoff
+        # Single-slot FIFO scheduler guaranteeing at most 1 capture/redownload Job consumes at once (P1-06)
+        self._slot_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._pending_queue = deque()
+        self._queued_handles = {}
+        self._slot_worker = None
+        self._last_results = {}
+        self._last_errors = {}
 
     def has_active_job_conflict(self, **filters):
         return has_active_job_conflict(self.db, **filters)
@@ -327,6 +359,163 @@ class CaptureJobEngine:
                 job_id = row[0]
         return self.rebuild_remaining(job_id, work_uid=work_uid)
 
+    def retry_domain_failed(self, domain, *, include_upcoming=False):
+        """Aggregate retryable failed items across ALL historical jobs in domain (P2-04)."""
+        clean_domain = validate_safe_slug(str(domain or ""))
+        with self.db.transaction() as con:
+            marks = ",".join("?" for _ in ACTIVE_JOB_STATUSES)
+            active_uids = {
+                r[0] for r in con.execute(
+                    f"""SELECT DISTINCT i.work_uid FROM capture_job_items i
+                        JOIN capture_jobs j ON j.job_id=i.job_id
+                        WHERE j.domain=? AND j.status IN ({marks})""",
+                    (clean_domain, *ACTIVE_JOB_STATUSES),
+                )
+            }
+            done_uids = {
+                r[0] for r in con.execute(
+                    "SELECT work_uid FROM works WHERE domain=? AND status='completed'",
+                    (clean_domain,),
+                )
+            }
+            rows = [
+                dict(r) for r in con.execute(
+                    """SELECT i.*, j.target_url, j.target_kind, j.creator_name, j.options_json
+                       FROM capture_job_items i
+                       JOIN capture_jobs j ON j.job_id=i.job_id
+                       WHERE j.domain=? AND j.status NOT IN (""" + marks + """)
+                       ORDER BY i.id DESC""",
+                    (clean_domain, *ACTIVE_JOB_STATUSES),
+                )
+            ]
+            latest_by_uid = {}
+            for row in rows:
+                uid = row["work_uid"]
+                if uid not in latest_by_uid:
+                    latest_by_uid[uid] = row
+            groups = {}
+            for uid, row in latest_by_uid.items():
+                if uid in active_uids or uid in done_uids:
+                    continue
+                hit = (row["status"] == "failed_retryable") or (
+                    bool(include_upcoming) and row.get("error_code") == "YT_PREMIERE_UPCOMING"
+                )
+                if not hit:
+                    continue
+                gkey = (row["platform"], row["creator_slug"])
+                groups.setdefault(gkey, []).append(row)
+            if not groups:
+                raise JobConflictError("NO_RETRYABLE_ITEMS")
+            created_jobs = []
+            for (plat, slug), items in groups.items():
+                sample = items[0]
+                child = self.db.create_job_in_tx(
+                    con,
+                    domain=clean_domain,
+                    platform=plat,
+                    creator_slug=slug,
+                    creator_name=sample.get("creator_name", ""),
+                    target_url=sample.get("target_url", ""),
+                    options_json=sample.get("options_json", "{}"),
+                    parent_job_id=sample["job_id"],
+                    job_kind="retry_failed_pool",
+                    target_kind="retry_batch",
+                    discovery_complete=1,
+                    cursor_json="{}",
+                )
+                page_rows = [
+                    {k: r[k] for k in ("platform", "domain", "creator_slug", "harvest_scope",
+                        "item_id", "work_uid", "work_type", "title", "canonical_url", "metadata_json",
+                        "needs_url_refresh", "urls_fetched_at")}
+                    for r in items
+                ]
+                self.db.insert_discovery_page_in_tx(con, child["job_id"], child["execution_gen"], page_rows)
+                created_jobs.append(self.db.get_job_in_tx(con, child["job_id"]))
+            return created_jobs
+
+    def submit_job(self, job_id, processor=None, *, fetch_page=None, on_complete=None, cancel_event=None):
+        """Enqueue a job onto the single-slot FIFO worker (at most 1 consuming job at a time)."""
+        job = self.db.get_job(job_id)
+        if not job:
+            raise KeyError(job_id)
+        kind = job["job_kind"] if job["job_kind"] in ("single_capture", "redownload_media") else "capture_job"
+        reservation = "dispatch:" + job_id
+        ev = threading.Event()
+        done_ev = threading.Event()
+        if cancel_event is not None and cancel_event.is_set():
+            self.cancel(job_id)
+            self._last_results[job_id] = self.db.get_job(job_id)
+            done_ev.set()
+            return done_ev
+        if not self.registry.try_register(reservation, kind, job["domain"], ev, stage="queued"):
+            self.cancel(job_id)
+            raise JobConflictError("SHUTTING_DOWN")
+        item = {
+            "job_id": job_id,
+            "job_gen": job["execution_gen"],
+            "processor": processor,
+            "fetch_page": fetch_page,
+            "on_complete": on_complete,
+            "ext_cancel": cancel_event,
+            "res_event": ev,
+            "reservation": reservation,
+            "done_ev": done_ev,
+        }
+        with self._queue_lock:
+            self._pending_queue.append(item)
+            self._queued_handles[job_id] = item
+            if self._slot_worker is None or not self._slot_worker.is_alive():
+                t = threading.Thread(target=self._slot_worker_loop, name="yb-capture-slot-worker", daemon=False)
+                self._slot_worker = t
+                t.start()
+        return done_ev
+
+    def get_last_result(self, job_id):
+        with self._queue_lock:
+            return self._last_results.get(job_id), self._last_errors.get(job_id)
+
+    def _slot_worker_loop(self):
+        while True:
+            with self._queue_lock:
+                if not self._pending_queue:
+                    self._slot_worker = None
+                    return
+                entry = self._pending_queue.popleft()
+                self._queued_handles.pop(entry["job_id"], None)
+            jid = entry["job_id"]
+            res_ev = entry["res_event"]
+            ext_cancel = entry["ext_cancel"]
+            result = None
+            err = None
+            try:
+                if res_ev.is_set() or (ext_cancel is not None and ext_cancel.is_set()):
+                    result = self.cancel(jid)
+                else:
+                    cur = self.db.get_job(jid)
+                    if cur and cur["status"] in ("queued", "discovering", "running"):
+                        result = self.run_job(jid, processor=entry["processor"], fetch_page=entry["fetch_page"])
+                    else:
+                        result = cur
+            except BaseException as exc:
+                err = exc
+            finally:
+                with self._queue_lock:
+                    self._last_results[jid] = result
+                    if err is not None:
+                        self._last_errors[jid] = err
+                    else:
+                        self._last_errors.pop(jid, None)
+                    if len(self._last_results) > 256:
+                        oldest = next(iter(self._last_results))
+                        self._last_results.pop(oldest, None)
+                        self._last_errors.pop(oldest, None)
+                try:
+                    if entry["on_complete"] is not None:
+                        entry["on_complete"](jid, result, err)
+                finally:
+                    self.registry.unregister(entry["reservation"])
+                    entry["done_ev"].set()
+
     def insert_discovery_page(self, token, works, cursor, *, complete=False, stop_reason="", rejected_count=0):
         rows = [item_fields(w) for w in works]
         for row in rows:
@@ -376,12 +565,24 @@ class CaptureJobEngine:
                 hit |= key in known
                 ids.append(work.item_id)
                 old = self.db.get_by_uid(key) if key in known else None
-                stop = tracker.observe(work, already_completed=bool(old and old["status"] == "completed"))
+                already_done = bool(old and old["status"] == "completed")
+                # P2-05: Never exceed max_items during resume head probe; separate anchor scan from enqueue quota.
+                at_cap_before = (
+                    tracker.max_items is not None
+                    and tracker.new_eligible_count >= tracker.max_items
+                    and not already_done
+                )
+                if at_cap_before:
+                    tracker.stopped_early = True
+                    tracker.stop_reason = "max_items"
+                    break
+                stop = tracker.observe(work, already_completed=already_done)
                 if work.item_id in tracker.eligible_ids:
                     rows.append(work)
-                if stop and not probe:
+                if stop and (not probe or tracker.stop_reason == "max_items"):
                     break
-            done = page.discovery_complete or (tracker.stopped_early and not probe)
+            max_items_hit = tracker.stopped_early and tracker.stop_reason == "max_items"
+            done = page.discovery_complete or max_items_hit or (tracker.stopped_early and not probe)
             reason = tracker.stop_reason or page.stop_reason
             if not probe or done:
                 cursor.update(next_page_index=index + 1, boundary_anchor_ids=ids[-5:])
@@ -390,7 +591,7 @@ class CaptureJobEngine:
                                        rejected_count=len(ids) - len(rows) + page.extra.get("rejected_count", 0))
             if not done and not ids and not reason.startswith("incomplete_"):
                 raise RuntimeError("发现页没有进展")
-            if probe and not done and tracker.stopped_early:
+            if probe and not done and tracker.stopped_early and tracker.stop_reason != "max_items":
                 tracker.stopped_early = False
                 tracker.stop_reason = tracker.stop_message = ""
                 tracker.consecutive_done = tracker.consecutive_too_old = 0
@@ -427,7 +628,7 @@ class CaptureJobEngine:
                 return
             index += 1
 
-    def _existing(self, row):
+    def _existing(self, row, *, require_domain_dir=True):
         from ..library.reader import validate_markdown_identity
 
         if self.library is None:
@@ -437,7 +638,11 @@ class CaptureJobEngine:
                 raise ValueError("WORK_UID_MISMATCH")
         domain = self.library / row["domain"]
         assert_no_reparse_point(domain, self.library)
-        if not domain.is_dir() or domain.parent != self.library:
+        if not domain.is_dir():
+            if require_domain_dir:
+                raise ValueError("DOMAIN_MISSING")
+            return False
+        if domain.parent != self.library:
             raise ValueError("DOMAIN_MISSING")
         uid = row["work_uid"]
         if uid_of(row) != uid:
@@ -488,8 +693,11 @@ class CaptureJobEngine:
             return bool(stop)
 
     def _consume(self, token, job, processor):
-        force = (json.loads(job["options_json"]).get("force_full_rescan") or
+        opts = json.loads(job["options_json"])
+        force = (opts.get("force_full_rescan") or
                  job["job_kind"] in ("redownload_media", "retry_failed_pool"))
+        require_domain_dir = not (job["job_kind"] == "redownload_media" and not opts.get("reextract_visual_demo"))
+        sync_legacy_single = bool(opts.get("sync_legacy_caller")) and job["job_kind"] in ("single_capture", "redownload_media")
         while True:
             token.check()
             with self.db.transaction() as con:
@@ -503,12 +711,13 @@ class CaptureJobEngine:
                     continue
                 row = _item(self.db, con, token, row, "running", started_at=_now())
             uid = row["work_uid"]
-            for attempt in range(min(3, row["max_attempts"])):
+            max_tries = 1 if sync_legacy_single else min(3, row["max_attempts"])
+            for attempt in range(max_tries):
                 token.check()
                 row = self.db.update_item(token.job_id, token.execution_gen, uid,
                                           attempt_count=row["attempt_count"] + 1)
                 try:
-                    if self._existing(row) and not force:
+                    if self._existing(row, require_domain_dir=require_domain_dir) and not force:
                         with self.db.transaction() as con:
                             token.check()
                             _item(self.db, con, token, row, "skipped_existing")
@@ -520,9 +729,11 @@ class CaptureJobEngine:
                         token.check()
                         artifacts = output.pop("artifacts", None)
                         jid = output.pop("journal_id", None)
-                        output.setdefault("work", metadata(row))
+                        if output.get("media_archive_update") is None:
+                            output.setdefault("work", metadata(row))
                         output["execution_gen"] = token.execution_gen
-                        self._existing(row)
+                        self._existing(row, require_domain_dir=require_domain_dir)
+                        self.registry.update_stage(token.job_id, "publishing")
                         if artifacts:
                             self.publish_artifacts_with_journal(artifacts, output, journal_id=jid,
                                 job_id=token.job_id, execution_gen=token.execution_gen, work_uid=uid,
@@ -546,7 +757,7 @@ class CaptureJobEngine:
                             (token.job_id, uid)).fetchone():
                             raise
                     result = classify_error(exc, row["platform"])
-                    if result.error_class == ErrorClass.TRANSIENT_RETRYABLE and attempt + 1 < min(3, row["max_attempts"]):
+                    if result.error_class == ErrorClass.TRANSIENT_RETRYABLE and attempt + 1 < max_tries:
                         token.cancel_event.wait(self.backoff[attempt])
                         continue
                     if self._fail(token, row, exc, result):
@@ -575,61 +786,351 @@ class CaptureJobEngine:
         args = dict(domain=job["domain"], creator_slug=job["creator_slug"])
         opts = json.loads(job["options_json"])
         if job["target_kind"] == "single":
+            parsed = adapter.parse_target(url)
             event_key = "stop_event" if hasattr(adapter, "download_images") else "cancel_event"
             work = adapter.resolve_single(url, **args, **{event_key: token.cancel_event})
             if not work.item_id or work.platform != job["platform"]:
                 raise ValueError("WORK_UID_MISMATCH")
+            if opts.get("sync_legacy_caller") and parsed.item_id and str(work.item_id).strip() != str(parsed.item_id).strip():
+                raise ValueError(f"IDENTITY_CONFLICT: 解析作品 ID 与链接不一致（expected={parsed.item_id}, resolved={work.item_id}）")
             work.harvest_scope = "single"
             return DiscoveryResult([work])
-        if hasattr(adapter, "discover_page"):
+        has_own_discover_page = hasattr(adapter, "discover_page") and not (
+            type(adapter).__dict__.get("discover_works") is not None
+            and type(adapter).__dict__.get("discover_page") is None
+        )
+        if has_own_discover_page:
             return adapter.discover_page(url, **args, page_index=index, page_size=opts.get("page_size", 50),
                                          cancel_event=token.cancel_event)
+        tracker_kw = {k: opts[k] for k in ("threshold", "force_full_rescan", "since_date", "max_items") if k in opts}
+        if not tracker_kw:
+            tracker_kw["force_full_rescan"] = True
+        with self.db.transaction() as con:
+            done_ids = {r[0] for r in con.execute(
+                "SELECT item_id FROM works WHERE domain=? AND status='completed'", (job["domain"],)
+            )}
         # 无独立分页能力的平台从头复扫，由数据库去重。
-        return adapter.discover_works(url, **args, tracker=IncrementalStopTracker(force_full_rescan=True),
-                                      is_completed_fn=lambda _: False, stop_event=token.cancel_event)
+        disc = adapter.discover_works(
+            url, **args, tracker=IncrementalStopTracker(**tracker_kw),
+            is_completed_fn=lambda iid: iid in done_ids, stop_event=token.cancel_event,
+        )
+        if opts.get("sync_legacy_caller") and getattr(disc, "works", None):
+            for w in disc.works:
+                w.domain = job["domain"]
+                w.creator_slug = job["creator_slug"]
+        return disc
 
-    def _process_adapter(self, row, token, job, stack):
-        from ..adapters.base import VerificationRequiredError, _normalize_subtitle_fetch_result
+    def _effective_options(self, job):
+        opts = dict(json.loads(job.get("options_json") or "{}"))
+        if self.config_store is not None:
+            cfg = self.config_store.get_internal()
+            compute = cfg.get("compute") or {}
+            network = cfg.get("network") or {}
+            server_cfg = cfg.get("server") or {}
+            opts.setdefault("whisper_model", str(compute.get("whisper_model") or "large-v3-turbo"))
+            opts.setdefault("device_mode", str(compute.get("device_mode") or "auto"))
+            opts.setdefault("asr_language", str(compute.get("asr_language") or "auto"))
+            opts.setdefault("output_language", str(compute.get("output_language") or "zh-CN"))
+            opts.setdefault("model_mirror", str(network.get("model_mirror") or "hf-mirror"))
+            opts.setdefault("youtube_proxy", str(network.get("youtube_proxy") or ""))
+            opts.setdefault("min_free_disk_gb", float(server_cfg.get("min_free_disk_gb") or 2.0))
+        return opts
+
+    def _effective_archive_dir(self, opts):
+        if opts.get("media_archive_dir"):
+            return Path(opts["media_archive_dir"])
+        if self.config_store is not None:
+            return self.config_store.get_media_archive_dir()
+        return self.paths.media_archive_dir
+
+    def _effective_model_cache_dir(self, opts):
+        if opts.get("model_cache_dir"):
+            return Path(opts["model_cache_dir"])
+        if self.config_store is not None:
+            return self.config_store.get_model_cache_dir()
+        return self.paths.model_cache_dir
+
+    def _validate_media_integrity(self, target_path, *, event=None):
+        from ..media.ffmpeg_tools import MediaDecodeError, probe_media_info
+
+        p = Path(target_path)
+        if not p.is_file() or p.stat().st_size == 0:
+            raise MediaDecodeError("MEDIA_CORRUPT: 下载媒体文件为空或写入失败。")
+        ext = p.suffix.lower()
+        if ext in (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv"):
+            info = probe_media_info(p, app_dir=self.paths.app_dir, proc_manager=self.proc_manager, cancel_event=event)
+            if "video" not in info.streams or info.width <= 0 or info.height <= 0:
+                raise MediaDecodeError(f"MEDIA_CORRUPT: 文件缺少有效视频流（streams={sorted(info.streams)}），拒绝覆盖旧归档。")
+        elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+            from PIL import Image
+
+            try:
+                with Image.open(p) as im:
+                    im.verify()
+                with Image.open(p) as im2:
+                    im2.load()
+                    if im2.size[0] <= 0 or im2.size[1] <= 0:
+                        raise ValueError("图片尺寸非法")
+            except Exception as exc:
+                raise MediaDecodeError(f"MEDIA_CORRUPT: 图片校验失败（可能已截断损坏）：{exc}") from exc
+        else:
+            raise MediaDecodeError(f"MEDIA_CORRUPT: 不支持的归档媒体扩展名：{ext}")
+
+    def _process_redownload_adapter(self, row, token, job, opts, stack):
+        from ..adapters.base import VerificationRequiredError
+        from ..adapters.youtube.adapter import _call_compatible
         from ..library.reader import write_raw_markdown_and_index
         from ..media.router import process_work_four_tracks
 
+        import shutil
+
+        proc_fn = self.media_processor or process_work_four_tracks
+        existing = self.db.get_by_uid(row["work_uid"])
+        if (
+            existing is None
+            or str(existing.get("domain") or "") != str(row["domain"])
+            or str(existing.get("item_id") or "") != str(row["item_id"])
+            or str(existing.get("harvest_scope") or "") != str(row["harvest_scope"])
+        ):
+            raise ValueError("IDENTITY_MISMATCH")
+
+        adapter = self.adapters[row["platform"]]
+        event = token.cancel_event
+        reextract = bool(opts.get("reextract_visual_demo"))
+        canonical_url = str(existing["canonical_url"])
+        domain = str(existing["domain"])
+        creator_slug = str(existing["creator_slug"])
+        item_id = str(existing["item_id"])
+        platform = str(existing["platform"])
+
+        self.registry.update_stage(token.job_id, "resolving")
+        if platform == "douyin":
+            resolved = adapter.resolve_single(
+                canonical_url, domain=domain, creator_slug=creator_slug, stop_event=event
+            )
+        else:
+            resolved = _call_compatible(
+                adapter.resolve_single, canonical_url, domain=domain, creator_slug=creator_slug, cancel_event=event
+            )
+        if resolved.platform and str(resolved.platform).strip() != platform:
+            raise ValueError(f"IDENTITY_MISMATCH: platform db={platform} resolved={resolved.platform}")
+        if resolved.item_id and str(resolved.item_id).strip() != item_id:
+            raise ValueError(f"IDENTITY_MISMATCH: item_id db={item_id} resolved={resolved.item_id}")
+
+        jid = uuid4().hex
+        archive = self._effective_archive_dir(opts)
+        archive.mkdir(parents=True, exist_ok=True)
+        # Same-volume staging directory matching media_archive anchor (P1-08)
+        media_stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=archive, prefix=f".staging.{jid}.")))
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=self.paths.tmp_dir, prefix="redl_")))
+
+        self.registry.update_stage(token.job_id, "downloading")
+        staged_images = []
+        video_file = None
+        if resolved.work_type == "image" and resolved.image_urls and platform == "douyin":
+            staged_images = adapter.download_images(resolved, tmp, stop_event=event)
+        elif resolved.video_url and Path(resolved.video_url).is_file():
+            src_p = Path(resolved.video_url)
+            dst_p = tmp / f"{item_id}{src_p.suffix or '.mp4'}"
+            shutil.copy2(src_p, dst_p)
+            video_file = dst_p
+        elif platform == "youtube" and resolved.video_url.startswith(("http://", "https://")):
+            video_file = _call_compatible(
+                adapter.download_media, canonical_url, tmp, item_id=item_id, cancel_event=event
+            )
+        elif platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
+            video_file = adapter.download_media(resolved, tmp, stop_event=event)
+        else:
+            raise ValueError("MEDIA_UNAVAILABLE: 未获取到可归档的真实原视频/原图文件。")
+
+        token.check()
+        if staged_images:
+            for img_p in staged_images:
+                self._validate_media_integrity(img_p, event=event)
+        else:
+            self._validate_media_integrity(video_file, event=event)
+
+        arch_sub = Path(platform) / domain / str(existing["harvest_scope"]) / item_id
+        if not reextract:
+            # Metadata-preserving fast path: ONLY update media archive path, retained flag & delivery_mode (P1-09)
+            staged_arch_dir = media_stage / arch_sub
+            staged_arch_dir.mkdir(parents=True, exist_ok=True)
+            target_arch_dir = archive / arch_sub
+            if staged_images:
+                for idx, img_p in enumerate(staged_images, start=1):
+                    shutil.copy2(img_p, staged_arch_dir / f"img_{idx:02d}{img_p.suffix.lower() or '.jpg'}")
+                rel_arch = (arch_sub / f"img_01{staged_images[0].suffix.lower() or '.jpg'}").as_posix()
+                media_artifact = {"kind": "media_archive", "staged_path": staged_arch_dir, "target_path": target_arch_dir}
+            else:
+                fname = f"{item_id}{video_file.suffix.lower() or '.mp4'}"
+                staged_file = staged_arch_dir / fname
+                shutil.copy2(video_file, staged_file)
+                rel_arch = (arch_sub / fname).as_posix()
+                media_artifact = {"kind": "media_archive", "staged_path": staged_file, "target_path": target_arch_dir / fname}
+            return {
+                "media_archive_update": {
+                    "media_archive_rel_path": rel_arch,
+                    "media_retained": True,
+                    "delivery_mode": "media_retained",
+                },
+                "artifacts": [media_artifact],
+                "journal_id": jid,
+            }
+
+        # Re-extract visual_demo while preserving ALL existing non-empty metadata fields from works row (P1-09)
+        work = metadata(existing)
+        if not work.title and resolved.title:
+            work.title = resolved.title
+        if not work.publish_ts and resolved.publish_ts:
+            work.publish_ts = resolved.publish_ts
+        if (not work.publish_date or work.publish_date == "00000000") and resolved.publish_date:
+            work.publish_date = resolved.publish_date
+        if not work.source_creator and resolved.source_creator:
+            work.source_creator = resolved.source_creator
+        if not work.duration_sec and resolved.duration_sec:
+            work.duration_sec = resolved.duration_sec
+        if resolved.subtitles and not work.subtitles:
+            work.subtitles = resolved.subtitles
+        if resolved.chapters and not work.chapters:
+            work.chapters = resolved.chapters
+        domain_dir = self.library / work.domain
+        assert_no_reparse_point(domain_dir, self.library)
+        domain_dir.mkdir(parents=True, exist_ok=True)
+        base = domain_dir / ("_singles" if work.harvest_scope == "single" else work.creator_slug)
+        lib_stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=domain_dir, prefix=f".staged.{jid}.")))
+        self.registry.update_stage(token.job_id, "transcribing")
+        result = proc_fn(
+            work,
+            raw_dir=base / "raw",
+            keyframes_dir=base / "keyframes" / work.item_id,
+            images_dir=base / "images" / work.item_id,
+            media_archive_dir=archive,
+            tmp_dir=tmp,
+            staged_dir=lib_stage,
+            media_staged_dir=media_stage,
+            video_path=video_file,
+            image_paths=staged_images or None,
+            cancel_event=event,
+            visual_demo=True,
+            retain_raw_media=True,
+            app_dir=self.paths.app_dir,
+            model_cache_dir=self._effective_model_cache_dir(opts),
+            proc_manager=self.proc_manager,
+            **{k: opts[k] for k in ("min_free_disk_gb", "asr_language", "whisper_model", "device_mode",
+                                    "model_mirror", "max_keyframes", "sample_fps") if k in opts},
+        )
+        fields = dict(
+            content_type=result.content_type, subtitle_source=result.subtitle_source,
+            vad_speech_ratio=result.vad_speech_ratio, transcript_chars=result.transcript_chars,
+            ocr_chars=result.ocr_chars, keyframe_count=len(result.keyframes),
+            media_retained=bool(result.media_archived_path),
+        )
+        entries = write_raw_markdown_and_index(
+            corpus_library_dir=self.library, work=work, markdown_body=result.markdown_body,
+            staged_dir=lib_stage, journal_id=jid, **fields
+        )
+        delivery_mode = getattr(result, "delivery_mode", "") or (
+            "media_retained" if result.media_archived_path else "visual_frames_only"
+        )
+        artifacts = list(getattr(result, "artifacts", []) or [])
+        fields.update(
+            output_md_path=Path(entries[0]["target_path"]).relative_to(self.library).as_posix(),
+            delivery_mode=delivery_mode, ocr_status=getattr(result, "ocr_status", "not_needed"),
+            attempt_count=row["attempt_count"], last_attempt_at=_now(),
+        )
+        for entry in artifacts:
+            if entry["kind"] == "media_archive":
+                fields["media_archive_rel_path"] = Path(entry["target_path"]).relative_to(archive).as_posix()
+        return dict(work=work, work_fields=fields, artifacts=entries + artifacts, journal_id=jid)
+
+    def _process_adapter(self, row, token, job, stack):
+        from ..adapters.base import VerificationRequiredError, _normalize_subtitle_fetch_result
+        from ..adapters.youtube.adapter import _call_compatible
+        from ..library.reader import write_raw_markdown_and_index
+        from ..media.router import process_work_four_tracks
+
+        proc_fn = self.media_processor or process_work_four_tracks
+        opts = self._effective_options(job)
+        if job["job_kind"] == "redownload_media":
+            return self._process_redownload_adapter(row, token, job, opts, stack)
+
         adapter = self.adapters[row["platform"]]
         work = metadata(row)
-        opts = json.loads(job["options_json"])
-        retain = job["job_kind"] == "redownload_media" or bool(opts.get("retain_raw_media"))
+        retain = bool(opts.get("retain_raw_media"))
         visual = bool(opts.get("visual_demo"))
-        base = self.library / work.domain / ("_singles" if work.harvest_scope == "single" else work.creator_slug)
+        if opts.get("user_note") and not work.user_note:
+            work.user_note = str(opts["user_note"])
+        if opts.get("perspective"):
+            work.single_perspective = str(opts["perspective"])
+        domain_dir = self.library / work.domain
+        assert_no_reparse_point(domain_dir, self.library)
+        domain_dir.mkdir(parents=True, exist_ok=True)
+        base = domain_dir / ("_singles" if work.harvest_scope == "single" else work.creator_slug)
         jid = uuid4().hex
+        archive = self._effective_archive_dir(opts)
+        archive.mkdir(parents=True, exist_ok=True)
+        # Same-volume staging directories per target anchor (P1-08)
         stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
-            dir=self.library / work.domain, prefix=f".staged.{jid}.")))
+            dir=domain_dir, prefix=f".staged.{jid}.")))
+        media_stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            dir=archive, prefix=f".staging.{jid}.")))
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.paths.tmp_dir, prefix="harvest_")))
         event = token.cancel_event
         video, images = None, []
-        if hasattr(adapter, "fetch_subtitles_via_ytdlp"):
+        local_media_raw = str(opts.get("local_media_path") or "").strip()
+        self.registry.update_stage(token.job_id, "downloading")
+        if local_media_raw and Path(local_media_raw).is_file():
+            video = Path(local_media_raw)
+        elif hasattr(adapter, "fetch_subtitles_via_ytdlp"):
             if not work.subtitles and not retain:
-                from ..adapters.youtube.adapter import _call_compatible
                 result = _normalize_subtitle_fetch_result(_call_compatible(
                     adapter.fetch_subtitles_via_ytdlp, work.canonical_url, tmp, cancel_event=event))
                 if result.status == "auth_required":
                     raise VerificationRequiredError(result.error_code)
                 if result.status not in ("ok", "no_tracks"):
-                    raise RuntimeError(result.error_code)
-                work.subtitles = result.segments
+                    if opts.get("sync_legacy_caller"):
+                        import logging as _logging
+                        _logging.warning("同步兼容模式字幕直通回退下载 item=%s code=%s", work.item_id, result.error_code)
+                        work.subtitles = []
+                    else:
+                        raise RuntimeError(result.error_code)
+                else:
+                    work.subtitles = result.segments
             if not work.subtitles or retain or visual:
-                video = adapter.download_media(work.canonical_url, tmp, item_id=work.item_id, cancel_event=event)
+                video = _call_compatible(
+                    adapter.download_media, work.canonical_url, tmp, item_id=work.item_id, cancel_event=event
+                )
         else:
-            fresh = dict(cancel_event=event, urls_fetched_at=row["urls_fetched_at"],
-                         needs_url_refresh=row["needs_url_refresh"] or not (work.video_url or work.video_urls or work.image_urls))
-            if work.work_type == "image":
-                images = adapter.download_images(work, tmp, **fresh)
+            if opts.get("sync_legacy_caller"):
+                legacy_kw = dict(stop_event=event, needs_url_refresh=bool(row["needs_url_refresh"]))
+                if work.work_type == "image":
+                    if not work.image_urls and not row["needs_url_refresh"]:
+                        raise ValueError(f"MEDIA_UNAVAILABLE: 作品 {work.item_id} 缺少可下载直链。")
+                    images = adapter.download_images(work, tmp, **legacy_kw)
+                else:
+                    if not (work.video_url or work.video_urls) and not row["needs_url_refresh"]:
+                        raise ValueError(f"MEDIA_UNAVAILABLE: 作品 {work.item_id} 缺少可下载直链。")
+                    video = adapter.download_media(work, tmp, prefer_clear_720p=visual, **legacy_kw)
             else:
-                video = adapter.download_media(work, tmp, prefer_clear_720p=visual, **fresh)
+                fresh = dict(cancel_event=event, urls_fetched_at=row["urls_fetched_at"],
+                             needs_url_refresh=row["needs_url_refresh"] or not (work.video_url or work.video_urls or work.image_urls))
+                if work.work_type == "image":
+                    images = adapter.download_images(work, tmp, **fresh)
+                else:
+                    video = adapter.download_media(work, tmp, prefer_clear_720p=visual, **fresh)
+        if not video and not images and not work.subtitles:
+            raise ValueError(f"MEDIA_UNAVAILABLE: 作品 {work.item_id} 未获取到可用媒体。")
         token.check()
-        archive = self.paths.media_archive_dir
-        result = process_work_four_tracks(work, raw_dir=base / "raw", keyframes_dir=base / "keyframes" / work.item_id,
+        self.registry.update_stage(token.job_id, "transcribing")
+        result = proc_fn(work, raw_dir=base / "raw", keyframes_dir=base / "keyframes" / work.item_id,
             images_dir=base / "images" / work.item_id, media_archive_dir=archive, tmp_dir=tmp, staged_dir=stage,
+            media_staged_dir=media_stage,
             video_path=video, image_paths=images, cancel_event=event, visual_demo=visual, retain_raw_media=retain,
-            app_dir=self.paths.app_dir, model_cache_dir=self.paths.model_cache_dir,
+            app_dir=self.paths.app_dir, model_cache_dir=self._effective_model_cache_dir(opts),
+            proc_manager=self.proc_manager,
             **{k: opts[k] for k in ("min_free_disk_gb", "asr_language", "whisper_model", "device_mode",
                                     "model_mirror", "max_keyframes", "sample_fps") if k in opts})
         fields = dict(content_type=result.content_type, subtitle_source=result.subtitle_source,
@@ -638,15 +1139,24 @@ class CaptureJobEngine:
                       media_retained=bool(result.media_archived_path))
         entries = write_raw_markdown_and_index(corpus_library_dir=self.library, work=work,
             markdown_body=result.markdown_body, staged_dir=stage, journal_id=jid, **fields)
+        delivery_mode = getattr(result, "delivery_mode", "") or (
+            "media_retained" if result.media_archived_path else
+            "subtitle_direct" if result.subtitle_source == "subtitle_direct" else "whisper_text_only"
+        )
+        artifacts = list(getattr(result, "artifacts", []) or [])
         fields.update(output_md_path=Path(entries[0]["target_path"]).relative_to(self.library).as_posix(),
-                      delivery_mode=result.delivery_mode, ocr_status=result.ocr_status,
+                      delivery_mode=delivery_mode, ocr_status=getattr(result, "ocr_status", "not_needed"),
                       attempt_count=row["attempt_count"], last_attempt_at=_now())
-        for entry in result.artifacts:
+        for entry in artifacts:
             if entry["kind"] == "media_archive":
-                fields["media_archive_rel_path"] = entry["target_path"].relative_to(archive).as_posix()
-        return dict(work=work, work_fields=fields, artifacts=entries + result.artifacts, journal_id=jid)
+                fields["media_archive_rel_path"] = Path(entry["target_path"]).relative_to(archive).as_posix()
+        return dict(work=work, work_fields=fields, artifacts=entries + artifacts, journal_id=jid)
 
     def run_job(self, job_id, processor=None, *, fetch_page=None):
+        with self._slot_lock:
+            return self._run_job_locked(job_id, processor=processor, fetch_page=fetch_page)
+
+    def _run_job_locked(self, job_id, processor=None, *, fetch_page=None):
         db = self.db
         with self._lock:
             job = db.get_job(job_id)
@@ -654,7 +1164,8 @@ class CaptureJobEngine:
                 raise JobConflictError(job["status"])
             token = JobRunToken(job_id, job["execution_gen"])
             kind = job["job_kind"] if job["job_kind"] in ("single_capture", "redownload_media") else "capture_job"
-            if not self.registry.try_register(job_id, kind, job["domain"], token.cancel_event, threading.current_thread(), token=token):
+            init_stage = "running" if job["discovery_complete"] else "discovering"
+            if not self.registry.try_register(job_id, kind, job["domain"], token.cancel_event, threading.current_thread(), token=token, stage=init_stage):
                 raise JobConflictError("ACTIVE_JOB_CONFLICT")
             self._tokens[job_id] = token
         try:

@@ -1,9 +1,9 @@
-# PROJECT_STATE · YB-Distill (`v1.0.2` 发布基线 / `v1.1.0` Stage 3A 已完)
+# PROJECT_STATE · YB-Distill (`v1.0.2` 发布基线 / `v1.1.0` Stage 5 Round 2 收口完成)
 
 - **项目名称**：`YB-Distill`（元宝视频知识蒸馏工坊）
 - **出品方**：`D² Lab` (`328608614+D2-Lab7@users.noreply.github.com`)
 - **发布基线**：`v1.0.2`（`main` 分支 `598fa15`，公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release 已发布）
-- **当前开发分支**：`feat/v1.1.0`（本地隔离分支，基于 `v1.0.2` / `598fa15`；**发布冻结：尚未推送远端、尚未打包、尚未操作 Release**）
+- **当前开发分支**：`feat/v1.1.0`（本地隔离分支，基于 `v1.0.2` / `598fa15`；**Stage 5 Round 2 源码与真机热测收口完成，便携 ZIP 保持发布冻结：尚未生成 `v1.1.0` `.zip`、尚未 `git push`、尚未操作 Release，待主理人亲手双击 `本地热测启动.bat` 验收独立桌面窗口后下达封包口令**）
 - **架构定稿文档**：`./docs/RFC_V110_DESKTOP_AND_ENGINE.md`（**`Rev 2.2 · APPROVED_FOR_BUILD`**，已固化全部 11 项终审裁定）
 - **正式便携包**：`dist/YB-Distill-v1.0.2-win64-portable.zip`
   - **体积**：`355.35 MB`（`372,616,497 bytes`）
@@ -152,3 +152,18 @@
 | `webview/lib/runtimes/win-arm64/native/WebView2Loader.dll` | `139,840` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `277e84cd9474ef6302ff3bc91706ccac9bc709cd226de4dbd7dad28571b2bc05` |
 | `webview/lib/runtimes/win-x64/native/WebView2Loader.dll` | `165,960` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `271b57e3ec03c436a15d80cafeb9fd1618a43793233d8b05c9446f8de0a51be4` |
 | `webview/lib/runtimes/win-x86/native/WebView2Loader.dll` | `116,312` | `Valid` | `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` | `7f362fd98cc243ad620f2d0a4a6c223df80f960c4e19a2d9972f4af7938565cf` |
+
+---
+
+## 6. `v1.1.0` Stage 5 Round 2 收口状态（源码已验证，便携 ZIP 发布冻结）
+
+- **双击 `本地热测启动.bat` 黑框闪退根治（三层闭环）**：
+  - 批处理层：`本地热测启动.bat`、`run_dev.bat`、`start_yb_distill.bat` 全部重写为纯 ASCII + 严格 `CRLF` + 无 UTF-8 BOM；通过 `CF_LAUNCH_NONCE` + `Start-Process -WindowStyle Hidden -PassThru` 解决 `.venv\Scripts\pythonw.exe` 跳板子进程 PID 失配与管道继承挂起；启动握手监控等待 `user_data\tmp\server_instance.json` 的 `window_ready == true`（最长 15s），失败或超时必打印退出码 + `desktop_boot.log` 末尾 40 行并 `pause`（`--no-pause` 可供自动化脚本跳过）。
+  - Python 无控制台安全层：`security.py` 新增轮转脱敏 `BootLogWriter`（`isatty() -> False`）、`configure_safe_stdio_and_boot_log`、`build_safe_uvicorn_log_config`，入口即接管 `sys.stdout`/`sys.stderr is None`；建窗前致命阻断（`ExitCode=10/11`、`DB_RECOVERY_REQUIRED`、未捕获异常）除写日志外统一弹出 Windows 原生中英双语零 Emoji `MessageBoxW`（支持 `CF_SUPPRESS_BOOT_DIALOG=1`）。
+  - 死锁文件清理：已清除历史残留死 PID `server_instance.json`，并实测 CP936 `cmd.exe /d /c "chcp 936 >nul & call 本地热测启动.bat --no-pause"` → `BAT_EXIT=0`、`window_ready=True` → `POST /api/desktop/shutdown` → `HTTP 200`、实例文件清理且进程完全退出。
+- **Codex Stage 5 Round 1 全量问题闭环（2 P0 + 10 P1 + 8 P2 + 4 P3）**：
+  - **P0-01 / P0-02**：C# `launcher.cs` 改用独立 `Local\YBDistill_Boot_<instance_id>` 与 Python 运行期 Mutex 彻底解耦，补齐真实 `csc.exe` 编译 E2E 测试；`db.py::verify_fts5_available()` 统一收敛 3 处 FTS5 探针 SQL 与 PowerShell 单引号调用。
+  - **P1-01 ~ P1-10**：桌面两阶段关窗唯一协调线程 + 4 项硬收敛门禁（`active_work_registry`、全局 `proc_manager` + 抖音验证浏览器 `stop_manual_verification() -> bool`、`uvicorn` 线程退出、autocommit `PRAGMA wal_checkpoint(TRUNCATE)` `busy==0`）与 `DRAIN_BLOCKED` 复核解锁；WebView2 初始化屏障 Fail-Closed（UDF 校验 + 默认处理器移除 + 同源 `NavigationCompleted` 后才置 `window_ready=True`）；批量采集 `max_items` 留空默认 `202`、非法值 `400`；`CaptureJobEngine` 单槽位 FIFO 串行调度并彻底删除 `web/app.py` 中 3 个 `_legacy_*_unused` 直写死函数（同步接口统一委派经 `publish_journal`）；分盘同锚点 `.staging/<journal_id>/` 多卷原子发布与崩溃回滚；执行配置快照继承与补下元数据保真（严禁覆盖既有非空标题/日期/备注/视角/状态）；`verify_portable_cleanroom.ps1` 拆分为桌面/无头双模式与真实 `user_version=1` C26 升级及持久化报告。
+  - **P2-01 ~ P2-08 & P3-01 ~ P3-04**：前端 `pollGeneration` + `AbortController` + 刷新续接；统一运行态派生、`202+job` 恢复兼容（异步 `202` / 旧同步兼容等待）与 `18s` 急停收敛；放弃挂起默认取消对应 `paused_auth` DB Job（支持 `hide_only=true` 仅抑制投影）；Job 明细服务端分页与专题级跨历史聚合补抓（精确匹配 `YT_PREMIERE_UPCOMING`）；续扫头部探头严格守住 `max_items`；`paths.py` 保留未 `resolve()` 原始路径逐级重解析点校验、`save_export_file` 提交前复核、`reveal_in_explorer` 缺失报错不建空目录；桥接超时 Fail-Loud 与实时屏幕/DPI 监听；`yt_dlp_shim.cs` IO 异常退出码与嵌套 Job Object 显式降级上报 `job_object_mode="degraded"`；3 个桥接 DLL 装配后 SHA-256 核验；`DRAIN_BLOCKED` 中文 `op_kind` 诊断摘要；刷新本文档状态头（P3-04）。
+- **旧测试适配例外登记**：除既有 `tests/test_unit_codex_merged_r3_regressions.py:408` 1 行锁包数（`49 -> 56`）外，全部 197 项旧回归测试文件严格 `0 diff`（`app/static/tokens.css` 严格 `0 diff`）。
+- **发布冻结与复审**：本轮暂不执行 `scripts/build_portable.ps1`（零 `v1.1.0` `.zip` 产物），不执行 `git push` 或 Release 操作；全量宿主机 `pytest -q` 实测 **`359 passed in 148.81s (0:02:28)`**（`0 failed, 0 errors`），静态/编码/Playwright Edge/真机 CP936 双击冷启动与优雅关闭全部 PASS；完整逐项修复报告见云盘交接箱 `stage5_r2_fix_report.md`，待 Codex Stage 5 Round 2 只读复审落盘至 `codex_v110_stage5_r2_audit.md`。

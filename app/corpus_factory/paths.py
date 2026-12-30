@@ -238,6 +238,17 @@ def resolve_configured_dir(raw_path: str, base_root: Path, fallback: Path) -> Pa
     return p.resolve()
 
 
+def resolve_configured_dir_raw(raw_path: str, base_root: Path, fallback: Path) -> Path:
+    """Return absolute path WITHOUT resolving symlinks/reparse points for layered validation."""
+    text = (raw_path or "").strip()
+    if not text:
+        return Path(fallback).absolute()
+    p = Path(text)
+    if not p.is_absolute():
+        return (Path(base_root) / p).absolute()
+    return p.absolute()
+
+
 class LegacyInstanceActiveError(RuntimeError):
     exit_code = 11
     code = "LEGACY_INSTANCE_ACTIVE"

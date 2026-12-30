@@ -653,7 +653,7 @@ def test_c16_selective_clear_and_new_generation(recovery_env):
         store.create_job(job_id=jid, job_kind="creator_harvest", target_kind="creator", status="paused_auth",
                          domain="d", platform="youtube", target_url="https://www.youtube.com/@test")
     client = TestClient(create_app(runtime_paths=runtime), base_url="http://localhost")
-    assert client.delete("/api/tasks/suspended?task_id=one").json()["cleared_count"] == 1
+    assert client.delete("/api/tasks/suspended?task_id=one&hide_only=true").json()["cleared_count"] == 1
     tasks = create_app(runtime_paths=runtime).state.suspended_store
     assert not tasks.load("one") and tasks.load("two")
     store.bump_execution_gen("one", 0)
@@ -664,6 +664,10 @@ def test_c16_selective_clear_and_new_generation(recovery_env):
     restarted = create_app(runtime_paths=runtime)
     assert len(restarted.state.suspended_store.list_all()) == len(store.list_jobs()) == 3
     assert SuspendedTaskStore(tasks.file_path).load("legacy")["job_id"]
+    # P2-03: Default discard (without hide_only) cancels matching paused_auth DB job
+    assert client.delete("/api/tasks/suspended?task_id=two").json()["cancelled_job_ids"] == ["two"]
+    assert store.get_job("two")["status"] == "cancelled"
+    assert store.get_job("one")["status"] == "paused_auth"
 
 
 def test_c20_live_generation_rejection_and_staged_cleanup(recovery_env):

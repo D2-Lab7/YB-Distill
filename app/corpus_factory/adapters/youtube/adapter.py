@@ -28,12 +28,16 @@ from corpus_factory.paths import resolve_binary
 from corpus_factory.proc_guard import ProcessTreeManager
 
 
-def _call_compatible(fn, *args, cancel_event=None):
+def _call_compatible(fn, *args, cancel_event=None, **kwargs):
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("YouTube 任务已取消")
-    if cancel_event and "cancel_event" in inspect.signature(fn).parameters:
-        return fn(*args, cancel_event=cancel_event)
-    return fn(*args)
+    params = inspect.signature(fn).parameters
+    accepts_cancel = "cancel_event" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if cancel_event and accepts_cancel:
+        return fn(*args, cancel_event=cancel_event, **kwargs)
+    return fn(*args, **kwargs)
 
 
 def _decode_ytdlp_stream(val: str | bytes | None) -> str:

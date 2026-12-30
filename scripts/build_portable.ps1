@@ -385,6 +385,14 @@ internal static class YtDlpShim
             // Full drain to EOF without 3s blind timeout (RFC C24-B)
             tOut.Join();
             tErr.Join();
+            try { outDst.Flush(); } catch { }
+            try { errDst.Flush(); } catch { }
+            int ioFailed = (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0) ? 1 : 0;
+            if (ioFailed != 0)
+            {
+                try { Console.Error.WriteLine("[yt-dlp shim] Stream forwarding I/O error occurred."); } catch { }
+                return proc.ExitCode != 0 ? proc.ExitCode : 74;
+            }
             return proc.ExitCode;
         }
     }
@@ -847,35 +855,43 @@ internal static class YBDistillLauncher
             }
         }
 
+        // P0-01: Short-lived boot serialization mutex ONLY.
+        // Runtime instance mutex Local\YBDistill_<instance_id> is owned exclusively by Python desktop.py.
         bool createdNew;
-        using (var mutex = new Mutex(true, "Local\\YBDistill_" + instanceId, out createdNew))
+        using (var bootMutex = new Mutex(true, "Local\\YBDistill_Boot_" + instanceId, out createdNew))
         {
             if (!createdNew)
             {
-                for (int i = 0; i < 40; i++)
+                for (int i = 0; i < 100; i++)
                 {
                     if (File.Exists(instanceFile))
                     {
-                        string rawInst = File.ReadAllText(instanceFile, Encoding.UTF8);
-                        string instUrl = JsonField(rawInst, "url");
-                        string instMode = JsonField(rawInst, "mode");
-                        int instPid = JsonIntField(rawInst, "pid");
-                        if (string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && TryActivateDesktop(instUrl, wakeKeyFile, instPid))
+                        try
                         {
-                            Log("唤醒启动中桌面实例：" + instUrl);
-                            return 0;
+                            string rawInst = File.ReadAllText(instanceFile, Encoding.UTF8);
+                            string instUrl = JsonField(rawInst, "url");
+                            string instMode = JsonField(rawInst, "mode");
+                            int instPid = JsonIntField(rawInst, "pid");
+                            bool winReady = JsonBoolField(rawInst, "window_ready");
+                            if (string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && winReady && TryActivateDesktop(instUrl, wakeKeyFile, instPid))
+                            {
+                                Log("唤醒启动中桌面实例：" + instUrl);
+                                return 0;
+                            }
+                            if (!string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && IsInstanceProcessAlive(instPid))
+                            {
+                                return 11;
+                            }
                         }
-                        if (!string.Equals(instMode, "desktop", StringComparison.OrdinalIgnoreCase) && IsInstanceProcessAlive(instPid))
-                        {
-                            return 11;
-                        }
+                        catch { }
                     }
                     Thread.Sleep(250);
                 }
                 return 11;
             }
 
-            string targetPy = File.Exists(pywExe) ? pywExe : pyConsoleExe;
+            string overridePy = Environment.GetEnvironmentVariable("CF_LAUNCHER_PYTHON");
+            string targetPy = !string.IsNullOrEmpty(overridePy) ? overridePy : (File.Exists(pywExe) ? pywExe : pyConsoleExe);
             if (!File.Exists(targetPy))
             {
                 string msg = "缺少内置运行时：" + targetPy;
@@ -884,7 +900,9 @@ internal static class YBDistillLauncher
                 return 3;
             }
 
-            string binDir = Path.Combine(baseDir, "app", "bin");
+            string appDir = Path.Combine(baseDir, "app");
+            string binDir = Path.Combine(appDir, "bin");
+            string launchNonce = Guid.NewGuid().ToString("N");
             var psi = new ProcessStartInfo
             {
                 FileName = targetPy,
@@ -895,8 +913,11 @@ internal static class YBDistillLauncher
             };
             psi.EnvironmentVariables["CF_REDIRECT_STDIO_TO_LOG"] = "1";
             psi.EnvironmentVariables["CF_USER_DATA_DIR"] = userDataDir;
+            psi.EnvironmentVariables["CF_LAUNCH_NONCE"] = launchNonce;
             psi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
             psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+            string prevPyPath = psi.EnvironmentVariables["PYTHONPATH"] ?? "";
+            psi.EnvironmentVariables["PYTHONPATH"] = string.IsNullOrEmpty(prevPyPath) ? appDir : (appDir + ";" + prevPyPath);
             psi.EnvironmentVariables["PATH"] = binDir + ";" + (psi.EnvironmentVariables["PATH"] ?? "");
 
             Log("正在拉起桌面主进程：" + targetPy + " -B -m corpus_factory.desktop (wv2=" + wv2Ver + ")");
@@ -928,15 +949,22 @@ internal static class YBDistillLauncher
                     }
                     if (File.Exists(instanceFile))
                     {
-                        string raw = File.ReadAllText(instanceFile, Encoding.UTF8);
-                        string readyUrl = JsonField(raw, "url");
-                        bool winReady = JsonBoolField(raw, "window_ready");
-                        string hv;
-                        if (winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
+                        try
                         {
-                            exitResult = 0;
-                            break;
+                            string raw = File.ReadAllText(instanceFile, Encoding.UTF8);
+                            int readyPid = JsonIntField(raw, "pid");
+                            string readyNonce = JsonField(raw, "launch_nonce");
+                            string readyUrl = JsonField(raw, "url");
+                            bool winReady = JsonBoolField(raw, "window_ready");
+                            string hv;
+                            bool matchProc = (string.Equals(readyNonce, launchNonce, StringComparison.OrdinalIgnoreCase) || readyPid == proc.Id);
+                            if (matchProc && winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
+                            {
+                                exitResult = 0;
+                                break;
+                            }
                         }
+                        catch { }
                     }
                     Thread.Sleep(200);
                 }
@@ -965,10 +993,13 @@ internal static class YBDistillLauncher
                         try
                         {
                             string raw = File.ReadAllText(instanceFile, Encoding.UTF8);
+                            int readyPid = JsonIntField(raw, "pid");
+                            string readyNonce = JsonField(raw, "launch_nonce");
                             string readyUrl = JsonField(raw, "url");
                             bool winReady = JsonBoolField(raw, "window_ready");
                             string hv;
-                            if (winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
+                            bool matchProc = (string.Equals(readyNonce, launchNonce, StringComparison.OrdinalIgnoreCase) || readyPid == proc.Id);
+                            if (matchProc && winReady && !string.IsNullOrEmpty(readyUrl) && CheckHealth(readyUrl, out hv))
                             {
                                 exitResult = 0;
                                 timer.Stop();
@@ -1042,10 +1073,30 @@ $BinFfmpeg = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffmpeg.exe") -L
 $BinFfprobe = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffprobe.exe") -Label "app/bin/ffprobe.exe" -ExpectedSha ([string]$BuildLock.ffprobe_sha256)
 $YtDlpVerStr = (& (Join-Path $BinOut "yt-dlp.exe") --version 2>&1 | Select-Object -First 1)
 
-# SQLite FTS5 compile-time availability probe on bundled Python (RFC slot 4)
-$Fts5Check = (& $BuiltPyExe -B -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(content)'); c.execute(\"INSERT INTO temp._fts5_probe VALUES ('yb distill')\"); print('FTS5_OK' if c.execute(\"SELECT count(*) FROM temp._fts5_probe WHERE temp._fts5_probe MATCH 'distill'\").fetchone()[0]==1 else 'FTS5_FAIL')" 2>&1 | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or $Fts5Check -ne "FTS5_OK") {
+# P0-02: Shared authoritative SQLite FTS5 availability probe (zero double-quote/asterisk PS escaping issues)
+$Fts5Check = (& $BuiltPyExe -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from corpus_factory.db import verify_fts5_available; sys.exit(0 if verify_fts5_available() else 1)' $AppOut 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
     throw "构建门禁失败：包内 Python SQLite FTS5 不可用（$Fts5Check）。"
+}
+
+# P3-01: Compute and verify actual assembled SHA-256 of all 3 desktop bridge DLLs before writing manifest
+$BridgeDllRel = [ordered]@{
+    "Python.Runtime.dll" = "Lib\site-packages\pythonnet\runtime\Python.Runtime.dll"
+    "ClrLoader.dll"      = "Lib\site-packages\clr_loader\ffi\dlls\amd64\ClrLoader.dll"
+    "WebView2Loader.dll" = "Lib\site-packages\webview\lib\runtimes\win-x64\native\WebView2Loader.dll"
+}
+$AssembledBridgeHashes = [ordered]@{}
+foreach ($kv in $BridgeDllRel.GetEnumerator()) {
+    $dllFull = Join-Path $PyOut $kv.Value
+    if (-not (Test-Path -LiteralPath $dllFull -PathType Leaf)) {
+        throw "构建门禁失败：缺少桌面桥接组件 $($kv.Key)：$dllFull"
+    }
+    $actualDllSha = (Get-FileHash -LiteralPath $dllFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expectedDllSha = [string]($BuildLock.desktop_bridge_sha256.$($kv.Key))
+    if ([string]::IsNullOrWhiteSpace($expectedDllSha) -or $actualDllSha -ne $expectedDllSha.ToLowerInvariant()) {
+        throw "构建门禁失败：桥接组件 $($kv.Key) SHA-256 不匹配！expected=$expectedDllSha actual=$actualDllSha"
+    }
+    $AssembledBridgeHashes[$kv.Key] = $actualDllSha
 }
 
 $ManifestObj = [ordered]@{
@@ -1053,7 +1104,7 @@ $ManifestObj = [ordered]@{
     lockfile_sha256 = $LockSha256
     python_version = $PyVerStr
     webview2_min_version = [string]$BuildLock.webview2_min_version
-    desktop_bridge_sha256 = $BuildLock.desktop_bridge_sha256
+    desktop_bridge_sha256 = $AssembledBridgeHashes
     fts5_enabled = $true
     package_count = $lockedMap.Count
     ffmpeg_version = [string]$BinFfmpeg.VersionLine

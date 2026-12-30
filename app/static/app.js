@@ -33,12 +33,19 @@
     _lastYtTest: null,
     isDesktop: false,
     desktopCaps: null,
+    desktopBridgeFailed: false,
     activeJobId: "",
     activeJob: null,
     activeJobItems: [],
     jobPollTimer: null,
+    jobPollGen: 0,
+    jobPollAbort: null,
+    jobPollFailCount: 0,
     jobDetailFilter: "all",
     jobDetailExpanded: false,
+    jobDetailPage: 1,
+    jobDetailLimit: 50,
+    jobDetailTotal: 0,
     itemStatusFilter: "all",
     interruptedJobs: [],
   };
@@ -173,28 +180,47 @@
 
   async function initDesktopBridge() {
     const hasWv = Boolean(window.pywebview || (window.chrome && window.chrome.webview));
-    if (!hasWv) return;
+    if (!hasWv) return true;
     if (!(window.pywebview && window.pywebview.api)) {
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 4000);
+        const timer = setTimeout(resolve, 6000);
         window.addEventListener("pywebviewready", () => {
           clearTimeout(timer);
           resolve();
         }, { once: true });
       });
     }
-    if (!(window.pywebview && window.pywebview.api)) return;
+    if (!(window.pywebview && window.pywebview.api)) {
+      state.desktopBridgeFailed = true;
+      showToast(t("desktop.bridge_init_failed"), true);
+      return false;
+    }
     try {
       const api = window.pywebview.api;
       const caps = await api.get_capabilities();
-      if (caps && caps.desktop) {
+      if (!caps || caps.ok === false) {
+        state.desktopBridgeFailed = true;
+        showToast(t("desktop.bridge_init_failed"), true);
+        return false;
+      }
+      if (caps.desktop) {
         state.isDesktop = true;
         state.desktopCaps = caps;
         const tok = await api.get_session_token();
-        if (tok) desktopSessionToken = String(tok);
+        if (!tok) {
+          state.desktopBridgeFailed = true;
+          showToast(t("desktop.bridge_init_failed"), true);
+          return false;
+        }
+        desktopSessionToken = String(tok);
         document.querySelectorAll(".desktop-only").forEach((el) => el.classList.remove("hidden"));
       }
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      state.desktopBridgeFailed = true;
+      showToast(t("desktop.bridge_init_failed"), true);
+      return false;
+    }
   }
 
   function showToastWithReveal(msg, allowlistId) {
@@ -254,6 +280,10 @@
 
   async function apiFetch(url, options = {}) {
     const opts = { ...options };
+    const method = String(opts.method || "GET").toUpperCase();
+    if (state.desktopBridgeFailed && method !== "GET" && method !== "HEAD") {
+      throw new Error(t("desktop.bridge_init_failed"));
+    }
     opts.headers = { ...(opts.headers || {}) };
     if (desktopSessionToken) {
       opts.headers["X-YB-Session-Token"] = desktopSessionToken;
@@ -1147,7 +1177,16 @@
     }
     if (!state.jobDetailExpanded) return;
     const filt = state.jobDetailFilter || "all";
-    const rows = (state.activeJobItems || []).filter((r) => filt === "all" || r.status === filt);
+    const rows = state.activeJobItems || [];
+    const total = Number(state.jobDetailTotal || rows.length || 0);
+    const totalPages = Math.max(1, Math.ceil(total / state.jobDetailLimit));
+    const curPage = Math.min(totalPages, Math.max(1, Number(state.jobDetailPage || 1)));
+    const pageInfoEl = $("batchPageInfo");
+    const prevBtn = $("btnBatchPrevPage");
+    const nextBtn = $("btnBatchNextPage");
+    if (pageInfoEl) pageInfoEl.textContent = t("batch.page_info", { page: curPage, pages: totalPages, total });
+    if (prevBtn) prevBtn.disabled = curPage <= 1;
+    if (nextBtn) nextBtn.disabled = curPage >= totalPages;
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="5" class="empty-row">${escapeHtml(t("batch.empty_detail"))}</td></tr>`;
       return;
@@ -1175,31 +1214,64 @@
   }
 
   function stopJobPolling() {
+    state.jobPollGen += 1;
     if (state.jobPollTimer) {
       clearTimeout(state.jobPollTimer);
       state.jobPollTimer = null;
     }
+    if (state.jobPollAbort) {
+      try { state.jobPollAbort.abort(); } catch (_) {}
+      state.jobPollAbort = null;
+    }
+  }
+
+  async function fetchJobDetailPage(jobId, page = 1, filter = state.jobDetailFilter, signal = undefined) {
+    const safePage = Math.max(1, Number(page || 1));
+    const stParam = filter && filter !== "all" ? `&status=${encodeURIComponent(filter)}` : "";
+    const resp = await apiFetch(
+      `/api/jobs/${encodeURIComponent(jobId)}?page=${safePage}&limit=${state.jobDetailLimit}${stParam}`,
+      signal ? { signal } : {}
+    );
+    return resp.json();
   }
 
   async function pollJobStatus(jobId) {
     stopJobPolling();
     if (!jobId) return;
+    const myGen = state.jobPollGen;
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.jobPollAbort = ctrl;
     try {
-      const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}?limit=200`)).json();
+      const data = await fetchJobDetailPage(jobId, state.jobDetailPage || 1, state.jobDetailFilter || "all", ctrl ? ctrl.signal : undefined);
+      if (myGen !== state.jobPollGen) return;
       const job = data.job;
+      if (!job || job.job_id !== jobId) return;
+      state.jobPollFailCount = 0;
+      state.jobDetailTotal = Number(data.filtered_total !== undefined ? data.filtered_total : (data.total || 0));
       renderJobReport(job, data.items || []);
-      if (job && !TERMINAL_JOB_STATUSES.has(job.status) && !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
+      if (!TERMINAL_JOB_STATUSES.has(job.status) && !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
         state.jobPollTimer = setTimeout(() => pollJobStatus(jobId), 1000);
       } else {
         await loadItems();
         await loadDistillOverview();
-        if (job && job.status === "completed") {
+        if (job.status === "completed") {
           $("creatorHarvestStatus").textContent = t("capture.harvest_done", { n: job.succeeded_count || 0 });
-        } else if (job && ["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
+        } else if (["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
           $("creatorHarvestStatus").textContent = t("capture.harvest_paused", { msg: t(`batch.status_${job.status}`) });
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      if (myGen !== state.jobPollGen || (err && err.name === "AbortError")) return;
+      state.jobPollFailCount = (state.jobPollFailCount || 0) + 1;
+      if (state.jobPollFailCount <= 3) {
+        showToast(t("batch.poll_retry_warn", { n: state.jobPollFailCount }), true);
+        state.jobPollTimer = setTimeout(() => pollJobStatus(jobId), 1500 * state.jobPollFailCount);
+      } else {
+        showToast(t("batch.poll_failed"), true);
+      }
+    } finally {
+      if (state.jobPollAbort === ctrl) state.jobPollAbort = null;
+    }
   }
 
   async function triggerRetrySingleItem(workUid) {
@@ -1228,12 +1300,19 @@
         banner.classList.remove("hidden");
       }
       if (!state.activeJobId) {
-        const allData = await (await apiFetch("/api/jobs?include_archived=false&limit=5")).json();
+        const allData = await (await apiFetch("/api/jobs?include_archived=false&limit=10")).json();
         const jobs = allData.jobs || [];
         if (jobs.length > 0) {
-          const latest = jobs[0];
-          const detail = await (await apiFetch(`/api/jobs/${encodeURIComponent(latest.job_id)}?limit=200`)).json();
+          // P2-01: Auto-resume polling for any active in-flight batch after reload
+          const activeOne = jobs.find((j) => ["queued", "discovering", "running", "pausing"].includes(j.status));
+          const latest = activeOne || jobs[0];
+          state.jobDetailPage = 1;
+          const detail = await fetchJobDetailPage(latest.job_id, 1, state.jobDetailFilter || "all");
+          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
           renderJobReport(detail.job, detail.items || []);
+          if (activeOne) {
+            pollJobStatus(activeOne.job_id);
+          }
         }
       }
     } catch (_) {}
@@ -1756,7 +1835,15 @@
       const body = state.currentSuspendedTaskId ? { task_id: state.currentSuspendedTaskId } : {};
       const resp = await apiFetch("/api/tasks/resume", { method: "POST", body });
       const res = await resp.json();
-      if (resp.status === 202 || res.status === "waiting_verification") {
+      // P2-02: Recognize async 202 + job resume response distinctly from waiting_verification
+      if (resp.status === 202 && res.resumed && res.job && res.job.job_id) {
+        updateSuspendedBanner(null);
+        setCapturePane("creator");
+        state.jobDetailPage = 1;
+        renderJobReport(res.job, []);
+        pollJobStatus(res.job.job_id);
+        showToast(t("batch.resumed_ok"));
+      } else if (resp.status === 202 || res.status === "waiting_verification") {
         showToast(res.message || t("capture.banner_verify"), true);
       } else {
         showToast((res.task && res.task.message) || res.message || "OK");
@@ -1774,8 +1861,12 @@
     const btn = $("btnBannerDiscard");
     if (btn) btn.disabled = true;
     try {
-      await apiFetch("/api/tasks/suspended", { method: "DELETE" });
-      updateSuspendedBanner(null);
+      // P2-03: Explicitly pass current task_id so only the selected suspended projection/job is discarded
+      const tid = String(state.currentSuspendedTaskId || "").trim();
+      const url = tid ? `/api/tasks/suspended?task_id=${encodeURIComponent(tid)}` : "/api/tasks/suspended";
+      const opts = tid ? { method: "DELETE", body: { task_id: tid } } : { method: "DELETE" };
+      const res = await (await apiFetch(url, opts)).json();
+      updateSuspendedBanner(res.suspended_task || null);
       showToast(t("capture.banner_discarded"));
       await refreshStatus();
     } catch (err) {
@@ -2333,21 +2424,27 @@
       $("creatorProgressBox").classList.remove("hidden");
       const reqId = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
       try {
+        const reqBody = {
+          target_url: targetUrl,
+          domain: $("activeDomainSelect").value,
+          creator_name: $("creatorNameInput").value.trim(),
+          since_date: $("creatorSinceDate").value.trim(),
+          force_full_rescan: $("chkCreatorForceRescan").checked,
+          visual_demo: $("chkCreatorVisualDemo").checked,
+          client_request_id: reqId,
+        };
+        // P1-05: Omit max_items when left blank so backend applies default cap rule
+        if (maxVal !== "") {
+          const parsedMax = Number(maxVal);
+          reqBody.max_items = Number.isInteger(parsedMax) ? parsedMax : maxVal;
+        }
         const resp = await apiFetch("/api/jobs/capture", {
           method: "POST",
-          body: {
-            target_url: targetUrl,
-            domain: $("activeDomainSelect").value,
-            creator_name: $("creatorNameInput").value.trim(),
-            since_date: $("creatorSinceDate").value.trim(),
-            max_items: maxVal ? parseInt(maxVal, 10) : null,
-            force_full_rescan: $("chkCreatorForceRescan").checked,
-            visual_demo: $("chkCreatorVisualDemo").checked,
-            client_request_id: reqId,
-          },
+          body: reqBody,
         });
         const res = await resp.json();
         if (res.job && res.job.job_id) {
+          state.jobDetailPage = 1;
           renderJobReport(res.job, []);
           pollJobStatus(res.job.job_id);
         }
@@ -2421,14 +2518,55 @@
         }
       } catch (err) { showToast(formatErr(err), true); }
     });
-    $("btnBatchToggleDetail").addEventListener("click", () => {
+    $("btnBatchToggleDetail").addEventListener("click", async () => {
       state.jobDetailExpanded = !state.jobDetailExpanded;
+      if (state.jobDetailExpanded && state.activeJobId) {
+        try {
+          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage || 1, state.jobDetailFilter || "all");
+          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
+          state.activeJobItems = detail.items || [];
+        } catch (err) { showToast(formatErr(err), true); }
+      }
       renderBatchItemsDetail();
     });
+    if ($("btnBatchPrevPage")) {
+      $("btnBatchPrevPage").addEventListener("click", async () => {
+        if (!state.activeJobId || (state.jobDetailPage || 1) <= 1) return;
+        state.jobDetailPage -= 1;
+        try {
+          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
+          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
+          state.activeJobItems = detail.items || [];
+          renderBatchItemsDetail();
+        } catch (err) { showToast(formatErr(err), true); }
+      });
+    }
+    if ($("btnBatchNextPage")) {
+      $("btnBatchNextPage").addEventListener("click", async () => {
+        if (!state.activeJobId) return;
+        const totalPages = Math.max(1, Math.ceil((state.jobDetailTotal || 0) / state.jobDetailLimit));
+        if ((state.jobDetailPage || 1) >= totalPages) return;
+        state.jobDetailPage += 1;
+        try {
+          const detail = await fetchJobDetailPage(state.activeJobId, state.jobDetailPage, state.jobDetailFilter || "all");
+          state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
+          state.activeJobItems = detail.items || [];
+          renderBatchItemsDetail();
+        } catch (err) { showToast(formatErr(err), true); }
+      });
+    }
     document.querySelectorAll("[data-kpi-filter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+      btn.addEventListener("click", async () => {
         state.jobDetailFilter = btn.getAttribute("data-kpi-filter") || "all";
+        state.jobDetailPage = 1;
         state.jobDetailExpanded = true;
+        if (state.activeJobId) {
+          try {
+            const detail = await fetchJobDetailPage(state.activeJobId, 1, state.jobDetailFilter);
+            state.jobDetailTotal = Number(detail.filtered_total !== undefined ? detail.filtered_total : (detail.total || 0));
+            state.activeJobItems = detail.items || [];
+          } catch (err) { showToast(formatErr(err), true); }
+        }
         renderBatchItemsDetail();
       });
     });
@@ -2447,27 +2585,24 @@
       const domain = $("activeDomainSelect").value;
       const includeUpcoming = Boolean($("chkIncludeUpcoming") && $("chkIncludeUpcoming").checked);
       try {
-        const jobsData = await (await apiFetch(`/api/jobs?domain=${encodeURIComponent(domain)}&include_archived=false&limit=20`)).json();
-        const candidate = (jobsData.jobs || []).find((j) =>
-          ["completed_with_issues", "failed_fatal", "cancelled"].includes(j.status) &&
-          (Number(j.failed_retryable_count || 0) > 0 || (includeUpcoming && Number(j.skipped_permanent_count || 0) > 0))
-        );
-        if (!candidate) {
-          showToast(t("batch.no_retryable_items"), true);
-          return;
-        }
-        const endpoint = includeUpcoming
-          ? `/api/jobs/${encodeURIComponent(candidate.job_id)}/rebuild_remaining`
-          : `/api/jobs/${encodeURIComponent(candidate.job_id)}/retry_failed`;
-        const opts = includeUpcoming ? { method: "POST", body: { scope: "include_upcoming" } } : { method: "POST" };
-        const data = await (await apiFetch(endpoint, opts)).json();
+        // P2-04: Cross-history domain-wide aggregation endpoint
+        const resp = await apiFetch(`/api/domains/${encodeURIComponent(domain)}/retry_failed`, {
+          method: "POST",
+          body: { include_upcoming: includeUpcoming },
+        });
+        const data = await resp.json();
         showToast(t("batch.retry_started"));
         if (data.job) {
           setCapturePane("creator");
+          state.jobDetailPage = 1;
           renderJobReport(data.job, []);
           pollJobStatus(data.job.job_id);
         }
       } catch (err) {
+        if (err && err.payload && err.payload.code === "NO_RETRYABLE_ITEMS") {
+          showToast(t("batch.no_retryable_items"), true);
+          return;
+        }
         showToast(formatErr(err), true);
       }
     });
@@ -3015,9 +3150,12 @@
   }
 
   async function init() {
-    await initDesktopBridge();
+    const bridgeOk = await initDesktopBridge();
     bindTabs();
     bindEvents();
+    if (!bridgeOk) {
+      return;
+    }
     try {
       await loadSettings();
       await refreshStatus();

@@ -38,6 +38,7 @@ from corpus_factory.desktop_tray import (
     CloseState,
     DesktopCloseCoordinator,
     DesktopTrayController,
+    format_drain_blocked_summary,
     truncate_tray_text,
 )
 from corpus_factory.paths import (
@@ -49,7 +50,12 @@ from corpus_factory.paths import (
     probe_legacy_active_instance,
     verify_runtime_writable,
 )
-from corpus_factory.security import bind_available_socket
+from corpus_factory.security import (
+    append_boot_log,
+    bind_available_socket,
+    build_safe_uvicorn_log_config,
+    configure_safe_stdio_and_boot_log,
+)
 from corpus_factory.web import create_app
 from corpus_factory.window_state import (
     APP_USER_MODEL_ID,
@@ -58,6 +64,7 @@ from corpus_factory.window_state import (
     compute_safe_window_rect,
     enable_per_monitor_dpi_awareness,
     enumerate_monitor_work_areas,
+    get_monitor_info_for_hwnd,
     set_app_user_model_id,
 )
 
@@ -169,16 +176,21 @@ def run_webview2_preflight(paths: RuntimePaths) -> tuple[str, int]:
                 raise FileNotFoundError(f"缺少桌面桥接组件：{req_dll}")
 
         manifest_path = paths.app_dir / "BUILD_MANIFEST.json"
+        is_portable_bundle = (paths.app_dir / "python" / "python.exe").is_file()
+        mapping = {
+            "Python.Runtime.dll": pn_dll,
+            "ClrLoader.dll": clr_dll,
+            "WebView2Loader.dll": loader_dll,
+        }
+        if is_portable_bundle and not manifest_path.is_file():
+            raise RuntimeError("便携包缺少 BUILD_MANIFEST.json，拒绝跳过桌面桥接组件哈希校验。")
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             expected_hashes = manifest.get("desktop_bridge_sha256") or {}
-            mapping = {
-                "Python.Runtime.dll": pn_dll,
-                "ClrLoader.dll": clr_dll,
-                "WebView2Loader.dll": loader_dll,
-            }
             for key, fp in mapping.items():
                 exp = str(expected_hashes.get(key) or "").strip().lower()
+                if is_portable_bundle and not exp:
+                    raise RuntimeError(f"BUILD_MANIFEST.json 缺少桥接组件哈希：{key}")
                 if exp:
                     act = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
                     if act != exp:
@@ -451,13 +463,109 @@ def _try_wake_existing_desktop(paths: RuntimePaths, budget_sec: float = _WAKE_BU
 
 
 def _show_native_message(title: str, message: str, *, is_error: bool = True) -> None:
-    if os.environ.get("CF_HEADLESS_LAUNCHER") == "1" or sys.platform != "win32":
+    if (
+        os.environ.get("CF_SUPPRESS_BOOT_DIALOG") == "1"
+        or os.environ.get("CF_HEADLESS_LAUNCHER") == "1"
+        or sys.platform != "win32"
+    ):
         sys.stderr.write(f"[{title}] {message}\n")
         return
     try:
         ctypes.windll.user32.MessageBoxW(None, message, title, 0x30 if is_error else 0x40)
     except Exception:
         sys.stderr.write(f"[{title}] {message}\n")
+
+
+def _describe_instance_conflict(paths: RuntimePaths, fallback: str) -> str:
+    pid = "unknown"
+    port = "unknown"
+    ver = "unknown"
+    mode = "unknown"
+    if paths.instance_file_path.is_file():
+        try:
+            info = json.loads(paths.instance_file_path.read_text(encoding="utf-8-sig"))
+            pid = str(info.get("pid") or "unknown")
+            port = str(info.get("port") or "unknown")
+            ver = str(info.get("version") or "unknown")
+            mode = str(info.get("mode") or "unknown")
+        except Exception:
+            pass
+    return (
+        f"检测到同目录已有实例正在运行（PID={pid}, 端口={port}, 版本={ver}, 模式={mode}）。\n"
+        f"详情：{fallback}\n"
+        "处理步骤：请先关闭已有 YB-Distill 窗口或控制台进程，或执行 run_dev.bat --restart 平滑接管。\n\n"
+        f"Another instance is active (PID={pid}, port={port}, version={ver}, mode={mode}).\n"
+        "Please close the existing window/server first, or run run_dev.bat --restart."
+    )
+
+
+def _install_webview2_barrier_core(
+    *,
+    native_form: Any,
+    webview2_dir: Path,
+    bound_port: int,
+    guard: DesktopNavigationGuard,
+    on_boot_ready: Any,
+    on_boot_failed: Any,
+    log_path: Path,
+    boot_log_path: Path,
+) -> tuple[Any, Any]:
+    """Fail-closed WebView2 Step 4 barrier: verify UDF, remove default handler, wait NavigationCompleted."""
+    if native_form is None:
+        raise RuntimeError("WebView2 Step 4 失败：native_form 为空。")
+    browser_obj = getattr(native_form, "browser", None)
+    wv_ctrl = getattr(browser_obj, "webview", None) if browser_obj is not None else getattr(native_form, "webview", None)
+    if wv_ctrl is None or getattr(wv_ctrl, "CoreWebView2", None) is None:
+        raise RuntimeError("WebView2 Step 4 失败：CoreWebView2 未初始化。")
+    core = wv_ctrl.CoreWebView2
+
+    actual_udf = str(core.Environment.UserDataFolder or "").strip()
+    if not actual_udf:
+        raise RuntimeError("WebView2 Step 4 失败：UserDataFolder 为空。")
+    exp_norm = os.path.normcase(os.path.realpath(str(webview2_dir)))
+    act_norm = os.path.normcase(os.path.realpath(actual_udf))
+    if act_norm != exp_norm:
+        raise RuntimeError(
+            f"WebView2 Step 4 失败：UserDataFolder 不符（expected={webview2_dir}, actual={actual_udf}）。"
+        )
+
+    if browser_obj is None or not hasattr(browser_obj, "on_new_window_request"):
+        raise RuntimeError("WebView2 Step 4 失败：缺少默认 NewWindowRequested 处理器引用，拒绝不安全启动。")
+    core.NewWindowRequested -= browser_obj.on_new_window_request
+
+    wv_ctrl.NavigationStarting += guard.on_navigation_starting
+    core.NewWindowRequested += guard.on_new_window_requested
+
+    expected_prefix = f"http://127.0.0.1:{int(bound_port)}/"
+    completed_state = {"done": False}
+
+    def _on_nav_completed(_sender: Any, nav_args: Any) -> None:
+        if completed_state["done"]:
+            return
+        try:
+            src = str(core.Source or "").strip()
+            if src.lower().startswith("about:blank"):
+                return
+            is_ok = bool(getattr(nav_args, "IsSuccess", False))
+            if not is_ok:
+                completed_state["done"] = True
+                err_status = str(getattr(nav_args, "WebErrorStatus", "unknown"))
+                on_boot_failed(f"受信任启动页导航失败：status={err_status}, source={src}")
+                return
+            if not src.lower().startswith(expected_prefix.lower()):
+                completed_state["done"] = True
+                on_boot_failed(f"受信任启动页来源校验失败：source={src}")
+                return
+            completed_state["done"] = True
+            on_boot_ready(src)
+        except Exception as exc:
+            completed_state["done"] = True
+            on_boot_failed(f"NavigationCompleted 校验异常：{exc}")
+
+    core.NavigationCompleted += _on_nav_completed
+    _append_launcher_log(log_path, "WebView2 Step 4 屏障校验与导航守卫挂载完成。")
+    append_boot_log(boot_log_path, "desktop", "WebView2 Step 4 barrier installed (UDF verified, default handler removed)")
+    return wv_ctrl, core
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -485,42 +593,68 @@ def main(argv: list[str] | None = None) -> int:
 
     paths = build_runtime_paths()
     log_path = paths.logs_dir / "launcher.log"
+    boot_log_path, _boot_writer = configure_safe_stdio_and_boot_log(paths, "desktop")
     try:
-        verify_runtime_writable(paths.user_data_dir)
-        paths.ensure_dirs()
-    except Exception as exc:
-        _show_native_message("YB-Distill 启动提示", str(exc), is_error=True)
-        return 2
+        try:
+            verify_runtime_writable(paths.user_data_dir)
+            paths.ensure_dirs()
+        except Exception as exc:
+            msg = (
+                f"运行目录不可写或处于压缩包临时目录：\n{exc}\n\n"
+                f"Runtime directory is not writable:\n{exc}"
+            )
+            append_boot_log(boot_log_path, "desktop", f"ExitCode=2 {exc}")
+            _show_native_message("YB-Distill 启动失败 / Launch Failed", msg, is_error=True)
+            return 2
 
-    if os.environ.get("CF_REDIRECT_STDIO_TO_LOG") == "1" or sys.stdout is None or sys.stderr is None:
-        log_fh = log_path.open("a", encoding="utf-8", buffering=1)
-        sys.stdout = log_fh
-        sys.stderr = log_fh
+        return _run_desktop_main(args, paths, log_path, boot_log_path)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException:
+        tb = traceback.format_exc()
+        append_boot_log(boot_log_path, "desktop", f"未捕获启动异常 ExitCode=5:\n{tb}")
+        _append_launcher_log(log_path, f"未捕获启动异常 ExitCode=5:\n{tb}")
+        _show_native_message(
+            "YB-Distill 启动异常 / Startup Crash",
+            "桌面程序启动时发生未捕获异常，详情已记录至 user_data\\logs\\desktop_boot.log。\n\n"
+            "An unexpected error occurred during startup. See user_data\\logs\\desktop_boot.log.",
+            is_error=True,
+        )
+        return 5
 
+
+def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: Path, boot_log_path: Path) -> int:
     wv2_ver, preflight_err = run_webview2_preflight(paths)
     if preflight_err != 0:
         if preflight_err == 10:
             msg = (
                 "未检测到可用的 Microsoft Edge WebView2 Runtime（需要版本 >= 86.0.622.0）。\n"
-                "请安装 WebView2 Runtime 后重新启动 YB-Distill。"
+                "请安装 WebView2 Runtime 后重新启动 YB-Distill。\n\n"
+                "Microsoft Edge WebView2 Runtime (>= 86.0.622.0) is required."
             )
         else:
-            msg = "桌面运行组件完整性校验失败，请重新解压完整便携包或检查杀毒软件隔离区。"
+            msg = (
+                "桌面运行组件完整性校验失败，请重新解压完整便携包或检查杀毒软件隔离区。\n\n"
+                "Desktop bridge integrity check failed. Please re-extract the package."
+            )
         _append_launcher_log(log_path, f"预检失败 ExitCode={preflight_err}: {msg}")
-        _show_native_message("YB-Distill 启动提示", msg, is_error=True)
+        append_boot_log(boot_log_path, "desktop", f"预检失败 ExitCode={preflight_err}: {msg}")
+        _show_native_message("YB-Distill 启动提示 / Launch Notice", msg, is_error=True)
         return preflight_err
 
     # Probe active legacy v1.0.x instances BEFORE taking locks
     try:
         probe_legacy_active_instance(paths.instance_file_path, paths.instance_id)
     except LegacyInstanceActiveError as exc:
-        # Check if it's actually a v1.1.0 desktop instance we can wake up
         wake_rc = _try_wake_existing_desktop(paths, budget_sec=3.0)
         if wake_rc == 0:
             _append_launcher_log(log_path, "已唤醒运行中的同目录桌面实例。")
+            append_boot_log(boot_log_path, "desktop", "Woke existing v1.1.0 desktop instance.")
             return 0
+        detail_msg = _describe_instance_conflict(paths, str(exc))
         _append_launcher_log(log_path, f"检测到旧版或冲突实例在线：{exc}")
-        _show_native_message("YB-Distill 启动提示", str(exc), is_error=True)
+        append_boot_log(boot_log_path, "desktop", f"ExitCode=11 {exc}")
+        _show_native_message("YB-Distill 实例冲突 / Instance Conflict", detail_msg, is_error=True)
         return 11
 
     mutex = NamedMutexGuard(paths.instance_id)
@@ -528,10 +662,13 @@ def main(argv: list[str] | None = None) -> int:
         wake_rc = _try_wake_existing_desktop(paths, budget_sec=_WAKE_BUDGET_SEC)
         if wake_rc == 0:
             _append_launcher_log(log_path, "已唤醒运行中的同目录桌面实例（Mutex）。")
+            append_boot_log(boot_log_path, "desktop", "Woke existing desktop instance (Mutex).")
             mutex.release()
             return 0
+        detail_msg = _describe_instance_conflict(paths, "同目录已有冲突实例持有运行互斥锁。")
         _append_launcher_log(log_path, "同目录已有冲突实例（headless 或旧版）在线。")
-        _show_native_message("YB-Distill 启动提示", "数据目录正被其他 YB-Distill 实例占用，请先关闭已有实例。", is_error=True)
+        append_boot_log(boot_log_path, "desktop", "ExitCode=11 mutex conflict")
+        _show_native_message("YB-Distill 实例冲突 / Instance Conflict", detail_msg, is_error=True)
         mutex.release()
         return 11
 
@@ -539,13 +676,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         dir_lock.acquire()
     except LegacyInstanceActiveError as exc:
+        detail_msg = _describe_instance_conflict(paths, str(exc))
         _append_launcher_log(log_path, f"LEGACY_INSTANCE_ACTIVE: {exc}")
-        _show_native_message("YB-Distill 启动提示", str(exc), is_error=True)
+        append_boot_log(boot_log_path, "desktop", f"ExitCode=11 {exc}")
+        _show_native_message("YB-Distill 实例冲突 / Instance Conflict", detail_msg, is_error=True)
         mutex.release()
         return 11
     except OSError as exc:
         _append_launcher_log(log_path, f"目录锁被占用：{exc}")
-        _show_native_message("YB-Distill 启动提示", "数据目录正被其他进程锁定，请稍后重试。", is_error=True)
+        append_boot_log(boot_log_path, "desktop", f"ExitCode=11 dir lock busy: {exc}")
+        _show_native_message(
+            "YB-Distill 启动提示 / Launch Notice",
+            "数据目录正被其他进程锁定，请关闭旧进程后重试。\n\nData directory is locked by another process.",
+            is_error=True,
+        )
         mutex.release()
         return 11
 
@@ -555,7 +699,12 @@ def main(argv: list[str] | None = None) -> int:
         profile_lock.acquire()
     except OSError as exc:
         _append_launcher_log(log_path, f"WebView2 Profile 被占用：{exc}")
-        _show_native_message("YB-Distill 启动提示", "桌面窗口配置目录正被占用，请关闭残留进程后重试。", is_error=True)
+        append_boot_log(boot_log_path, "desktop", f"ExitCode=11 profile lock busy: {exc}")
+        _show_native_message(
+            "YB-Distill 启动提示 / Launch Notice",
+            "桌面窗口配置目录正被占用，请关闭残留进程后重试。\n\nWebView2 profile directory is locked.",
+            is_error=True,
+        )
         dir_lock.release()
         mutex.release()
         return 11
@@ -586,6 +735,10 @@ def main(argv: list[str] | None = None) -> int:
         "guard": None,
         "navigated": False,
         "last_window_rect": dict(init_rect),
+        "display_changed_handler": None,
+        "boot_failed_reason": "",
+        "boot_exit_code": 0,
+        "barrier_ready_event": threading.Event(),
     }
 
     def _get_lang() -> str:
@@ -694,14 +847,15 @@ def main(argv: list[str] | None = None) -> int:
                     "width": int(bounds.Width),
                     "height": int(bounds.Height),
                 }
+                live_mon = get_monitor_info_for_hwnd(int(form.Handle.ToInt64()))
                 runtime_ref["last_window_rect"] = rect
                 win_store.save(
                     rect,
                     minimized=False,
                     maximized=maximized,
                     restore_bounds=rect if maximized else None,
-                    dpi_scale=float(init_rect.get("dpi_scale") or 1.0),
-                    monitor_device=str(init_rect.get("monitor_device") or ""),
+                    dpi_scale=float(live_mon.dpi_scale or 1.0),
+                    monitor_device=str(live_mon.device_name or ""),
                 )
 
             _sta_invoke_sync(_read_and_save)
@@ -725,8 +879,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     runtime_ref["app"] = app
 
+    rec_report = getattr(app.state, "startup_recovery_report", {}) or {}
+    if not rec_report.get("ok", True) and rec_report.get("code") == "DB_RECOVERY_REQUIRED":
+        rec_err = str(rec_report.get("error") or "Database recovery required.")
+        append_boot_log(boot_log_path, "desktop", f"DB_RECOVERY_REQUIRED: {rec_err}")
+        _show_native_message(
+            "YB-Distill 数据库恢复告警 / Database Recovery Required",
+            f"检测到数据库处于待恢复保护态（DB_RECOVERY_REQUIRED），已禁用写入以防数据损坏。\n"
+            f"详情：{rec_err}\n\n"
+            "Database requires recovery; writes are locked until restored.",
+            is_error=True,
+        )
+
     # Persist wake key and initial instance descriptor
     _atomic_write_text(paths.wake_key_path, app.state.session_token_manager.wake_token)
+    launch_nonce = str(os.environ.get("CF_LAUNCH_NONCE") or "").strip()
     instance_payload: dict[str, Any] = {
         "app_id": APP_ID,
         "version": __version__,
@@ -737,10 +904,18 @@ def main(argv: list[str] | None = None) -> int:
         "url": url,
         "server_ready": False,
         "window_ready": False,
+        "launch_nonce": launch_nonce,
     }
     _atomic_write_json(paths.instance_file_path, instance_payload)
 
-    uv_config = uvicorn.Config(app, host="127.0.0.1", port=bound_port, log_level="warning")
+    uv_config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=bound_port,
+        log_level="warning",
+        use_colors=False,
+        log_config=build_safe_uvicorn_log_config(),
+    )
     server = uvicorn.Server(uv_config)
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
     runtime_ref["server"] = server
@@ -757,6 +932,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not server.started:
         _append_launcher_log(log_path, "内部 FastAPI 服务启动失败或超时。")
+        append_boot_log(boot_log_path, "desktop", "ExitCode=5 internal FastAPI server failed to start.")
+        _show_native_message(
+            "YB-Distill 启动失败 / Launch Failed",
+            "内部本地服务启动失败或超时，请查看 user_data\\logs\\desktop_boot.log。\n\n"
+            "Local backend failed to start. See user_data\\logs\\desktop_boot.log.",
+            is_error=True,
+        )
         sock.close()
         profile_lock.release()
         dir_lock.release()
@@ -766,15 +948,19 @@ def main(argv: list[str] | None = None) -> int:
     instance_payload["server_ready"] = True
     _atomic_write_json(paths.instance_file_path, instance_payload)
     _append_launcher_log(log_path, f"内部服务就绪 v{__version__} pid={os.getpid()} url={url} wv2={wv2_ver}")
+    append_boot_log(boot_log_path, "desktop", f"server ready v{__version__} pid={os.getpid()} url={url} wv2={wv2_ver}")
 
-    def _stop_douyin_verify(timeout: float) -> None:
+    def _stop_douyin_verify(timeout: float) -> bool:
         try:
             engine = getattr(app.state, "job_engine", None)
             dy = (engine.adapters or {}).get("douyin") if engine is not None else None
             if dy is not None and hasattr(dy, "stop_manual_verification"):
-                dy.stop_manual_verification(wait_timeout=timeout)
-        except Exception:
-            pass
+                res = dy.stop_manual_verification(wait_timeout=timeout)
+                return True if res is None else bool(res)
+            return True
+        except Exception as exc:
+            append_boot_log(boot_log_path, "desktop", f"douyin stop error: {exc}")
+            return False
 
     def _prompt_close_choice(active_ops: list[dict[str, Any]], lang: str, on_choice: Any) -> None:
         def _show_dlg() -> None:
@@ -816,21 +1002,10 @@ def main(argv: list[str] | None = None) -> int:
             import System.Windows.Forms as WinForms  # type: ignore
 
             title = "YB-Distill"
-            if lang == "en":
-                msg = (
-                    f"Shutdown timed out while waiting for {len(still_ops)} task(s) / PIDs {lingering_pids}.\n\n"
-                    "Retry: Wait another 15 seconds\n"
-                    "Ignore: Return to window (locks remain held)\n"
-                    "Abort: Force terminate child processes and exit"
-                )
-            else:
-                msg = (
-                    f"退出排空超时：仍有 {len(still_ops)} 项任务或进程 {lingering_pids} 未结束。\n"
-                    "（为保护数据安全，锁文件未释放。）\n\n"
-                    "重试：继续等待 15 秒排空\n"
-                    "忽略：回到只读告警界面\n"
-                    "中止：强杀受管子进程后立即退出"
-                )
+            coord_ref = runtime_ref.get("coordinator")
+            reasons = list(getattr(coord_ref, "last_block_reasons", []) or [])
+            elapsed = float(getattr(coord_ref, "drain_elapsed_sec", 0.0) or 0.0)
+            msg = format_drain_blocked_summary(still_ops, lingering_pids, reasons, elapsed, lang)
             res = WinForms.MessageBox.Show(
                 runtime_ref.get("form"),
                 msg,
@@ -847,11 +1022,26 @@ def main(argv: list[str] | None = None) -> int:
 
         _sta_invoke_async(_show_dlg)
 
+    def _unsubscribe_display_events() -> None:
+        handler = runtime_ref.get("display_changed_handler")
+        if handler is None:
+            return
+        try:
+            import Microsoft.Win32 as Win32  # type: ignore
+
+            Win32.SystemEvents.DisplaySettingsChanged -= handler
+        except Exception:
+            pass
+        runtime_ref["display_changed_handler"] = None
+
     def _finalize_sta_close() -> None:
         def _do() -> None:
+            _unsubscribe_display_events()
             tray = runtime_ref.get("tray")
             if tray is not None:
                 tray.dispose_on_sta()
+            # Strictly approve final close ONLY after STA disposed NotifyIcon (P1-03)
+            coordinator.approve_final_close()
             form = runtime_ref.get("form")
             if form is not None and not form.IsDisposed:
                 form.Close()
@@ -915,35 +1105,109 @@ def main(argv: list[str] | None = None) -> int:
             )
         return truncate_tray_text("Idle" if lang == "en" else "待命")
 
+    def _reclamp_to_current_monitor() -> None:
+        try:
+            import System.Drawing as Drawing  # type: ignore
+            import System.Windows.Forms as WinForms  # type: ignore
+
+            native_form = runtime_ref.get("form")
+            if native_form is None or native_form.IsDisposed:
+                return
+            if native_form.WindowState == WinForms.FormWindowState.Minimized:
+                return
+            monitors_now = enumerate_monitor_work_areas()
+            hwnd = int(native_form.Handle.ToInt64())
+            live_mon = get_monitor_info_for_hwnd(hwnd)
+            maximized = native_form.WindowState == WinForms.FormWindowState.Maximized
+            b = native_form.RestoreBounds if maximized else native_form.Bounds
+            saved_snap = {
+                "schema_version": 2,
+                "coord_unit": "physical_px",
+                "x": int(b.X),
+                "y": int(b.Y),
+                "width": int(b.Width),
+                "height": int(b.Height),
+                "maximized": maximized,
+                "dpi_scale": float(live_mon.dpi_scale or 1.0),
+                "monitor_device": str(live_mon.device_name or ""),
+            }
+            clamped = compute_safe_window_rect(saved_snap, monitors_now)
+            native_form.MinimumSize = Drawing.Size(int(clamped["eff_min_w"]), int(clamped["eff_min_h"]))
+            if not maximized and clamped.get("reset_reason"):
+                native_form.Bounds = Drawing.Rectangle(
+                    int(clamped["x"]),
+                    int(clamped["y"]),
+                    int(clamped["width"]),
+                    int(clamped["height"]),
+                )
+            _capture_window_state()
+        except Exception as exc:
+            append_boot_log(boot_log_path, "desktop", f"dynamic monitor reclamp note: {exc}")
+
+    def _abort_boot_and_exit(reason: str, exit_code: int = 5) -> None:
+        if runtime_ref["boot_failed_reason"]:
+            return
+        runtime_ref["boot_failed_reason"] = reason
+        runtime_ref["boot_exit_code"] = int(exit_code)
+        _append_launcher_log(log_path, f"桌面启动屏障失败 ExitCode={exit_code}: {reason}")
+        append_boot_log(boot_log_path, "desktop", f"boot barrier failed ExitCode={exit_code}: {reason}")
+        _show_native_message(
+            "YB-Distill 启动失败 / Launch Failed",
+            f"独立桌面窗口初始化失败，已中止启动：\n{reason}\n\n"
+            f"Desktop initialization failed:\n{reason}\n"
+            "Logs: user_data\\logs\\desktop_boot.log",
+            is_error=True,
+        )
+        runtime_ref["barrier_ready_event"].set()
+        try:
+            server.should_exit = True
+        except Exception:
+            pass
+        if srv_thread.is_alive():
+            srv_thread.join(timeout=3.0)
+        def _force_close_form() -> None:
+            _unsubscribe_display_events()
+            tray = runtime_ref.get("tray")
+            if tray is not None:
+                tray.dispose_on_sta()
+            form = runtime_ref.get("form")
+            if form is not None and not form.IsDisposed:
+                try:
+                    window.events.closing -= coordinator.handle_closing_event
+                except Exception:
+                    pass
+                form.Close()
+        _sta_invoke_async(_force_close_form)
+
+    def _on_boot_page_ready(src_url: str) -> None:
+        if runtime_ref["boot_failed_reason"]:
+            return
+        if not bridge._origin_ok():
+            _abort_boot_and_exit(f"桥接来源校验未通过：{src_url}", 5)
+            return
+        instance_payload["window_ready"] = True
+        _atomic_write_json(paths.instance_file_path, instance_payload)
+        _append_launcher_log(log_path, "桌面窗口屏障就绪并完成授权导航 window_ready=True")
+        append_boot_log(boot_log_path, "desktop", f"window_ready=True source={src_url}")
+        runtime_ref["barrier_ready_event"].set()
+
     def _install_barrier_and_navigate() -> None:
         if runtime_ref.get("navigated"):
             return
         import System.Drawing as Drawing  # type: ignore
 
         native_form = runtime_ref.get("form")
-        if native_form is None:
-            _append_launcher_log(log_path, "WebView2 Step 4 失败：native_form 为空。")
-            return
-        browser_obj = getattr(native_form, "browser", None)
-        wv_ctrl = getattr(browser_obj, "webview", None) if browser_obj is not None else getattr(native_form, "webview", None)
-
-        # Step 4: Verify CoreWebView2 & isolated UserDataFolder (strictly on STA thread)
-        if wv_ctrl is None or getattr(wv_ctrl, "CoreWebView2", None) is None:
-            _append_launcher_log(log_path, "WebView2 Step 4 失败：CoreWebView2 未初始化。")
-            return
-        core = wv_ctrl.CoreWebView2
-        actual_udf = str(core.Environment.UserDataFolder or "")
-        if actual_udf and Path(actual_udf).resolve() != webview2_dir.resolve():
-            _append_launcher_log(log_path, f"WebView2 UserDataFolder 不符：expected={webview2_dir} actual={actual_udf}")
-
-        # Remove pywebview 6.1 default NewWindowRequested handler before mounting unique guard
-        if browser_obj is not None and hasattr(browser_obj, "on_new_window_request"):
-            try:
-                core.NewWindowRequested -= browser_obj.on_new_window_request
-            except Exception as exc:
-                _append_launcher_log(log_path, f"解除默认 NewWindowRequested 提示：{exc}")
-        wv_ctrl.NavigationStarting += guard.on_navigation_starting
-        core.NewWindowRequested += guard.on_new_window_requested
+        # Step 4 fail-closed: UDF verification, remove default handler, attach NavigationCompleted barrier
+        _wv_ctrl, core = _install_webview2_barrier_core(
+            native_form=native_form,
+            webview2_dir=webview2_dir,
+            bound_port=bound_port,
+            guard=guard,
+            on_boot_ready=_on_boot_page_ready,
+            on_boot_failed=lambda msg: _abort_boot_and_exit(msg, 5),
+            log_path=log_path,
+            boot_log_path=boot_log_path,
+        )
 
         # Re-apply exact physical pixel MinimumSize & Bounds (avoid winforms.py scale_factor double-scaling)
         try:
@@ -957,6 +1221,22 @@ def main(argv: list[str] | None = None) -> int:
                 )
         except Exception as exc:
             _append_launcher_log(log_path, f"校正物理像素窗口尺寸提示：{exc}")
+
+        # Dynamic display / DPI listeners (P2-07)
+        try:
+            native_form.Shown += lambda _s, _e: _reclamp_to_current_monitor()
+            native_form.ResizeEnd += lambda _s, _e: _capture_window_state()
+            if hasattr(native_form, "DpiChanged"):
+                native_form.DpiChanged += lambda _s, _e: _reclamp_to_current_monitor()
+            import Microsoft.Win32 as Win32  # type: ignore
+
+            def _on_display_changed(_s: Any, _e: Any) -> None:
+                _sta_invoke_async(_reclamp_to_current_monitor)
+
+            Win32.SystemEvents.DisplaySettingsChanged += _on_display_changed
+            runtime_ref["display_changed_handler"] = _on_display_changed
+        except Exception as exc:
+            append_boot_log(boot_log_path, "desktop", f"display listener attach note: {exc}")
 
         # Taskbar icon & AppUserModelID
         try:
@@ -978,32 +1258,31 @@ def main(argv: list[str] | None = None) -> int:
         tray.init_on_sta()
         runtime_ref["tray"] = tray
 
-        # Now issue single-use <boot_ticket> (TTL=30s) and navigate to /_desktop_boot
+        # Issue single-use <boot_ticket> (TTL=30s) and navigate; window_ready is set ONLY in NavigationCompleted!
         ticket = app.state.session_token_manager.issue_boot_ticket()
         boot_url = f"http://127.0.0.1:{bound_port}/_desktop_boot?ticket={ticket}"
         runtime_ref["navigated"] = True
         core.Navigate(boot_url)
-
-        # Mark window_ready after navigation kick-off
-        instance_payload["window_ready"] = True
-        _atomic_write_json(paths.instance_file_path, instance_payload)
-        _append_launcher_log(log_path, "桌面窗口屏障就绪并完成授权导航 window_ready=True")
 
     # Never access WinForms/WebView2 COM properties from this background thread!
     def _startup_func() -> None:
         try:
             loaded_ok = window.events.loaded.wait(timeout=_COLD_START_BUDGET_SEC)
             if not loaded_ok:
-                _append_launcher_log(log_path, "等待空白占位页 loaded 事件超时。")
+                _abort_boot_and_exit("等待空白占位页 loaded 事件超时。", 5)
                 return
             native_form = getattr(window, "native", None)
             if native_form is None:
-                _append_launcher_log(log_path, "空白页加载完成但 native_form 仍为空。")
+                _abort_boot_and_exit("空白页加载完成但 native_form 仍为空。", 5)
                 return
             runtime_ref["form"] = native_form
             _sta_invoke_sync(_install_barrier_and_navigate)
-        except Exception:
+            if not runtime_ref["barrier_ready_event"].wait(timeout=_COLD_START_BUDGET_SEC):
+                _abort_boot_and_exit("等待受信任启动页 NavigationCompleted 超时。", 5)
+        except Exception as exc:
             _append_launcher_log(log_path, f"空白占位页屏障异常：\n{traceback.format_exc()}")
+            append_boot_log(boot_log_path, "desktop", f"barrier exception:\n{traceback.format_exc()}")
+            _abort_boot_and_exit(str(exc), 5)
 
     try:
         # Python main thread MUST call webview.start() (pywebview 6.1 requirement)
@@ -1015,16 +1294,39 @@ def main(argv: list[str] | None = None) -> int:
             debug=False,
         )
     finally:
+        _unsubscribe_display_events()
+        if runtime_ref["boot_failed_reason"]:
+            try:
+                server.should_exit = True
+            except Exception:
+                pass
+            if srv_thread.is_alive():
+                srv_thread.join(timeout=3.0)
+            if not srv_thread.is_alive():
+                if paths.instance_file_path.exists():
+                    try:
+                        cur = json.loads(paths.instance_file_path.read_text(encoding="utf-8-sig"))
+                        if int(cur.get("pid") or -1) == os.getpid():
+                            paths.instance_file_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                paths.wake_key_path.unlink(missing_ok=True)
+                profile_lock.release()
+                dir_lock.release()
+                mutex.release()
+            return int(runtime_ref["boot_exit_code"] or 5)
         if coordinator.can_release_process_locks():
             profile_lock.release()
             dir_lock.release()
             mutex.release()
             _append_launcher_log(log_path, f"桌面主进程已安全退出 pid={os.getpid()} state={coordinator.state.value}")
+            append_boot_log(boot_log_path, "desktop", f"exited cleanly pid={os.getpid()} state={coordinator.state.value}")
         else:
             _append_launcher_log(
                 log_path,
                 f"警告：主循环返回时处于 {coordinator.state.value}，未提前释放锁。",
             )
+            append_boot_log(boot_log_path, "desktop", f"WARNING returned in state={coordinator.state.value}, locks retained")
     return 0
 
 

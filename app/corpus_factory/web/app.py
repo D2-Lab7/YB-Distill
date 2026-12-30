@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from corpus_factory import APP_ID, __version__
 from corpus_factory.adapters import IncrementalStopTracker, build_adapter_registry, detect_platform_adapter
+_ORIG_BUILD_ADAPTER_REGISTRY = build_adapter_registry
 from corpus_factory.adapters.douyin import VerificationRequiredError, build_fallback_stream_groups
 from corpus_factory.config import ConfigStore, _merge_secret_update, is_masked_placeholder
 from corpus_factory.db import (StateDB, make_work_uid, ClientRequestConflictError,
@@ -304,9 +305,9 @@ def _call_compatible(fn, *args, cancel_event, **kwargs):
 
 
 class _WebRegistry(ActiveWorkRegistry):
-    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage=""):
         # 工作线程接手前已急停时，将取消信号转交引擎签发的专属令牌。
-        if not super().try_register(op_id, op_kind, domain, cancel_event, thread_ref, token=token):
+        if not super().try_register(op_id, op_kind, domain, cancel_event, thread_ref, token=token, stage=stage):
             return False
         if token:
             with self.active_work_registry_lock:
@@ -501,9 +502,40 @@ def create_app(
     engine_paths = replace(paths, media_archive_dir=config_store.get_media_archive_dir(),
                            model_cache_dir=config_store.get_model_cache_dir())
     engine = CaptureJobEngine(db, engine_paths, registry=registry, adapters=_build_registry(),
-                              corpus_library_dir=config_store.get_corpus_library_dir())
+                              corpus_library_dir=config_store.get_corpus_library_dir(),
+                              proc_manager=proc_manager, config_store=config_store,
+                              media_processor=lambda *a, **kw: process_work_four_tracks(*a, **kw))
     app.state.job_engine = engine
     projection_lock = threading.RLock()
+
+    def _sync_engine_adapters() -> None:
+        if build_adapter_registry is not _ORIG_BUILD_ADAPTER_REGISTRY:
+            engine.adapters = _build_registry()
+            return
+        for pk, ad in engine.adapters.items():
+            if hasattr(ad, "_transport") and douyin_transport is not None:
+                ad._transport = douyin_transport
+            if hasattr(ad, "_http_transport") and douyin_http_transport is not None:
+                ad._http_transport = douyin_http_transport
+            if hasattr(ad, "_resolver") and redownload_resolver is not None:
+                ad._resolver = redownload_resolver
+
+    def _build_execution_config_snapshot() -> dict[str, Any]:
+        cfg_snap = config_store.get_internal()
+        comp = cfg_snap.get("compute") or {}
+        net = cfg_snap.get("network") or {}
+        srv = cfg_snap.get("server") or {}
+        return {
+            "whisper_model": str(comp.get("whisper_model") or "large-v3-turbo"),
+            "device_mode": str(comp.get("device_mode") or "auto"),
+            "asr_language": str(comp.get("asr_language") or "auto"),
+            "output_language": str(comp.get("output_language") or "zh-CN"),
+            "model_mirror": str(net.get("model_mirror") or "hf-mirror"),
+            "youtube_proxy": str(net.get("youtube_proxy") or ""),
+            "min_free_disk_gb": float(srv.get("min_free_disk_gb") or 2.0),
+            "media_archive_dir": str(config_store.get_media_archive_dir()),
+            "model_cache_dir": str(config_store.get_model_cache_dir()),
+        }
 
     def _paused_jobs():
         with db.transaction() as con:
@@ -513,14 +545,21 @@ def create_app(
 
     def _refresh_projection():
         with projection_lock:
-            suspended_store.sync_from_jobs(_paused_jobs(), preserve_legacy=True)
+            paused = _paused_jobs()
+            items_by_job = {j["job_id"]: db.list_items(j["job_id"]) for j in paused}
+            suspended_store.sync_from_jobs(paused, preserve_legacy=True, items_by_job=items_by_job)
 
     invalid_startup_context = False
     if db is not None:
         quarantined = set(paths.tmp_dir.glob("suspended_task.corrupt_*.json"))
         suspended_store.prepare_legacy_import()
         try:
-            run_startup_recovery(db, engine_paths, corpus_library_dir=engine.library)
+            run_startup_recovery(
+                db,
+                engine_paths,
+                corpus_library_dir=engine.library,
+                media_archive_dir=config_store.get_media_archive_dir(),
+            )
             invalid_startup_context = bool(set(paths.tmp_dir.glob("suspended_task.corrupt_*.json")) - quarantined)
             _refresh_projection()
         except DatabaseRecoveryRequiredError as exc:
@@ -628,53 +667,35 @@ def create_app(
 
     def _dispatch(job):
         jid = job["job_id"]
-        kind = job["job_kind"]
-        if kind not in ("single_capture", "redownload_media"):
-            kind = "capture_job"
-        # 接单至工作线程真正注册之间保留占位，覆盖关窗和急停的竞争窗口。
-        reservation = "dispatch:" + jid
-        event = threading.Event()
+        job_gen = job["execution_gen"]
 
-        def worker():
+        def _on_complete(_done_jid, result, exc):
             try:
-                if event.is_set():
-                    result = engine.cancel(jid)
-                else:
-                    result = engine.run_job(jid)
-                _checkpoint(result)
-            except Exception:
-                logging.exception("采集线程异常退出 job_id=%s", jid)
-                with db.transaction() as con:
-                    current = db.get_job_in_tx(con, jid)
-                    if (current["execution_gen"] == job["execution_gen"] and
-                            current["status"] in ("queued", "discovering", "running", "pausing")):
-                        # 发布日志未收敛时必须保留 running 行供启动事务补提交。
-                        if con.execute("SELECT 1 FROM publish_journal WHERE job_id=? AND phase='publishing'",
-                                       (jid,)).fetchone():
-                            app.state.startup_recovery_report = {"ok": False, "code": "DB_RECOVERY_REQUIRED"}
-                            return
-                        con.execute("UPDATE capture_job_items SET status='interrupted', "
-                                    "needs_url_refresh=CASE WHEN platform='douyin' THEN 1 ELSE needs_url_refresh END "
-                                    "WHERE job_id=? AND status='running'", (jid,))
-                        db.update_job_in_tx(con, jid, job["execution_gen"], status="interrupted",
-                                            error_code="WORKER_INTERRUPTED")
-                        db.reconcile_counts_in_tx(con, jid, job["execution_gen"])
+                if exc is not None:
+                    logging.exception("采集线程异常退出 job_id=%s", jid, exc_info=exc)
+                    with db.transaction() as con:
+                        current = db.get_job_in_tx(con, jid)
+                        if (current and current["execution_gen"] == job_gen and
+                                current["status"] in ("queued", "discovering", "running", "pausing")):
+                            if con.execute("SELECT 1 FROM publish_journal WHERE job_id=? AND phase='publishing'",
+                                           (jid,)).fetchone():
+                                app.state.startup_recovery_report = {"ok": False, "code": "DB_RECOVERY_REQUIRED"}
+                                return
+                            con.execute("UPDATE capture_job_items SET status='interrupted', "
+                                        "needs_url_refresh=CASE WHEN platform='douyin' THEN 1 ELSE needs_url_refresh END "
+                                        "WHERE job_id=? AND status='running'", (jid,))
+                            db.update_job_in_tx(con, jid, job_gen, status="interrupted",
+                                                error_code="WORKER_INTERRUPTED")
+                            db.reconcile_counts_in_tx(con, jid, job_gen)
+                elif result is not None:
+                    _checkpoint(result)
             finally:
-                try:
-                    _refresh_projection()
-                finally:
-                    registry.unregister(reservation)
+                _refresh_projection()
 
-        thread = threading.Thread(target=worker, name=f"capture-{jid}")
-        if not registry.try_register(reservation, kind, job["domain"], event, thread):
-            engine.cancel(jid)
-            return _error(503, "SHUTTING_DOWN")
         try:
-            thread.start()
-        except RuntimeError:
-            registry.unregister(reservation)
-            engine.cancel(jid)
-            raise
+            engine.submit_job(jid, on_complete=_on_complete)
+        except JobConflictError:
+            return _error(503, "SHUTTING_DOWN")
         return JSONResponse({"ok": True, "job": job}, status_code=202)
 
     def _submit_capture(payload, kind=None, item_id=""):
@@ -684,17 +705,25 @@ def create_app(
             url = str(payload.get("target_url") or payload.get("url") or "").strip()
             if not isinstance(payload.get("options", {}), dict):
                 raise ValueError("options")
-            options = dict(payload.get("options", {}))
+            options = _build_execution_config_snapshot()
+            options.update(dict(payload.get("options", {})))
             for key in ("auto_consume", "force_full_rescan", "max_items", "since_date", "page_size",
-                        "retain_raw_media", "visual_demo", "threshold", "user_note", "perspective"):
+                        "retain_raw_media", "visual_demo", "threshold", "user_note", "perspective",
+                        "reextract_visual_demo", "local_media_path", "sync_legacy_caller"):
                 if key in payload:
                     options[key] = payload[key]
-            for key in ("auto_consume", "force_full_rescan", "retain_raw_media", "visual_demo"):
+            for key in ("auto_consume", "force_full_rescan", "retain_raw_media", "visual_demo",
+                        "reextract_visual_demo", "sync_legacy_caller"):
                 if key in options and not isinstance(options[key], bool):
                     raise ValueError(key)
+            # P1-05: Optional numeric caps accept omitted / None / "" (use default rules), reject bool / <=0 / non-int
             for key in ("max_items", "page_size", "threshold"):
-                if key in options and (type(options[key]) is not int or options[key] < 1):
-                    raise ValueError(key)
+                if key in options:
+                    val = options[key]
+                    if val is None or (isinstance(val, str) and not val.strip()):
+                        options.pop(key, None)
+                    elif type(val) is not int or val < 1:
+                        raise ValueError(key)
             items = None
             name = str(payload.get("creator_name") or "")
             kind = kind or payload.get("job_kind")
@@ -704,9 +733,12 @@ def create_app(
                     return _error(404, "WORK_NOT_FOUND")
                 domain, slug, platform, url = (record[k] for k in ("domain", "creator_slug", "platform", "canonical_url"))
                 target = "redownload"
-                # 幂等键只绑定作品身份，不绑定重试后会变化的状态、计数或时间。
+                # P1-09: Carry full existing works row metadata in item snapshot (identity keys preserved)
                 items = [{k: record[k] for k in ("platform", "domain", "creator_slug", "harvest_scope",
-                                                "item_id", "work_type", "canonical_url", "work_uid")}]
+                                                "item_id", "work_type", "canonical_url", "work_uid",
+                                                "title", "publish_ts", "publish_date", "duration_sec",
+                                                "source_creator", "user_note", "single_perspective", "is_top")
+                          if k in record}]
             else:
                 domain = validate_safe_slug(payload.get("domain", "tutorial_skills"))
                 adapter = detect_platform_adapter(url, engine.adapters)
@@ -758,19 +790,71 @@ def create_app(
 
     @app.get("/api/jobs/{job_id}")
     def job_details(job_id: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=1000),
-                    page: int | None = Query(None, ge=1)):
+                    page: int | None = Query(None, ge=1), status: str = ""):
         if page:
             offset = (page - 1) * limit
+        clean_status = str(status or "").strip()
         with db.transaction() as con:
             job = db.get_job_in_tx(con, job_id)
             if not job:
                 return _error(404, "JOB_NOT_FOUND")
-            items = [dict(r) for r in con.execute("""SELECT * FROM capture_job_items
-                     WHERE job_id=? ORDER BY seq_index LIMIT ? OFFSET ?""", (job_id, limit, offset))]
+            if clean_status and clean_status != "all":
+                filtered_total = int(con.execute(
+                    "SELECT count(*) FROM capture_job_items WHERE job_id=? AND status=?",
+                    (job_id, clean_status),
+                ).fetchone()[0])
+                items = [dict(r) for r in con.execute(
+                    """SELECT * FROM capture_job_items WHERE job_id=? AND status=?
+                       ORDER BY seq_index LIMIT ? OFFSET ?""",
+                    (job_id, clean_status, limit, offset),
+                )]
+            else:
+                filtered_total = job["total_discovered"]
+                items = [dict(r) for r in con.execute(
+                    """SELECT * FROM capture_job_items WHERE job_id=?
+                       ORDER BY seq_index LIMIT ? OFFSET ?""",
+                    (job_id, limit, offset),
+                )]
             kpi = {k + "_count": job[k + "_count"] for k in ITEM_ALLOWED_TRANSITIONS}
             kpi["difference"] = job["total_discovered"] - sum(kpi.values())
             kpi["total_discovered"] = job["total_discovered"]
-            return dict(ok=True, job=job, kpi=kpi, items=items, offset=offset, limit=limit, total=job["total_discovered"])
+            return dict(
+                ok=True, job=job, kpi=kpi, items=items,
+                offset=offset, limit=limit, total=job["total_discovered"],
+                filtered_total=filtered_total, status_filter=clean_status or "all",
+            )
+
+    @app.post("/api/domains/{domain_slug}/retry_failed", status_code=202)
+    async def domain_retry_failed(domain_slug: str, request: Request) -> JSONResponse:
+        try:
+            body = await request.json() if (request.headers.get("content-length") or "0") != "0" else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return _error(400, "INVALID_PAYLOAD")
+        include_upcoming = bool(body.get("include_upcoming", False))
+        try:
+            safe_domain = validate_safe_slug(domain_slug, field_name="专题")
+            with batch_jobs_lock:
+                if safe_domain in domain_mutating:
+                    return _error(409, "ACTIVE_JOB_CONFLICT")
+                created = engine.retry_domain_failed(safe_domain, include_upcoming=include_upcoming)
+            proc_manager.reset_stop()
+            for j in created:
+                resp = _dispatch(j)
+                if resp.status_code != 202:
+                    return resp
+            _refresh_projection()
+            total_items = sum(int(j.get("total_discovered") or 0) for j in created)
+            return JSONResponse(
+                {"ok": True, "job": created[0], "jobs": created, "total_items": total_items},
+                status_code=202,
+            )
+        except PathTraversalError as exc:
+            return _error(400, "INVALID_DOMAIN", str(exc))
+        except JobConflictError as exc:
+            code = "NO_RETRYABLE_ITEMS" if str(exc) == "NO_RETRYABLE_ITEMS" else "ACTIVE_JOB_CONFLICT"
+            return _error(409, code, str(exc))
 
     def _job_action(job_id, action, archive=False, payload=None):
         job = db.get_job(job_id)
@@ -797,7 +881,7 @@ def create_app(
                 resume = opts.get("resume_discovery", False)
                 if not isinstance(resume, bool):
                     return _error(400, "INVALID_RESUME_DISCOVERY")
-                if job["status"] not in ("failed_fatal", "completed_with_issues"):
+                if job["status"] not in ("failed_fatal", "completed_with_issues", "cancelled"):
                     return _error(409, "JOB_STATE_CONFLICT")
                 with batch_jobs_lock:
                     if job["domain"] in domain_mutating:
@@ -880,11 +964,35 @@ def create_app(
             disk_info = {**check_disk_free_space(arch_dir, min_gb), "low": False}
         except DiskSpaceLowError as exc:
             disk_info = {"free_gb": 0.0, "total_gb": 0.0, "min_free_disk_gb": min_gb, "low": True, "warning": str(exc)}
+        # P2-02: Derive unified runtime task state from TaskRuntimeState + ActiveWorkRegistry + active jobs
+        task_dict = task_state.to_dict()
+        if task_dict.get("status") != "running":
+            reg_ops = registry.snapshot()
+            if reg_ops:
+                first_op = reg_ops[0]
+                task_dict["status"] = "running"
+                task_dict["task_kind"] = str(first_op.get("op_kind") or "capture_job")
+                task_dict["stage"] = str(first_op.get("last_stage") or "running")
+                task_dict["message"] = f"正在执行 {len(reg_ops)} 项后台任务..."
+            else:
+                with db.transaction() as con:
+                    active_job = con.execute(
+                        "SELECT * FROM capture_jobs WHERE status IN ('queued','discovering','running','pausing') ORDER BY updated_at DESC LIMIT 1"
+                    ).fetchone()
+                if active_job:
+                    task_dict["status"] = "running"
+                    task_dict["task_kind"] = str(active_job["job_kind"] or "capture_job")
+                    task_dict["stage"] = str(active_job["status"])
+                    done_n = int(active_job["succeeded_count"] or 0) + int(active_job["skipped_existing_count"] or 0) + int(active_job["skipped_permanent_count"] or 0) + int(active_job["failed_retryable_count"] or 0) + int(active_job["failed_fatal_count"] or 0) + int(active_job["cancelled_count"] or 0)
+                    task_dict["current"] = done_n
+                    task_dict["total"] = int(active_job["total_discovered"] or 0)
+                    task_dict["message"] = f"异步任务运行中（{done_n}/{task_dict['total']}）"
         return {
             "hardware": hw,
             "disk": disk_info,
-            "task": task_state.to_dict(),
+            "task": task_dict,
             "active_pids": proc_manager.active_pids(),
+            "active_ops": registry.snapshot(),
             "db_summary": db.summary(),
             "network_summary": {
                 "douyin_direct_ipv4": bool((cfg.get("network") or {}).get("douyin_direct_ipv4", True)),
@@ -1596,9 +1704,24 @@ def create_app(
             "suspended_tasks": suspended_store.list_all(),
         }
 
-    def _clear_suspended_sync(task_id: str = "") -> JSONResponse:
+    def _clear_suspended_sync(task_id: str = "", *, hide_only: bool = False) -> JSONResponse:
+        # P2-03: By default cancel matching paused_auth DB job(s) so topic mutual exclusion is released cleanly.
+        # Optional hide_only=True suppresses only the current execution_gen projection (for C16 gen-suppression testing).
+        matched_paused = []
+        cancelled_ids = []
         with projection_lock:
-            cleared_count = suspended_store.clear_projection(task_id, paused_jobs=_paused_jobs())
+            paused = _paused_jobs()
+            for job in paused:
+                if not task_id or task_id in (job.get("job_id"), job.get("legacy_task_id")):
+                    matched_paused.append(job)
+            if not hide_only:
+                for job in matched_paused:
+                    try:
+                        engine.cancel(job["job_id"])
+                        cancelled_ids.append(job["job_id"])
+                    except Exception as exc:
+                        logging.warning("放弃挂起任务时取消对应 Job 异常 job_id=%s err=%s", job["job_id"], exc)
+            cleared_count = suspended_store.clear_projection(task_id, paused_jobs=matched_paused)
         reg = _build_registry()
         dy = reg.get("douyin")
         if dy is not None and hasattr(dy, "stop_manual_verification"):
@@ -1610,6 +1733,8 @@ def create_app(
             {
                 "ok": True,
                 "cleared_count": cleared_count,
+                "cancelled_job_ids": cancelled_ids,
+                "hide_only": hide_only,
                 "suspended_task": suspended_store.load(),
                 "suspended_tasks": suspended_store.list_all(),
                 "task": task_state.to_dict(),
@@ -1617,51 +1742,88 @@ def create_app(
             }
         )
 
-    async def _extract_optional_task_id(request: Request) -> tuple[str | None, JSONResponse | None]:
+    async def _extract_optional_task_id(request: Request) -> tuple[str | None, bool, JSONResponse | None]:
         query_tid = str(request.query_params.get("task_id") or "").strip()
+        raw_hide_q = str(request.query_params.get("hide_only") or "").strip().lower()
+        hide_only = raw_hide_q in ("1", "true", "yes")
         raw_bytes = (await request.body()).strip()
         if not raw_bytes:
-            return query_tid, None
+            return query_tid, hide_only, None
         try:
             raw_body = _json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
-            return None, JSONResponse(status_code=400, content={"error": f"Fail-Loud：请求体必须为合法 JSON：{exc}"})
+            return None, False, JSONResponse(status_code=400, content={"error": f"Fail-Loud：请求体必须为合法 JSON：{exc}"})
         if not isinstance(raw_body, dict):
-            return None, JSONResponse(status_code=400, content={"error": "Fail-Loud：请求体必须为 JSON 对象。"})
+            return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：请求体必须为 JSON 对象。"})
         tid_val = raw_body.get("task_id")
         if tid_val is not None and not isinstance(tid_val, str):
-            return None, JSONResponse(status_code=400, content={"error": "Fail-Loud：task_id 必须为字符串。"})
-        return str(tid_val or query_tid).strip(), None
+            return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：task_id 必须为字符串。"})
+        if "hide_only" in raw_body:
+            if not isinstance(raw_body["hide_only"], bool):
+                return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：hide_only 必须为布尔值。"})
+            hide_only = raw_body["hide_only"]
+        return str(tid_val or query_tid).strip(), hide_only, None
 
     @app.delete("/api/tasks/suspended")
     async def delete_suspended_task(request: Request) -> JSONResponse:
-        tid, err_resp = await _extract_optional_task_id(request)
+        tid, hide_only, err_resp = await _extract_optional_task_id(request)
         if err_resp is not None:
             return err_resp
-        return await run_in_threadpool(_clear_suspended_sync, tid or "")
+        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only)
 
     @app.post("/api/tasks/suspended/clear")
     async def clear_suspended_task(request: Request) -> JSONResponse:
-        tid, err_resp = await _extract_optional_task_id(request)
+        tid, hide_only, err_resp = await _extract_optional_task_id(request)
         if err_resp is not None:
             return err_resp
-        return await run_in_threadpool(_clear_suspended_sync, tid or "")
+        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only)
 
     @app.post("/api/tasks/stop")
     def stop_tasks() -> JSONResponse:
+        import time as _time
+
+        deadline = _time.monotonic() + 18.0
         registry.cancel_all()
-        res = proc_manager.stop_all()
+        res = proc_manager.stop_all(timeout=max(1.0, min(10.0, deadline - _time.monotonic())))
         reg = _build_registry()
         dy = reg.get("douyin")
+        douyin_stopped = True
         if dy is not None and hasattr(dy, "stop_manual_verification"):
-            dy.stop_manual_verification(wait_timeout=4.0)
+            try:
+                dy_res = dy.stop_manual_verification(wait_timeout=max(1.0, min(4.0, deadline - _time.monotonic())))
+                douyin_stopped = True if dy_res is None else bool(dy_res)
+            except Exception as exc:
+                logging.warning("停止抖音验证浏览器异常：%s", exc)
+                douyin_stopped = False
+        # P2-02: Wait for registered worker threads to drain within RFC 18s budget
+        while _time.monotonic() < deadline and registry.has_active_work():
+            _time.sleep(0.05)
+        active_remaining = registry.snapshot()
+        lingering = list(res.get("lingering_pids") or [])
+        if hasattr(proc_manager, "unsettled_pids"):
+            for upid in proc_manager.unsettled_pids():
+                if upid not in lingering:
+                    lingering.append(upid)
+        res = {
+            **res,
+            "lingering_pids": sorted(set(lingering)),
+            "douyin_stopped": douyin_stopped,
+            "active_ops_remaining": active_remaining,
+            "stopped": bool(res.get("stopped", True)) and not lingering and douyin_stopped and not active_remaining,
+        }
         with projection_lock:
-            cleared_sus = suspended_store.clear_projection(paused_jobs=_paused_jobs())
+            paused = _paused_jobs()
+            for pj in paused:
+                try:
+                    engine.cancel(pj["job_id"])
+                except Exception:
+                    pass
+            cleared_sus = suspended_store.clear_projection(paused_jobs=paused)
         task_state.last_stop_result = res
         if not res["stopped"] or res.get("watermark_errors"):
             task_state.set(
                 "error",
-                f"停止任务时遇到异常（残留 PID：{res['lingering_pids']}；进度保存异常：{res.get('watermark_errors')}）",
+                f"停止任务时遇到异常（残留 PID：{res['lingering_pids']}；未收敛任务：{len(active_remaining)}；进度保存异常：{res.get('watermark_errors')}）",
             )
             return JSONResponse(
                 status_code=500,
@@ -1827,12 +1989,77 @@ def create_app(
                         job["execution_gen"] == suspended.get("execution_gen") and job["target_url"].strip()
                         and _json.loads(job["cursor_json"]).get("stop_reason") not in ("stopped", "error")):
                     proc_manager.reset_stop()
+                    _sync_engine_adapters()
+                    job_opts = _json.loads(job.get("options_json") or "{}")
                     response = _job_action(job["job_id"], "resume")
-                    if response.status_code == 202:
+                    if response.status_code != 202:
+                        return response
+                    if not job_opts.get("sync_legacy_caller"):
                         return JSONResponse({**_json.loads(response.body), "resumed": True,
                                              "resumed_task_id": task_id, "resumed_task_kind": job["job_kind"],
                                              "suspended_task": suspended_store.load()}, status_code=202)
-                    return response
+                    # Sync legacy caller (e.g. /api/creators/harvest, /api/singles/capture): wait and map back to legacy schema
+                    jid = job["job_id"]
+                    deadline = __import__("time").monotonic() + 300.0
+                    while __import__("time").monotonic() < deadline:
+                        cur = db.get_job(jid)
+                        if cur and cur["status"] not in ("queued", "discovering", "running", "pausing"):
+                            break
+                        __import__("time").sleep(0.03)
+                    final_job = db.get_job(jid) or job
+                    _refresh_projection()
+                    st = final_job["status"]
+                    items = db.list_items(jid)
+                    completed_ids = sorted(
+                        str(r["item_id"]) for r in items if r["status"] in ("succeeded", "skipped_existing")
+                    )
+                    err_msg = str(
+                        next((r.get("error_message") for r in items if r.get("error_message")), "")
+                        or final_job.get("error_summary")
+                        or final_job.get("error_code")
+                        or ""
+                    )
+                    if st == "paused_auth":
+                        task_state.set_if_not_running("waiting_verification", err_msg)
+                        return JSONResponse(status_code=202, content={
+                            "ok": False, "resumed": True, "resumed_task_id": task_id,
+                            "resumed_task_kind": final_job["job_kind"], "status": "waiting_verification",
+                            "creator_slug": final_job["creator_slug"], "processed_count": len(completed_ids),
+                            "message": err_msg, "job_id": jid, "suspended_task": suspended_store.load(),
+                        })
+                    if st == "cancelled":
+                        return JSONResponse(status_code=499, content={
+                            "ok": False, "resumed": True, "status": "stopped", "error": "任务已被用户停止。",
+                            "job_id": jid, "suspended_task": suspended_store.load(),
+                        })
+                    if st not in ("completed", "completed_with_issues"):
+                        if any(k in err_msg for k in ("IDENTITY_CONFLICT", "IDENTITY_MISMATCH", "WORK_UID_MISMATCH", "RefreshIdentityError", "不一致", "拒绝盲选")):
+                            return JSONResponse(status_code=409, content={
+                                "ok": False, "resumed": True, "error": err_msg, "job_id": jid,
+                                "suspended_task": suspended_store.load(),
+                            })
+                        return JSONResponse(status_code=400, content={
+                            "ok": False, "resumed": True, "error": err_msg or "恢复执行失败", "job_id": jid,
+                            "suspended_task": suspended_store.load(),
+                        })
+                    suspended_store.clear_projection(task_id)
+                    proc_n = int(final_job.get("succeeded_count") or len(completed_ids))
+                    task_state.set_if_not_running("idle", f"挂起任务已恢复完成（入库 {proc_n} 条）")
+                    return JSONResponse({
+                        "ok": True,
+                        "status": "completed",
+                        "resumed": True,
+                        "resumed_task_id": task_id,
+                        "resumed_task_kind": final_job["job_kind"],
+                        "creator_slug": final_job["creator_slug"],
+                        "domain": final_job["domain"],
+                        "discovered_count": int(final_job.get("total_discovered") or 0),
+                        "processed_count": proc_n,
+                        "completed_item_ids": completed_ids,
+                        "job_id": jid,
+                        "suspended_task": suspended_store.load(),
+                        "task": task_state.to_dict(),
+                    })
                 invalid_reason = "挂起作业已失效。"
             else:
                 invalid_reason = _validate_suspended_record(suspended, reg)
@@ -2556,6 +2783,32 @@ def create_app(
             if dom_slug:
                 _release_domain_distill(dom_slug)
 
+    def _run_sync_job_and_wait(job_payload: dict[str, Any], kind: str, item_id: str = "") -> tuple[dict[str, Any] | None, JSONResponse | None]:
+        """Submit job through single-slot CaptureJobEngine + publish_journal and wait synchronously (P1-06)."""
+        resp = _submit_capture(job_payload, kind, item_id)
+        if resp.status_code != 202:
+            return None, resp
+        job_data = _json.loads(resp.body).get("job")
+        if not job_data:
+            return None, resp
+        jid = job_data["job_id"]
+        # Wait for the single-slot worker to finish (bounded loop respecting external cancel_event)
+        ext_ev = operation.get().cancel_event if operation.get() is not None else None
+        deadline = __import__("time").monotonic() + 300.0
+        while __import__("time").monotonic() < deadline:
+            cur = db.get_job(jid)
+            if cur and cur["status"] not in ("queued", "discovering", "running", "pausing"):
+                break
+            if ext_ev is not None and ext_ev.is_set():
+                try:
+                    engine.cancel(jid)
+                except Exception:
+                    pass
+                break
+            __import__("time").sleep(0.03)
+        final_job = db.get_job(jid)
+        return final_job, None
+
     def _redownload_media_impl(
         item_id: str,
         body: dict[str, Any],
@@ -2578,7 +2831,8 @@ def create_app(
             )
         record = fresh_after_dom_lock
         reextract = bool(body.get("reextract_visual_demo", False))
-
+        # P1-06 & P1-09: Delegate through CaptureJobEngine + publish_journal (metadata-preserving!)
+        # Keep engine.adapters synced when callers override douyin_transport / redownload_resolver
         cfg = config_store.get_internal()
         min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
         arch_dir = config_store.get_media_archive_dir()
@@ -2588,360 +2842,53 @@ def create_app(
         except DiskSpaceLowError as exc:
             return JSONResponse(status_code=507, content={"error": str(exc)})
 
-        reg = _build_registry()
-        platform = str(record["platform"])
-        adapter = reg.get(platform)
-        if adapter is None:
-            return JSONResponse(status_code=400, content={"error": f"不支持的平台适配器：{platform}"})
+        _sync_engine_adapters()
 
-        canonical_url = str(record["canonical_url"])
-        try:
-            if platform == "douyin":
-                resolved = adapter.resolve_single(
-                    canonical_url,
-                    domain=str(record["domain"]),
-                    creator_slug=str(record["creator_slug"]),
-                    stop_event=operation.get().cancel_event,
-                )
-            else:
-                resolved = _call_compatible(
-                    adapter.resolve_single, canonical_url, domain=str(record["domain"]),
-                    creator_slug=str(record["creator_slug"]), cancel_event=operation.get().cancel_event,
-                )
-        except VerificationRequiredError as exc:
-            if operation.get().cancel_event.is_set():
-                if resume_task_id:
-                    suspended_store.clear(resume_task_id)
-                return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
-            suspended_store.save(
-                task_kind="redownload_media",
-                platform=platform,
-                payload={"item_id": item_id, "work_uid": str(record["work_uid"]), "reextract_visual_demo": reextract},
-                suspend_reason=str(exc),
-                cursor={"canonical_url": canonical_url},
-                task_id=resume_task_id,
-            )
-            task_state.set_if_not_running("waiting_verification", str(exc))
-            return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
-        except ValueError as exc:
-            if "不一致" in str(exc) or "拒绝盲选" in str(exc):
-                return JSONResponse(status_code=409, content={"error": str(exc)})
-            return JSONResponse(status_code=502, content={"error": f"通过 canonical_url 重解析失败：{exc}"})
-        except Exception as exc:
-            return JSONResponse(status_code=502, content={"error": f"通过 canonical_url 重解析失败：{exc}"})
-
-        # H04: Verify resolved identity matches DB record BEFORE staging/replacing ANY file!
-        if resolved.platform and str(resolved.platform).strip() != platform:
-            return JSONResponse(
-                status_code=409,
-                content={"error": f"Fail-Loud：重解析平台不一致（db={platform}, resolved={resolved.platform}），拒绝覆盖归档。"},
-            )
-        if resolved.item_id and str(resolved.item_id).strip() != str(record["item_id"]).strip():
-            return JSONResponse(
-                status_code=409,
-                content={"error": f"Fail-Loud：重解析作品 ID 不一致（db={record['item_id']}, resolved={resolved.item_id}），拒绝覆盖原归档。"},
-            )
-
-        # H03: Stage download to tmp_dir, validate real stream, THEN atomically move into media_archive!
-        import shutil
-        import uuid
-
-        dest_dir = arch_dir / platform / str(record["domain"]) / str(record["harvest_scope"]) / str(record["item_id"])
-        stage_dir = paths.tmp_dir / f"redl_{uuid.uuid4().hex[:8]}"
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        staged_file: Path | None = None
-        staged_images: list[Path] = []
+        job_payload = {
+            **body,
+            "work_uid": str(record["work_uid"]),
+            "item_id": str(record["item_id"]),
+            "reextract_visual_demo": reextract,
+            "sync_legacy_caller": True,
+        }
         work_lk = _get_work_lock(str(record["work_uid"]))
-        work_lk_held = False
-        archive_done = False
-        try:
-            if resolved.work_type == "image" and resolved.image_urls and platform == "douyin":
-                try:
-                    staged_images = adapter.download_images(resolved, stage_dir, stop_event=operation.get().cancel_event)
-                except VerificationRequiredError as exc:
-                    if operation.get().cancel_event.is_set():
-                        if resume_task_id:
-                            suspended_store.clear(resume_task_id)
-                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
-                    suspended_store.save(
-                        task_kind="redownload_media",
-                        platform=platform,
-                        payload={"item_id": item_id, "work_uid": str(record["work_uid"]), "reextract_visual_demo": reextract},
-                        suspend_reason=str(exc),
-                        cursor={"canonical_url": canonical_url},
-                        task_id=resume_task_id,
-                    )
-                    task_state.set_if_not_running("waiting_verification", str(exc))
-                    return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
-                staged_file = staged_images[0]
-            elif resolved.video_url and Path(resolved.video_url).is_file():
-                src_p = Path(resolved.video_url)
-                staged_file = stage_dir / f"{record['item_id']}{src_p.suffix or '.mp4'}"
-                shutil.copy2(src_p, staged_file)
-            elif platform == "youtube" and resolved.video_url.startswith(("http://", "https://")):
-                try:
-                    staged_file = _call_compatible(adapter.download_media, canonical_url, stage_dir,
-                                                   item_id=str(record["item_id"]), cancel_event=operation.get().cancel_event)
-                except VerificationRequiredError as exc:
-                    if operation.get().cancel_event.is_set():
-                        if resume_task_id:
-                            suspended_store.clear(resume_task_id)
-                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
-                    suspended_store.save(
-                        task_kind="redownload_media",
-                        platform=platform,
-                        payload={"item_id": item_id, "work_uid": str(record["work_uid"]), "reextract_visual_demo": reextract},
-                        suspend_reason=str(exc),
-                        cursor={"canonical_url": canonical_url},
-                        task_id=resume_task_id,
-                    )
-                    task_state.set_if_not_running("waiting_verification", str(exc))
-                    return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
-            elif platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
-                try:
-                    staged_file = adapter.download_media(resolved, stage_dir, stop_event=operation.get().cancel_event)
-                except VerificationRequiredError as exc:
-                    if operation.get().cancel_event.is_set():
-                        if resume_task_id:
-                            suspended_store.clear(resume_task_id)
-                        return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
-                    suspended_store.save(
-                        task_kind="redownload_media",
-                        platform=platform,
-                        payload={"item_id": item_id, "work_uid": str(record["work_uid"]), "reextract_visual_demo": reextract},
-                        suspend_reason=str(exc),
-                        cursor={"canonical_url": canonical_url},
-                        task_id=resume_task_id,
-                    )
-                    task_state.set_if_not_running("waiting_verification", str(exc))
-                    return JSONResponse(status_code=202, content={"error": str(exc), "status": "waiting_verification"})
-            else:
-                return JSONResponse(
-                    status_code=422,
-                    content={
-                        "error": "未获取到可归档的真实原视频/原图文件（在线下载需先完成平台登录会话或导入 cookies）。",
-                        "canonical_url": canonical_url,
-                        "media_retained": False,
-                    },
-                )
+        with work_lk:
+            final_job, err_resp = _run_sync_job_and_wait(job_payload, "redownload_media", item_id)
+        if err_resp is not None:
+            return err_resp
+        if final_job is None:
+            return _error(500, "JOB_FAILED", "补下任务未返回终态。")
+        _refresh_projection()
+        if resume_task_id and final_job["status"] == "completed":
+            suspended_store.clear_projection(resume_task_id)
+        st = final_job["status"]
+        err_msg = str(final_job.get("error_summary") or final_job.get("error_code") or "")
+        if st == "paused_auth":
+            task_state.set_if_not_running("waiting_verification", err_msg)
+            return JSONResponse(status_code=202, content={"error": err_msg, "status": "waiting_verification", "job": final_job})
+        if st == "cancelled":
+            return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
+        if st != "completed":
+            items = db.list_items(final_job["job_id"])
+            item_err = str((items[0].get("error_message") if items else "") or err_msg)
+            if any(k in item_err for k in ("IDENTITY_MISMATCH", "IDENTITY_CONFLICT", "RefreshIdentityError", "不一致", "拒绝盲选")):
+                return JSONResponse(status_code=409, content={"error": item_err})
+            if any(k in item_err for k in ("MEDIA_UNAVAILABLE", "MEDIA_CORRUPT", "MediaDecodeError", "ffprobe", "校验失败", "缺少有效视频流", "不支持的归档媒体扩展名")):
+                return JSONResponse(status_code=422, content={"error": item_err, "canonical_url": str(record["canonical_url"]), "media_retained": False})
+            return JSONResponse(status_code=502, content={"error": f"通过 canonical_url 重解析失败：{item_err}"})
 
-            work_lk.acquire()
-            work_lk_held = True
-            # H04: Second verification inside work lock BEFORE creating dest_dir or moving archived files
-            fresh_locked = db.get_by_uid(str(record["work_uid"]))
-            if (
-                fresh_locked is None
-                or str(fresh_locked.get("domain") or "") != dom_slug
-                or str(fresh_locked.get("item_id") or "") != str(record["item_id"])
-                or str(fresh_locked.get("harvest_scope") or "") != str(record["harvest_scope"])
-            ):
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": "作品记录在归档前已失效或归属变更，已拒绝写入归档目录。", "code": "IDENTITY_MISMATCH"},
-                )
-            record = fresh_locked
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            archived_images: list[Path] = []
-            if staged_images:
-                # M03: Transactional swap with backup rollback so old/new image sets never mix or lose old files!
-                archived_file = dest_dir / f"img_01{staged_images[0].suffix.lower()}"
-                img_backup = dest_dir / f".backup_{uuid.uuid4().hex[:8]}"
-                img_backup.mkdir(parents=True, exist_ok=True)
-                backed_imgs: list[tuple[Path, Path]] = []
-                moved_imgs: list[Path] = []
-                img_cleanup_ok = False
-                try:
-                    for old_img in list(dest_dir.glob("img_*")):
-                        if old_img.is_file():
-                            bak = img_backup / old_img.name
-                            old_img.replace(bak)
-                            backed_imgs.append((bak, old_img))
-                    for idx, img_p in enumerate(staged_images, start=1):
-                        dst_img = dest_dir / f"img_{idx:02d}{img_p.suffix.lower()}"
-                        dest_tmp = dest_dir / f".tmp_{uuid.uuid4().hex[:8]}_{dst_img.name}"
-                        try:
-                            shutil.copy2(img_p, dest_tmp)
-                            dest_tmp.replace(dst_img)
-                            moved_imgs.append(dst_img)
-                            archived_images.append(dst_img)
-                        finally:
-                            if dest_tmp.exists():
-                                dest_tmp.unlink()
-                    img_cleanup_ok = True
-                except Exception as exc:
-                    rb_errors: list[str] = []
-                    for mp in moved_imgs:
-                        if mp.exists():
-                            try:
-                                mp.unlink()
-                            except OSError as rm_exc:
-                                rb_errors.append(f"删除新图 {mp.name} 失败: {rm_exc}")
-                    for bak, orig in backed_imgs:
-                        if bak.exists():
-                            try:
-                                bak.replace(orig)
-                            except OSError as rb_exc:
-                                rb_errors.append(f"恢复原图 {orig.name} 失败: {rb_exc}")
-                    if rb_errors:
-                        raise OSError(f"归档图文替换失败且回滚未完全成功，备份已保留在 {img_backup}：{'; '.join(rb_errors)}") from exc
-                    img_cleanup_ok = True
-                    raise
-                finally:
-                    if img_cleanup_ok and img_backup.exists():
-                        shutil.rmtree(img_backup, ignore_errors=True)
-            else:
-                if not staged_file.is_file() or staged_file.stat().st_size == 0:
-                    return JSONResponse(status_code=502, content={"error": "下载媒体文件为空或写入失败。"})
-
-                ext = staged_file.suffix.lower()
-                if ext in (".mp4", ".mkv", ".webm", ".mov", ".avi", ".flv"):
-                    try:
-                        info = probe_media_info(staged_file, app_dir=paths.app_dir, proc_manager=proc_manager)
-                    except Exception as exc:
-                        return JSONResponse(status_code=422, content={"error": f"归档视频流校验失败：{exc}"})
-                    if "video" not in info.streams or info.width <= 0 or info.height <= 0:
-                        return JSONResponse(status_code=422, content={"error": f"文件缺少有效视频流（streams={sorted(info.streams)}），拒绝覆盖旧归档。"})
-                elif ext in (".jpg", ".jpeg", ".png", ".webp"):
-                    from PIL import Image
-
-                    try:
-                        with Image.open(staged_file) as im:
-                            im.verify()
-                        # H03-1: Re-open and fully decode pixels to reject truncated JPEGs!
-                        with Image.open(staged_file) as im2:
-                            im2.load()
-                            if im2.size[0] <= 0 or im2.size[1] <= 0:
-                                raise ValueError("图片尺寸非法")
-                    except Exception as exc:
-                        return JSONResponse(status_code=422, content={"error": f"图片校验失败（可能已截断损坏）：{exc}"})
-                else:
-                    return JSONResponse(status_code=422, content={"error": f"不支持的归档媒体扩展名：{ext}"})
-
-                # M02: Copy to a unique temp file INSIDE dest_dir so replace() is always same-volume atomic!
-                archived_file = dest_dir / f"{record['item_id']}{ext}"
-                dest_tmp = dest_dir / f".tmp_{uuid.uuid4().hex[:8]}_{record['item_id']}{ext}"
-                try:
-                    shutil.copy2(staged_file, dest_tmp)
-                    dest_tmp.replace(archived_file)
-                finally:
-                    if dest_tmp.exists():
-                        dest_tmp.unlink()
-            archive_done = True
-        finally:
-            if stage_dir.exists():
-                shutil.rmtree(stage_dir, ignore_errors=True)
-            if work_lk_held and not archive_done:
-                work_lk_held = False
-                work_lk.release()
-
-        rel_arch = (
-            dest_dir.relative_to(arch_dir).as_posix()
-            if archived_images
-            else archived_file.relative_to(arch_dir).as_posix()
-        )
-        new_ctype = str(record["content_type"])
-        new_kf = int(record["keyframe_count"] or 0)
-        new_md_rel = str(record["output_md_path"] or "")
-        did_reextract = False
-        tr_meta: dict[str, Any] = {}
-
-        try:
-          if reextract and (archived_images or archived_file.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")):
-            # H05-1: Restore authoritative identity fields from DB record so work_uid NEVER drifts!
-            resolved.platform = str(record["platform"])
-            resolved.domain = str(record["domain"])
-            resolved.harvest_scope = str(record["harvest_scope"])  # type: ignore[assignment]
-            resolved.creator_slug = str(record["creator_slug"])
-            resolved.item_id = str(record["item_id"])
-            resolved.user_note = str(record.get("user_note") or "")
-            resolved.single_perspective = str(record.get("single_perspective") or "domain_lens")
-            rebuilt_uid = make_work_uid(
-                resolved.platform,
-                resolved.domain,
-                resolved.harvest_scope,
-                resolved.creator_slug,
-                resolved.item_id,
-            )
-            if rebuilt_uid != str(record["work_uid"]):
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": f"Fail-Loud：重提身份不一致（db={record['work_uid']} != rebuilt={rebuilt_uid}）。"},
-                )
-
-            base_dir = (
-                lib_dir / str(record["domain"]) / "_singles"
-                if record["harvest_scope"] == "single"
-                else lib_dir / str(record["domain"]) / str(record["creator_slug"])
-            )
-            compute = cfg.get("compute") or {}
-            tr = process_work_four_tracks(
-                resolved,
-                raw_dir=base_dir / "raw",
-                keyframes_dir=base_dir / "keyframes" / str(record["item_id"]),
-                images_dir=base_dir / "images" / str(record["item_id"]),
-                media_archive_dir=arch_dir,
-                tmp_dir=paths.tmp_dir,
-                visual_demo=False if archived_images else True,
-                retain_raw_media=True,
-                min_free_disk_gb=min_gb,
-                video_path=None if archived_images else archived_file,
-                image_paths=archived_images or None,
-                asr_language=str(compute.get("asr_language") or "auto"),
-                whisper_model=str(compute.get("whisper_model") or "large-v3-turbo"),
-                device_mode=str(compute.get("device_mode") or "auto"),
-                model_cache_dir=config_store.get_model_cache_dir(),
-                model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
-                app_dir=paths.app_dir,
-                proc_manager=proc_manager,
-                cancel_event=operation.get().cancel_event,
-            )
-            md_path = write_raw_markdown_and_index(
-                corpus_library_dir=lib_dir,
-                work=resolved,
-                content_type=tr.content_type,
-                markdown_body=tr.markdown_body,
-                subtitle_source=tr.subtitle_source,
-                vad_speech_ratio=tr.vad_speech_ratio,
-                transcript_chars=tr.transcript_chars,
-                ocr_chars=tr.ocr_chars,
-                keyframe_count=len(tr.keyframes),
-                media_retained=True,
-            )
-            new_ctype = tr.content_type
-            new_kf = len(tr.keyframes)
-            new_md_rel = md_path.relative_to(lib_dir).as_posix()
-            did_reextract = True
-            tr_meta = {
-                "subtitle_source": tr.subtitle_source,
-                "vad_speech_ratio": tr.vad_speech_ratio,
-                "transcript_chars": tr.transcript_chars,
-                "ocr_status": tr.ocr_status,
-                "ocr_chars": tr.ocr_chars,
-            }
-
-          db.update_media_archive(
-            str(record["work_uid"]),
-            media_archive_rel_path=rel_arch,
-            media_retained=True,
-            content_type=new_ctype,
-            keyframe_count=new_kf,
-            output_md_path=new_md_rel,
-            **tr_meta,
-          )
-        finally:
-          if work_lk_held:
-            work_lk_held = False
-            work_lk.release()
+        updated = db.get_by_uid(str(record["work_uid"])) or record
         return JSONResponse(
             {
                 "ok": True,
                 "work_uid": record["work_uid"],
                 "item_id": record["item_id"],
-                "canonical_url": canonical_url,
-                "media_archive_rel_path": rel_arch,
-                "reextracted": did_reextract,
-                "content_type": new_ctype,
-                "keyframe_count": new_kf,
+                "canonical_url": str(record["canonical_url"]),
+                "media_archive_rel_path": str(updated.get("media_archive_rel_path") or ""),
+                "reextracted": reextract,
+                "content_type": str(updated.get("content_type") or ""),
+                "keyframe_count": int(updated.get("keyframe_count") or 0),
+                "job_id": final_job["job_id"],
             }
         )
 
@@ -3007,485 +2954,99 @@ def create_app(
             retain_raw = bool(payload.get("retain_raw_media", False))
             user_note = str(payload.get("user_note") or "").strip()
             local_media = str(payload.get("local_media_path") or "").strip()
-
             reg = _build_registry()
             adapter = detect_platform_adapter(raw_url, reg)
             parsed = adapter.parse_target(raw_url)
-
             cfg = config_store.get_internal()
             min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
             lib_dir = config_store.get_corpus_library_dir()
             arch_dir = config_store.get_media_archive_dir()
             check_all_target_volumes(lib_dir, paths.tmp_dir, arch_dir, min_free_gb=min_gb)
 
-            md_rel = ""
-            kf_count = 0
-            arch_rel = ""
-            media_to_process: Path | None = Path(local_media) if (local_media and Path(local_media).is_file()) else None
-            images_to_process: list[Path] = []
-            resolved: WorkMetadata | None = None
+            # P1-06: Delegate single_capture to single-slot CaptureJobEngine + publish_journal
+            _sync_engine_adapters()
 
-            import shutil
-            import uuid
+            job_payload = {
+                "url": raw_url,
+                "domain": domain,
+                "platform": parsed.platform,
+                "target_kind": "single",
+                "visual_demo": visual_demo,
+                "retain_raw_media": retain_raw,
+                "user_note": user_note,
+                "perspective": perspective,
+                "local_media_path": local_media,
+                "force_full_rescan": True,
+                "sync_legacy_caller": True,
+            }
+            if payload.get("client_request_id"):
+                job_payload["client_request_id"] = payload["client_request_id"]
+            if payload.get("title"):
+                job_payload["title"] = payload["title"]
 
-            # H04: Resolve real work identity FIRST for short links before computing work_uid or output paths!
-            stage_dl_dir = paths.tmp_dir / f"single_dl_{uuid.uuid4().hex[:10]}"
-            try:
-                if media_to_process is None:
-                    task_state.set_progress(
-                        task_kind="single_capture",
-                        stage="resolving",
-                        message="正在解析链接与作品信息...",
-                        current=1,
-                        total=4,
-                        task_id=task_id,
-                        generation=task_gen,
-                    )
-                    try:
-                        resolve_url = parsed.canonical_url if parsed.item_id else parsed.raw_url
-                        if parsed.platform == "douyin":
-                            resolved = adapter.resolve_single(
-                                resolve_url,
-                                domain=domain,
-                                creator_slug="_singles",
-                                stop_event=operation.get().cancel_event,
-                            )
-                        else:
-                            resolved = _call_compatible(adapter.resolve_single, resolve_url, domain=domain,
-                                                        creator_slug="_singles", cancel_event=operation.get().cancel_event)
-                    except ValueError as exc:
-                        if "不一致" in str(exc) or "拒绝盲选" in str(exc):
-                            return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
-                        raise
-                    except VerificationRequiredError as exc:
-                        if operation.get().cancel_event.is_set():
-                            if resume_task_id:
-                                suspended_store.clear(resume_task_id)
-                            raise InterruptedError("任务已被用户停止。")
-                        suspended_store.save(
-                            task_kind="single_capture",
-                            platform=parsed.platform,
-                            payload=payload,
-                            suspend_reason=str(exc),
-                            cursor={"canonical_url": parsed.canonical_url if parsed.item_id else parsed.raw_url, "item_id": parsed.item_id},
-                            task_id=resume_task_id,
-                        )
-                        if parsed.item_id:
-                            hint_uid = make_work_uid(parsed.platform, domain, "single", "_singles", parsed.item_id)
-                            hint_rec = db.get_by_uid(hint_uid)
-                            if hint_rec and hint_rec.get("status") == "completed":
-                                task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                                return JSONResponse(
-                                    status_code=202,
-                                    content={
-                                        "ok": False,
-                                        "status": "waiting_verification",
-                                        "work_uid": hint_uid,
-                                        "item_id": parsed.item_id,
-                                        "canonical_url": parsed.canonical_url,
-                                        "message": f"{exc}（已保留上一版已完成记录）",
-                                    },
-                                )
-                            tmp_work = WorkMetadata(
-                                platform=parsed.platform,
-                                item_id=parsed.item_id,
-                                domain=domain,
-                                creator_slug="_singles",
-                                work_type=parsed.work_type_hint,  # type: ignore[arg-type]
-                                canonical_url=parsed.canonical_url,
-                                title=str(payload.get("title") or parsed.item_id).strip(),
-                                harvest_scope="single",
-                                user_note=user_note,
-                                single_perspective=perspective,
-                                content_type_hint="visual_demo" if visual_demo else "",
-                            )
-                            ct_tmp = "visual_demo" if visual_demo else ("image_carousel" if tmp_work.work_type == "image" else "speech_standard")
-                            uid_tmp = db.upsert_work(tmp_work, status="waiting_verification", content_type=ct_tmp, error_message=str(exc))
-                            task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                            return JSONResponse(
-                                status_code=202,
-                                content={
-                                    "ok": False,
-                                    "status": "waiting_verification",
-                                    "work_uid": uid_tmp,
-                                    "item_id": parsed.item_id,
-                                    "canonical_url": parsed.canonical_url,
-                                    "message": str(exc),
-                                },
-                            )
-                        task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                        return JSONResponse(
-                            status_code=202,
-                            content={
-                                "ok": False,
-                                "status": "waiting_verification",
-                                "work_uid": "",
-                                "item_id": "",
-                                "canonical_url": parsed.raw_url,
-                                "message": str(exc),
-                            },
-                        )
+            with _get_work_lock(f"{parsed.platform}:{domain}:single:{parsed.item_id or raw_url}"):
+                final_job, err_resp = _run_sync_job_and_wait(job_payload, "single_capture")
+            if err_resp is not None:
+                task_closed = task_state.finish_task(task_id, task_gen, "error", "参数校验未通过") or True
+                return err_resp
+            if final_job is None:
+                task_closed = task_state.finish_task(task_id, task_gen, "error", "单条任务未返回终态") or True
+                return _error(500, "JOB_FAILED", "单条任务未返回终态。")
+            _refresh_projection()
+            if resume_task_id and final_job["status"] == "completed":
+                suspended_store.clear_projection(resume_task_id)
 
-                # H-R2-04: Verify resolved platform & item_id match explicit target BEFORE any download or DB write!
-                if resolved is not None and parsed.item_id:
-                    if resolved.platform != parsed.platform or str(resolved.item_id).strip() != str(parsed.item_id).strip():
-                        return JSONResponse(
-                            status_code=409,
-                            content={
-                                "ok": False,
-                                "error": (
-                                    f"Fail-Loud：解析返回作品身份与目标不一致"
-                                    f"（expected={parsed.platform}:{parsed.item_id}, "
-                                    f"actual={resolved.platform}:{resolved.item_id}），已拒绝下载与写入。"
-                                ),
-                            },
-                        )
-
-                real_item_id = str(
-                    (resolved.item_id if resolved is not None else "")
-                    or parsed.item_id
-                    or (media_to_process.stem if media_to_process is not None else "")
-                ).strip()
-                if not real_item_id or real_item_id == "single_item":
-                    return JSONResponse(
-                        status_code=422,
-                        content={"ok": False, "error": "Fail-Loud：未能解析到真实作品 ID，拒绝写入共用占位身份 single_item。"},
-                    )
-
-                real_canonical = str(
-                    (resolved.canonical_url if resolved is not None and resolved.canonical_url else "") or parsed.canonical_url
-                ).strip()
-                if parsed.platform == "douyin" and "/video/" not in real_canonical and "/note/" not in real_canonical and real_item_id.isdigit():
-                    wt_eff = resolved.work_type if resolved is not None else parsed.work_type_hint
-                    real_canonical = f"https://www.douyin.com/{'note' if wt_eff == 'image' else 'video'}/{real_item_id}"
-
-                work = WorkMetadata(
-                    platform=parsed.platform,
-                    item_id=real_item_id,
-                    domain=domain,
-                    creator_slug="_singles",
-                    work_type=(resolved.work_type if resolved is not None else parsed.work_type_hint),  # type: ignore[arg-type]
-                    canonical_url=real_canonical,
-                    title=str((resolved.title if resolved is not None and resolved.title else "") or payload.get("title") or real_item_id).strip(),
-                    harvest_scope="single",
-                    is_top=bool(resolved.is_top) if resolved is not None else False,
-                    publish_ts=int(resolved.publish_ts or 0) if resolved is not None else 0,
-                    publish_date=str(resolved.publish_date or "00000000") if resolved is not None else "00000000",
-                    duration_sec=float(resolved.duration_sec or 0.0) if resolved is not None else 0.0,
-                    source_creator=str(resolved.source_creator or "") if resolved is not None else "",
-                    chapters=(resolved.chapters if resolved is not None else []),
-                    subtitles=(resolved.subtitles if resolved is not None else []),
-                    video_url=(resolved.video_url if resolved is not None else ""),
-                    video_urls=(resolved.video_urls if resolved is not None else {}),
-                    image_urls=(resolved.image_urls if resolved is not None else []),
-                    user_note=user_note,
-                    single_perspective=perspective,
-                    content_type_hint="visual_demo" if visual_demo else "",
-                )
-                content_type = "visual_demo" if visual_demo else (
-                    "image_carousel" if work.work_type == "image" else "speech_standard"
-                )
-                existing_uid = make_work_uid(work.platform, work.domain, work.harvest_scope, work.creator_slug, work.item_id)
-                existing_rec = db.get_by_uid(existing_uid)
-                has_direct_subs = parsed.platform == "youtube" and any(
-                    (s.text or "").strip() for s in (work.subtitles or [])
-                )
-
-                if media_to_process is None and resolved is not None:
-                    try:
-                        if work.work_type == "image" and work.image_urls and parsed.platform == "douyin":
-                            content_type = "image_carousel"
-                            images_to_process = adapter.download_images(
-                                work, stage_dl_dir, stop_event=operation.get().cancel_event
-                            )
-                        elif resolved.video_url and Path(resolved.video_url).is_file():
-                            media_to_process = Path(resolved.video_url)
-                        elif parsed.platform == "youtube":
-                            if has_direct_subs and not visual_demo and not retain_raw:
-                                media_to_process = None
-                            elif resolved.video_url.startswith(("http://", "https://")):
-                                media_to_process = _call_compatible(adapter.download_media, parsed.canonical_url, stage_dl_dir,
-                                                                    item_id=work.item_id, cancel_event=operation.get().cancel_event)
-                        elif parsed.platform == "douyin" and resolved.video_url.startswith(("http://", "https://")):
-                            groups = build_fallback_stream_groups(work, prefer_clear_720p=visual_demo, max_switches=2)
-                            if not groups:
-                                groups = [[resolved.video_url]]
-                            last_dec_err: Exception | None = None
-                            tr_override = None
-                            target_uid_dy = make_work_uid(work.platform, domain, "single", "_singles", work.item_id)
-                            with _get_work_lock(target_uid_dy):
-                                for grp in groups:
-                                    media_to_process = adapter.download_media(
-                                        work,
-                                        stage_dl_dir,
-                                        candidate_urls=grp,
-                                        prefer_clear_720p=visual_demo,
-                                        stop_event=operation.get().cancel_event,
-                                    )
-                                    try:
-                                        base_dir = lib_dir / domain / "_singles"
-                                        compute = cfg.get("compute") or {}
-                                        task_state.set_progress(
-                                            task_kind="single_capture",
-                                            stage="transcribing",
-                                            message=f"正在转译单条作品 {work.item_id}...",
-                                            current=3,
-                                            total=4,
-                                            task_id=task_id,
-                                            generation=task_gen,
-                                        )
-                                        tr_override = process_work_four_tracks(
-                                            work,
-                                            raw_dir=base_dir / "raw",
-                                            keyframes_dir=base_dir / "keyframes" / work.item_id,
-                                            images_dir=base_dir / "images" / work.item_id,
-                                            media_archive_dir=arch_dir,
-                                            tmp_dir=paths.tmp_dir,
-                                            visual_demo=visual_demo,
-                                            retain_raw_media=retain_raw,
-                                            min_free_disk_gb=min_gb,
-                                            video_path=media_to_process,
-                                            asr_language=str(compute.get("asr_language") or "auto"),
-                                            whisper_model=str(compute.get("whisper_model") or "large-v3-turbo"),
-                                            device_mode=str(compute.get("device_mode") or "auto"),
-                                            model_cache_dir=config_store.get_model_cache_dir(),
-                                            model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
-                                            app_dir=paths.app_dir,
-                                            proc_manager=proc_manager,
-                                            cancel_event=operation.get().cancel_event,
-                                            progress_cb=_make_media_progress_cb(
-                                                "single_capture",
-                                                task_id=task_id,
-                                                generation=task_gen,
-                                                current=3,
-                                                total=4,
-                                                base_msg=f"正在转译单条作品 {work.item_id}...",
-                                            ),
-                                        )
-                                        last_dec_err = None
-                                        break
-                                    except MediaDecodeError as dec_exc:
-                                        last_dec_err = dec_exc
-                                        continue
-                                if last_dec_err is not None:
-                                    raise last_dec_err
-                                if tr_override is not None:
-                                    md_path = write_raw_markdown_and_index(
-                                        corpus_library_dir=lib_dir,
-                                        work=work,
-                                        content_type=tr_override.content_type,
-                                        markdown_body=tr_override.markdown_body,
-                                        subtitle_source=tr_override.subtitle_source,
-                                        vad_speech_ratio=tr_override.vad_speech_ratio,
-                                        transcript_chars=tr_override.transcript_chars,
-                                        ocr_chars=tr_override.ocr_chars,
-                                        keyframe_count=len(tr_override.keyframes),
-                                        media_retained=bool(tr_override.media_archived_path),
-                                    )
-                                    md_rel = md_path.relative_to(lib_dir).as_posix()
-                                    arch_rel = (
-                                        tr_override.media_archived_path.relative_to(arch_dir).as_posix()
-                                        if tr_override.media_archived_path
-                                        else ""
-                                    )
-                                    uid = db.upsert_work(
-                                        work,
-                                        status="completed",
-                                        content_type=tr_override.content_type,
-                                        subtitle_source=tr_override.subtitle_source,
-                                        vad_speech_ratio=tr_override.vad_speech_ratio,
-                                        transcript_chars=tr_override.transcript_chars,
-                                        ocr_status=tr_override.ocr_status,
-                                        ocr_chars=tr_override.ocr_chars,
-                                        keyframe_count=len(tr_override.keyframes),
-                                        output_md_path=md_rel,
-                                        media_archive_rel_path=arch_rel,
-                                        media_retained=bool(arch_rel),
-                                    )
-                            if tr_override is not None:
-                                task_closed = task_state.finish_task(task_id, task_gen, "idle", f"单条 {work.item_id} 已完成转译入库（轨道：{tr_override.content_type}）") or True
-                                return JSONResponse(
-                                    {
-                                        "ok": True,
-                                        "status": "completed",
-                                        "work_uid": uid,
-                                        "item_id": work.item_id,
-                                        "platform": work.platform,
-                                        "canonical_url": work.canonical_url,
-                                        "content_type": tr_override.content_type,
-                                        "perspective": perspective,
-                                        "output_md_path": md_rel,
-                                    }
-                                )
-                    except VerificationRequiredError as exc:
-                        if operation.get().cancel_event.is_set():
-                            if resume_task_id:
-                                suspended_store.clear(resume_task_id)
-                            raise InterruptedError("任务已被用户停止。")
-                        suspended_store.save(
-                            task_kind="single_capture",
-                            platform=parsed.platform,
-                            payload=payload,
-                            suspend_reason=str(exc),
-                            cursor={"canonical_url": parsed.canonical_url, "item_id": work.item_id},
-                            task_id=resume_task_id,
-                        )
-                        if existing_rec and existing_rec.get("status") == "completed":
-                            task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                            return JSONResponse(
-                                status_code=202,
-                                content={
-                                    "ok": False,
-                                    "status": "waiting_verification",
-                                    "work_uid": existing_uid,
-                                    "item_id": work.item_id,
-                                    "canonical_url": work.canonical_url,
-                                    "message": f"{exc}（已保留上一版已完成记录）",
-                                },
-                            )
-                        uid = db.upsert_work(
-                            work,
-                            status="waiting_verification",
-                            content_type=content_type,
-                            error_message=str(exc),
-                        )
-                        task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                        return JSONResponse(
-                            status_code=202,
-                            content={
-                                "ok": False,
-                                "status": "waiting_verification",
-                                "work_uid": uid,
-                                "item_id": work.item_id,
-                                "canonical_url": work.canonical_url,
-                                "message": str(exc),
-                            },
-                        )
-
-                if (
-                    images_to_process
-                    or (media_to_process is not None and media_to_process.is_file())
-                    or (has_direct_subs and not visual_demo and not retain_raw)
-                ):
-                    base_dir = lib_dir / domain / "_singles"
-                    compute = cfg.get("compute") or {}
-                    target_uid = make_work_uid(work.platform, domain, "single", "_singles", work.item_id)
-                    task_state.set_progress(
-                        task_kind="single_capture",
-                        stage="transcribing",
-                        message=f"正在转译单条作品 {work.item_id}...",
-                        current=3,
-                        total=4,
-                        task_id=task_id,
-                        generation=task_gen,
-                    )
-                    with _get_work_lock(target_uid):
-                        tr = process_work_four_tracks(
-                            work,
-                            raw_dir=base_dir / "raw",
-                            keyframes_dir=base_dir / "keyframes" / work.item_id,
-                            images_dir=base_dir / "images" / work.item_id,
-                            media_archive_dir=arch_dir,
-                            tmp_dir=paths.tmp_dir,
-                            visual_demo=visual_demo,
-                            retain_raw_media=retain_raw,
-                            min_free_disk_gb=min_gb,
-                            video_path=media_to_process,
-                            image_paths=images_to_process or None,
-                            asr_language=str(compute.get("asr_language") or "auto"),
-                            whisper_model=str(compute.get("whisper_model") or "large-v3-turbo"),
-                            device_mode=str(compute.get("device_mode") or "auto"),
-                            model_cache_dir=config_store.get_model_cache_dir(),
-                            model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
-                            app_dir=paths.app_dir,
-                            proc_manager=proc_manager,
-                            cancel_event=operation.get().cancel_event,
-                            progress_cb=_make_media_progress_cb(
-                                "single_capture",
-                                task_id=task_id,
-                                generation=task_gen,
-                                current=3,
-                                total=4,
-                                base_msg=f"正在转译单条作品 {work.item_id}...",
-                            ),
-                        )
-                        md_path = write_raw_markdown_and_index(
-                            corpus_library_dir=lib_dir,
-                            work=work,
-                            content_type=tr.content_type,
-                            markdown_body=tr.markdown_body,
-                            subtitle_source=tr.subtitle_source,
-                            vad_speech_ratio=tr.vad_speech_ratio,
-                            transcript_chars=tr.transcript_chars,
-                            ocr_chars=tr.ocr_chars,
-                            keyframe_count=len(tr.keyframes),
-                            media_retained=bool(tr.media_archived_path),
-                        )
-                        content_type = tr.content_type
-                        kf_count = len(tr.keyframes)
-                        md_rel = md_path.relative_to(lib_dir).as_posix()
-                        if tr.media_archived_path:
-                            arch_rel = tr.media_archived_path.relative_to(arch_dir).as_posix()
-                        uid = db.upsert_work(
-                            work,
-                            status="completed",
-                            content_type=content_type,
-                            subtitle_source=tr.subtitle_source,
-                            vad_speech_ratio=tr.vad_speech_ratio,
-                            transcript_chars=tr.transcript_chars,
-                            ocr_status=tr.ocr_status,
-                            ocr_chars=tr.ocr_chars,
-                            keyframe_count=kf_count,
-                            output_md_path=md_rel,
-                            media_archive_rel_path=arch_rel,
-                            media_retained=bool(arch_rel),
-                        )
-                    task_closed = task_state.finish_task(task_id, task_gen, "idle", f"单条 {work.item_id} 已完成转译入库（轨道：{content_type}）") or True
-                    return JSONResponse(
-                        {
-                            "ok": True,
-                            "status": "completed",
-                            "work_uid": uid,
-                            "item_id": work.item_id,
-                            "platform": work.platform,
-                            "canonical_url": work.canonical_url,
-                            "content_type": content_type,
-                            "perspective": perspective,
-                            "output_md_path": md_rel,
-                        }
-                    )
-
-                # M08: No usable media resolved -> return 422 and NEVER overwrite an existing completed record!
-                if existing_rec and existing_rec.get("status") == "completed":
-                    return JSONResponse(
-                        status_code=422,
-                        content={
-                            "ok": False,
-                            "error": "未获取到可用媒体文件（已保留上一版已完成记录）。",
-                            "work_uid": existing_uid,
-                            "canonical_url": work.canonical_url,
-                        },
-                    )
-                uid = db.upsert_work(
-                    work,
-                    status="failed",
-                    content_type=content_type,
-                    error_message="未获取到可用媒体文件",
-                )
+            st = final_job["status"]
+            items = db.list_items(final_job["job_id"])
+            item0 = items[0] if items else None
+            err_msg = str((item0.get("error_message") if item0 else "") or final_job.get("error_summary") or final_job.get("error_code") or "")
+            if st == "cancelled":
+                task_closed = task_state.finish_task(task_id, task_gen, "stopped", "任务已被用户停止。") or True
+                return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
+            if st == "paused_auth":
+                task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", err_msg) or True
                 return JSONResponse(
-                    status_code=422,
+                    status_code=202,
                     content={
                         "ok": False,
-                        "status": "failed",
-                        "work_uid": uid,
-                        "item_id": work.item_id,
-                        "canonical_url": work.canonical_url,
-                        "error": "未获取到可用媒体文件，请检查链接或完成平台登录。",
+                        "status": "waiting_verification",
+                        "work_uid": str((item0.get("work_uid") if item0 else "") or ""),
+                        "item_id": str((item0.get("item_id") if item0 else "") or parsed.item_id),
+                        "canonical_url": parsed.canonical_url if parsed.item_id else parsed.raw_url,
+                        "message": err_msg,
+                        "job_id": final_job["job_id"],
                     },
                 )
-            finally:
-                if stage_dl_dir.exists():
-                    shutil.rmtree(stage_dl_dir, ignore_errors=True)
+            if st not in ("completed", "completed_with_issues") or (item0 and item0.get("status") not in ("succeeded", "skipped_existing")):
+                if any(k in err_msg for k in ("不一致", "IDENTITY_CONFLICT", "IDENTITY_MISMATCH", "WORK_UID_MISMATCH", "RefreshIdentityError")):
+                    task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg) or True
+                    return JSONResponse(status_code=409, content={"ok": False, "error": err_msg})
+                if any(k in err_msg for k in ("未获取到可用媒体", "MEDIA_UNAVAILABLE", "MEDIA_CORRUPT", "缺少可下载直链")):
+                    task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg) or True
+                    return JSONResponse(status_code=422, content={"ok": False, "error": err_msg})
+                task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg) or True
+                return JSONResponse(status_code=400, content={"ok": False, "error": err_msg or "单条采集失败"})
+
+            uid = str(item0["work_uid"]) if item0 else ""
+            rec = db.get_by_uid(uid) if uid else None
+            ctype = str((rec.get("content_type") if rec else "") or "speech_standard")
+            md_rel = str((rec.get("output_md_path") if rec else "") or "")
+            iid = str((rec.get("item_id") if rec else (item0.get("item_id") if item0 else parsed.item_id)) or "")
+            task_closed = task_state.finish_task(task_id, task_gen, "idle", f"单条 {iid} 已完成转译入库（轨道：{ctype}）") or True
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "status": "completed",
+                    "work_uid": uid,
+                    "item_id": iid,
+                    "platform": parsed.platform,
+                    "canonical_url": str((rec.get("canonical_url") if rec else parsed.canonical_url) or parsed.canonical_url),
+                    "content_type": ctype,
+                    "perspective": perspective,
+                    "output_md_path": md_rel,
+                    "job_id": final_job["job_id"],
+                }
+            )
         except InterruptedError as exc:
             if resume_task_id:
                 suspended_store.clear(resume_task_id)
@@ -3551,9 +3112,6 @@ def create_app(
         resume_cursor: dict[str, Any] | None = None,
         resume_task_id: str = "",
     ) -> JSONResponse:
-        import shutil
-        import uuid
-
         try:
             domain = validate_safe_slug(str(payload.get("domain") or "tutorial_skills"), field_name="赛道")
         except PathTraversalError as exc:
@@ -3570,389 +3128,158 @@ def create_app(
         task_closed = False
         try:
             raw_url = str(payload.get("url") or "").strip()
-            since_date = str(payload.get("since_date") or "").strip()
-            raw_max = payload.get("max_items")
-            max_items = int(raw_max) if raw_max not in (None, "", 0, "0") else None
-            force_full_rescan = bool(payload.get("force_full_rescan", False))
-            visual_demo = bool(payload.get("visual_demo", False))
-            retain_raw = bool(payload.get("retain_raw_media", False))
-
             reg = _build_registry()
             adapter = detect_platform_adapter(raw_url, reg)
             parsed = adapter.parse_target(raw_url)
-            creator_slug = _derive_safe_creator_slug(
-                str(payload.get("creator_slug") or ""),
-                str(payload.get("creator_name") or ""),
-                parsed,
-                raw_url,
-            )
             cfg = config_store.get_internal()
-            compute = cfg.get("compute") or {}
             min_gb = float((cfg.get("server") or {}).get("min_free_disk_gb") or 2.0)
             lib_dir = config_store.get_corpus_library_dir()
             arch_dir = config_store.get_media_archive_dir()
             check_all_target_volumes(lib_dir, paths.tmp_dir, arch_dir, min_free_gb=min_gb)
 
-            cursor = dict(resume_cursor or {})
-            discovered: list[WorkMetadata] = [
-                deserialize_work_metadata(w) for w in (cursor.get("discovered_works") or []) if isinstance(w, dict)
-            ]
-            completed_ids: set[str] = {str(x) for x in (cursor.get("completed_item_ids") or [])}
-            needs_refresh_ids: set[str] = {str(x) for x in (cursor.get("needs_refresh_ids") or [])}
-            stop_reason = str(cursor.get("stop_reason") or "completed")
-            discovery_complete = bool(cursor.get("discovery_complete", False))
-            resume_page_index = int(cursor.get("resume_page_index") or 0)
+            # Sync test-injected transports/resolvers/patched registry onto engine.adapters
+            _sync_engine_adapters()
 
-            if not discovery_complete:
-                tracker = IncrementalStopTracker(
-                    threshold=int(payload.get("early_stop_consecutive") or 10),
-                    force_full_rescan=force_full_rescan,
-                    since_date=since_date,
-                    date_stop_consecutive=5,
-                    max_items=max_items,
-                )
-                task_state.set_progress(
-                    task_kind="creator_harvest",
-                    stage="discovering",
-                    message=f"正在扫描创作者 {creator_slug} 主页作品...",
-                    current=0,
-                    total=0,
-                    task_id=task_id,
-                    generation=task_gen,
-                )
-                try:
-                    disc = adapter.discover_works(
-                        parsed.canonical_url,
+            creator_slug = _derive_safe_creator_slug(
+                str(payload.get("creator_slug") or (resume_cursor or {}).get("creator_slug") or ""),
+                str(payload.get("creator_name") or ""),
+                parsed,
+                raw_url,
+            )
+            job_payload: dict[str, Any] = {
+                "url": parsed.canonical_url or raw_url,
+                "domain": domain,
+                "platform": parsed.platform,
+                "target_kind": "creator",
+                "creator_slug": creator_slug,
+                "creator_name": str(payload.get("creator_name") or ""),
+                "force_full_rescan": bool(payload.get("force_full_rescan", False)),
+                "visual_demo": bool(payload.get("visual_demo", False)),
+                "retain_raw_media": bool(payload.get("retain_raw_media", False)),
+                "since_date": str(payload.get("since_date") or ""),
+                "sync_legacy_caller": True,
+            }
+            if payload.get("max_items") is not None and str(payload.get("max_items")).strip() != "":
+                job_payload["max_items"] = payload["max_items"]
+            if payload.get("client_request_id"):
+                job_payload["client_request_id"] = payload["client_request_id"]
+
+            with _get_work_lock(f"{parsed.platform}:{domain}:creator:{creator_slug}"):
+                if resume_cursor and isinstance(resume_cursor.get("discovered_works"), list) and resume_cursor.get("discovered_works"):
+                    # Seed legacy suspended_task.json (without DB job_id) directly into CaptureJobEngine
+                    meta = config_store.get_domain(domain)
+                    if meta and meta["slug"] == domain and meta.get("is_builtin") and not meta.get("hidden"):
+                        (engine.library / domain).mkdir(parents=True, exist_ok=True)
+                    completed_seed = {str(x) for x in (resume_cursor.get("completed_item_ids") or [])}
+                    refresh_seed = {str(x) for x in (resume_cursor.get("needs_refresh_ids") or [])}
+                    seed_works = []
+                    refresh_uids = set()
+                    for w_raw in resume_cursor["discovered_works"]:
+                        if not isinstance(w_raw, dict):
+                            continue
+                        w_obj = deserialize_work_metadata(w_raw)
+                        if w_obj.item_id in completed_seed:
+                            continue
+                        if not w_obj.domain:
+                            w_obj.domain = domain
+                        if not w_obj.creator_slug:
+                            w_obj.creator_slug = creator_slug
+                        if w_obj.item_id in refresh_seed or parsed.platform == "douyin":
+                            refresh_uids.add(make_work_uid(w_obj.platform, w_obj.domain, w_obj.harvest_scope, w_obj.creator_slug, w_obj.item_id))
+                        seed_works.append(w_obj)
+                    opts = _build_execution_config_snapshot()
+                    opts.update({k: job_payload[k] for k in ("force_full_rescan", "visual_demo", "retain_raw_media", "since_date", "sync_legacy_caller")})
+                    if "max_items" in job_payload:
+                        opts["max_items"] = job_payload["max_items"]
+                    disc_done = int(bool(resume_cursor.get("discovery_complete", False)))
+                    seed_jid = uuid4().hex
+                    seed_job = engine.create_job(
+                        job_id=seed_jid,
+                        job_kind="creator_harvest",
+                        target_kind="creator",
+                        platform=parsed.platform,
                         domain=domain,
+                        target_url=job_payload["url"],
                         creator_slug=creator_slug,
-                        tracker=tracker,
-                        is_completed_fn=lambda iid: db.is_completed(parsed.platform, domain, iid),
-                        stop_event=operation.get().cancel_event,
-                        start_page_index=resume_page_index,
-                        seed_works=discovered,
+                        creator_name=job_payload["creator_name"],
+                        options=opts,
+                        items=seed_works,
+                        discovery_complete=disc_done,
+                        cursor_json=_json.dumps({"next_page_index": int(resume_cursor.get("resume_page_index") or 0)}, ensure_ascii=False),
                     )
-                    discovered = _merge_works_preserving_order(discovered, list(disc.works))
-                    stop_reason = disc.stop_reason or "completed"
-                    discovery_complete = bool(disc.extra.get("discovery_complete", True)) and not stop_reason.startswith("incomplete_")
-                    if not discovery_complete and not discovered:
-                        raise RuntimeError(disc.stop_message or f"扫描未获取到有效作品（{stop_reason}），请稍后重试。")
-                except InterruptedError:
-                    if resume_task_id:
-                        suspended_store.clear(resume_task_id)
-                    raise
-                except VerificationRequiredError as exc:
-                    if operation.get().cancel_event.is_set():
-                        if resume_task_id:
-                            suspended_store.clear(resume_task_id)
-                        raise InterruptedError("任务已被用户停止。")
-                    discovered = _merge_works_preserving_order(discovered, list(exc.partial_works or []))
-                    for pw in discovered:
-                        pw.domain = domain
-                        pw.creator_slug = creator_slug
-                        pw.harvest_scope = "creator"
-                        ex_uid = make_work_uid(pw.platform, domain, "creator", creator_slug, pw.item_id)
-                        ex_rec = db.get_by_uid(ex_uid)
-                        if not (ex_rec and ex_rec.get("status") == "completed"):
-                            db.upsert_work(pw, status="waiting_verification", error_message=str(exc))
-                    suspended_store.save(
-                        task_kind="creator_harvest",
-                        platform=parsed.platform,
-                        payload=payload,
-                        suspend_reason=str(exc),
-                        cursor={
-                            "creator_url": parsed.canonical_url,
-                            "canonical_url": parsed.canonical_url,
-                            "creator_slug": creator_slug,
-                            "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                            "completed_item_ids": sorted(completed_ids),
-                            "needs_refresh_ids": sorted(needs_refresh_ids),
-                            "stop_reason": "waiting_verification",
-                            **exc.cursor,
-                            "discovery_complete": False,
-                        },
-                        task_id=resume_task_id,
-                    )
-                    task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "ok": False,
-                            "status": "waiting_verification",
-                            "creator_slug": creator_slug,
-                            "discovered_count": len(discovered),
-                            "processed_count": len(completed_ids),
-                            "message": str(exc),
-                        },
-                    )
-                except Exception:
-                    raise
+                    if refresh_uids:
+                        with db.transaction() as con:
+                            marks = ",".join("?" for _ in refresh_uids)
+                            con.execute(
+                                f"UPDATE capture_job_items SET needs_url_refresh=1 WHERE job_id=? AND work_uid IN ({marks})",
+                                (seed_job["job_id"], *refresh_uids),
+                            )
+                    done_ev = engine.submit_job(seed_job["job_id"])
+                    done_ev.wait(timeout=300.0)
+                    final_job, err_resp = db.get_job(seed_job["job_id"]), None
+                else:
+                    final_job, err_resp = _run_sync_job_and_wait(job_payload, "creator_harvest")
+            if err_resp is not None:
+                task_closed = task_state.finish_task(task_id, task_gen, "error", "参数校验未通过") or True
+                return err_resp
+            if final_job is None:
+                task_closed = task_state.finish_task(task_id, task_gen, "error", "批量任务未返回终态") or True
+                return _error(500, "JOB_FAILED", "批量任务未返回终态。")
+            _refresh_projection()
+            if resume_task_id and final_job["status"] == "completed":
+                suspended_store.clear_projection(resume_task_id)
 
-            base_dir = lib_dir / domain / creator_slug
-            processed_ids: list[str] = []
-            total_disc = len(discovered)
-            for w_idx, work in enumerate(discovered, start=1):
-                if operation.get().cancel_event.is_set():
-                    if resume_task_id:
-                        suspended_store.clear(resume_task_id)
-                    raise InterruptedError("任务已被用户停止。")
-
-                if work.item_id in completed_ids:
-                    continue
-                if not force_full_rescan and db.is_completed(work.platform, domain, work.item_id):
-                    completed_ids.add(work.item_id)
-                    continue
-
-                work.domain = domain
-                work.creator_slug = creator_slug
-                work.harvest_scope = "creator"
-                task_state.set_progress(
-                    task_kind="creator_harvest",
-                    stage="harvesting",
-                    message=f"正在采集第 {w_idx} / {total_disc} 条作品",
-                    current=w_idx,
-                    total=total_disc,
-                    detail=work.title or work.item_id,
-                    task_id=task_id,
-                    generation=task_gen,
+            st = final_job["status"]
+            items = db.list_items(final_job["job_id"])
+            completed_item_ids = sorted(
+                str(r["item_id"]) for r in items if r["status"] in ("succeeded", "skipped_existing")
+            )
+            err_msg = str(
+                final_job.get("error_summary")
+                or next((r.get("error_message") for r in items if r.get("error_message")), "")
+                or final_job.get("error_code")
+                or ""
+            )
+            if st == "cancelled":
+                task_closed = task_state.finish_task(task_id, task_gen, "stopped", "任务已被用户停止。") or True
+                return JSONResponse(status_code=499, content={"error": "任务已被用户停止。", "status": "stopped"})
+            if st == "paused_auth":
+                task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", err_msg) or True
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "ok": False,
+                        "status": "waiting_verification",
+                        "creator_slug": creator_slug,
+                        "discovered_count": int(final_job.get("total_discovered") or 0),
+                        "processed_count": len(completed_item_ids),
+                        "message": err_msg,
+                        "job_id": final_job["job_id"],
+                    },
                 )
-                stage_dir = paths.tmp_dir / f"harvest_{uuid.uuid4().hex[:10]}"
-                try:
-                    # H-R2-04 / H06: Re-resolve expired/suspended Douyin work URLs AND strictly verify platform/item_id!
-                    if work.platform == "douyin" and work.item_id in needs_refresh_ids:
-                        try:
-                            fresh = adapter.resolve_single(work.canonical_url, domain=domain, creator_slug=creator_slug,
-                                                           stop_event=operation.get().cancel_event)
-                        except ValueError as val_exc:
-                            if "不一致" in str(val_exc):
-                                return JSONResponse(status_code=409, content={"ok": False, "error": str(val_exc)})
-                            raise
-                        if fresh.platform != work.platform or str(fresh.item_id).strip() != str(work.item_id).strip():
-                            return JSONResponse(
-                                status_code=409,
-                                content={
-                                    "ok": False,
-                                    "error": (
-                                        f"Fail-Loud：恢复刷新返回作品身份不一致"
-                                        f"（expected={work.platform}:{work.item_id}, actual={fresh.platform}:{fresh.item_id}），"
-                                        "已拒绝下载与覆盖原作品。"
-                                    ),
-                                },
-                            )
-                        if fresh.video_url:
-                            work.video_url = fresh.video_url
-                        if fresh.video_urls:
-                            work.video_urls = fresh.video_urls
-                        if fresh.image_urls:
-                            work.image_urls = fresh.image_urls
-                        needs_refresh_ids.discard(work.item_id)
+            if st == "failed_fatal":
+                if any(k in err_msg for k in ("IDENTITY_CONFLICT", "IDENTITY_MISMATCH", "WORK_UID_MISMATCH", "RefreshIdentityError", "不一致", "拒绝盲选")):
+                    task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg) or True
+                    return JSONResponse(status_code=409, content={"ok": False, "error": err_msg, "job_id": final_job["job_id"]})
+                task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg) or True
+                return JSONResponse(status_code=400, content={"ok": False, "error": err_msg or "批量采集失败", "job_id": final_job["job_id"]})
+            if st == "interrupted":
+                task_closed = task_state.finish_task(task_id, task_gen, "error", err_msg or "采集任务中断") or True
+                return JSONResponse(status_code=400, content={"ok": False, "error": err_msg or "采集任务中断", "job_id": final_job["job_id"]})
 
-                    # M3-05: Hold work-level lock across ALL media processing + Markdown + DB commit!
-                    target_h_uid = make_work_uid(work.platform, domain, "creator", creator_slug, work.item_id)
-                    with _get_work_lock(target_h_uid):
-                        images_list: list[Path] = []
-                        video_path: Path | None = None
-                        has_direct_subs = False
-                        if work.work_type == "image" and work.image_urls and work.platform == "douyin":
-                            images_list = adapter.download_images(work, stage_dir, stop_event=operation.get().cancel_event)
-                        elif work.platform == "douyin":
-                            groups = build_fallback_stream_groups(work, prefer_clear_720p=visual_demo, max_switches=2)
-                            if not groups and work.video_url:
-                                groups = [[work.video_url]]
-                            if not groups:
-                                raise RuntimeError(f"作品 {work.item_id} 缺少可下载媒体直链。")
-                            last_err: Exception | None = None
-                            for grp in groups:
-                                try:
-                                    video_path = adapter.download_media(
-                                        work,
-                                        stage_dir,
-                                        candidate_urls=grp,
-                                        prefer_clear_720p=visual_demo,
-                                        stop_event=operation.get().cancel_event,
-                                    )
-                                except (VerificationRequiredError, InterruptedError):
-                                    raise
-                                except Exception as dl_exc:
-                                    last_err = dl_exc
-                                    continue
-                                try:
-                                    tr = process_work_four_tracks(
-                                        work,
-                                        raw_dir=base_dir / "raw",
-                                        keyframes_dir=base_dir / "keyframes" / work.item_id,
-                                        images_dir=base_dir / "images" / work.item_id,
-                                        media_archive_dir=arch_dir,
-                                        tmp_dir=paths.tmp_dir,
-                                        visual_demo=visual_demo,
-                                        retain_raw_media=retain_raw,
-                                        min_free_disk_gb=min_gb,
-                                        video_path=video_path,
-                                        asr_language=str(compute.get("asr_language") or "auto"),
-                                        whisper_model=str(compute.get("whisper_model") or "large-v3-turbo"),
-                                        device_mode=str(compute.get("device_mode") or "auto"),
-                                        model_cache_dir=config_store.get_model_cache_dir(),
-                                        model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
-                                        app_dir=paths.app_dir,
-                                        proc_manager=proc_manager,
-                                        cancel_event=operation.get().cancel_event,
-                                        progress_cb=_make_media_progress_cb(
-                                            "creator_harvest",
-                                            task_id=task_id,
-                                            generation=task_gen,
-                                            current=w_idx,
-                                            total=total_disc,
-                                            base_msg=f"正在采集第 {w_idx} / {total_disc} 条作品",
-                                        ),
-                                    )
-                                    last_err = None
-                                    break
-                                except MediaDecodeError as dec_exc:
-                                    last_err = dec_exc
-                                    continue
-                            if last_err is not None:
-                                raise last_err
-                        elif work.platform == "youtube":
-                            # P0-5: YouTube batch subtitle fast-path (skip download & Whisper when subtitles exist)
-                            if not work.subtitles and hasattr(adapter, "fetch_subtitles_via_ytdlp"):
-                                sub = _normalize_subtitle_fetch_result(_call_compatible(
-                                    adapter.fetch_subtitles_via_ytdlp, work.canonical_url, stage_dir / "subs",
-                                    cancel_event=operation.get().cancel_event))
-                                if sub.status == "auth_required":
-                                    raise VerificationRequiredError(sub.error_code)
-                                if sub.status == "permanent_unavailable":
-                                    raise RuntimeError(sub.error_code)
-                                if sub.status not in ("ok", "no_tracks"):
-                                    logging.warning("字幕提取失败，旧同步入口将尝试原片转写 %s", sub.error_code)
-                                work.subtitles = sub.segments
-                            has_direct_subs = any((s.text or "").strip() for s in (work.subtitles or []))
-                            if has_direct_subs and not visual_demo and not retain_raw:
-                                video_path = None
-                            else:
-                                video_path = _call_compatible(
-                                    adapter.download_media, work.canonical_url, stage_dir, item_id=work.item_id,
-                                    cancel_event=operation.get().cancel_event
-                                )
-
-                        if images_list or (work.platform != "douyin" and (video_path is not None or (has_direct_subs and not visual_demo and not retain_raw))):
-                            tr = process_work_four_tracks(
-                                work,
-                                raw_dir=base_dir / "raw",
-                                keyframes_dir=base_dir / "keyframes" / work.item_id,
-                                images_dir=base_dir / "images" / work.item_id,
-                                media_archive_dir=arch_dir,
-                                tmp_dir=paths.tmp_dir,
-                                visual_demo=visual_demo,
-                                retain_raw_media=retain_raw,
-                                min_free_disk_gb=min_gb,
-                                video_path=video_path,
-                                image_paths=images_list or None,
-                                asr_language=str(compute.get("asr_language") or "auto"),
-                                whisper_model=str(compute.get("whisper_model") or "large-v3-turbo"),
-                                device_mode=str(compute.get("device_mode") or "auto"),
-                                model_cache_dir=config_store.get_model_cache_dir(),
-                                model_mirror=str((cfg.get("network") or {}).get("model_mirror") or "hf-mirror"),
-                                app_dir=paths.app_dir,
-                                proc_manager=proc_manager,
-                                cancel_event=operation.get().cancel_event,
-                                progress_cb=_make_media_progress_cb(
-                                    "creator_harvest",
-                                    task_id=task_id,
-                                    generation=task_gen,
-                                    current=w_idx,
-                                    total=total_disc,
-                                    base_msg=f"正在采集第 {w_idx} / {total_disc} 条作品",
-                                ),
-                            )
-
-                        md_path = write_raw_markdown_and_index(
-                            corpus_library_dir=lib_dir,
-                            work=work,
-                            content_type=tr.content_type,
-                            markdown_body=tr.markdown_body,
-                            subtitle_source=tr.subtitle_source,
-                            vad_speech_ratio=tr.vad_speech_ratio,
-                            transcript_chars=tr.transcript_chars,
-                            ocr_chars=tr.ocr_chars,
-                            keyframe_count=len(tr.keyframes),
-                            media_retained=bool(tr.media_archived_path),
-                        )
-                        arch_rel = tr.media_archived_path.relative_to(arch_dir).as_posix() if tr.media_archived_path else ""
-                        db.upsert_work(
-                            work,
-                            status="completed",
-                            content_type=tr.content_type,
-                            subtitle_source=tr.subtitle_source,
-                            vad_speech_ratio=tr.vad_speech_ratio,
-                            transcript_chars=tr.transcript_chars,
-                            ocr_status=tr.ocr_status,
-                            ocr_chars=tr.ocr_chars,
-                            keyframe_count=len(tr.keyframes),
-                            output_md_path=md_path.relative_to(lib_dir).as_posix(),
-                            media_archive_rel_path=arch_rel,
-                            media_retained=bool(arch_rel),
-                        )
-                    completed_ids.add(work.item_id)
-                    processed_ids.append(work.item_id)
-                except InterruptedError:
-                    if resume_task_id:
-                        suspended_store.clear(resume_task_id)
-                    raise
-                except VerificationRequiredError as exc:
-                    if operation.get().cancel_event.is_set():
-                        if resume_task_id:
-                            suspended_store.clear(resume_task_id)
-                        raise InterruptedError("任务已被用户停止。")
-                    needs_refresh_ids.add(work.item_id)
-                    ex_uid = make_work_uid(work.platform, domain, "creator", creator_slug, work.item_id)
-                    ex_rec = db.get_by_uid(ex_uid)
-                    if not (ex_rec and ex_rec.get("status") == "completed"):
-                        db.upsert_work(work, status="waiting_verification", error_message=str(exc))
-                    suspended_store.save(
-                        task_kind="creator_harvest",
-                        platform=parsed.platform,
-                        payload=payload,
-                        suspend_reason=str(exc),
-                        cursor={
-                            "creator_url": parsed.canonical_url,
-                            "canonical_url": work.canonical_url or parsed.canonical_url,
-                            "creator_slug": creator_slug,
-                            "discovered_works": [serialize_work_metadata(w) for w in discovered],
-                            "completed_item_ids": sorted(completed_ids),
-                            "needs_refresh_ids": sorted(needs_refresh_ids),
-                            "stop_reason": "waiting_verification",
-                            "discovery_complete": True,
-                        },
-                        task_id=resume_task_id,
-                    )
-                    task_closed = task_state.finish_task(task_id, task_gen, "waiting_verification", str(exc)) or True
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "ok": False,
-                            "status": "waiting_verification",
-                            "creator_slug": creator_slug,
-                            "discovered_count": len(discovered),
-                            "processed_count": len(completed_ids),
-                            "message": str(exc),
-                        },
-                    )
-                except Exception:
-                    raise
-                finally:
-                    if stage_dir.exists():
-                        shutil.rmtree(stage_dir, ignore_errors=True)
-
-            task_closed = task_state.finish_task(task_id, task_gen, "idle", f"创作者 {creator_slug} 采集完成（本轮入库 {len(processed_ids)} 条）") or True
+            proc_n = int(final_job.get("succeeded_count") or 0)
+            task_closed = task_state.finish_task(task_id, task_gen, "idle", f"创作者 {creator_slug} 采集完成（本轮入库 {proc_n} 条）") or True
             return JSONResponse(
                 {
                     "ok": True,
                     "status": "completed",
                     "creator_slug": creator_slug,
                     "domain": domain,
-                    "discovered_count": len(discovered),
-                    "processed_count": len(processed_ids),
-                    "completed_item_ids": sorted(completed_ids),
-                    "stop_reason": stop_reason,
+                    "discovered_count": int(final_job.get("total_discovered") or 0),
+                    "processed_count": proc_n,
+                    "completed_item_ids": completed_item_ids,
+                    "stop_reason": str(final_job.get("discovery_stop_reason") or "completed"),
+                    "job_id": final_job["job_id"],
                 }
             )
         except InterruptedError as exc:

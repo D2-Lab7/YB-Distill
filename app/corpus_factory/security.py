@@ -343,3 +343,122 @@ def assert_no_reparse_point(path: Path, base_dir: Path | None = None) -> None:
     for part in (*reversed(target.parents), target):
         if is_reparse_point(part):
             raise PathTraversalError(f"禁止重解析点或符号链接：{part}")
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = 2 * 1024 * 1024, backup_count: int = 3) -> None:
+    try:
+        if not log_path.is_file() or log_path.stat().st_size < max_bytes:
+            return
+        for idx in range(backup_count, 0, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx}" if idx > 1 else log_path.name)
+            dst = log_path.with_name(f"{log_path.name}.{idx + 1}")
+            if idx == backup_count:
+                src.unlink(missing_ok=True)
+            elif src.is_file():
+                os.replace(src, dst)
+        if log_path.is_file():
+            os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+    except OSError:
+        pass
+
+
+class BootLogWriter:
+    """Thread-safe, rotating, secret-scrubbing stream safe for pythonw.exe / no-console hosts."""
+
+    def __init__(self, log_path: Path, *, max_bytes: int = 2 * 1024 * 1024, backup_count: int = 3) -> None:
+        self.log_path = Path(log_path)
+        self.max_bytes = int(max_bytes)
+        self.backup_count = int(backup_count)
+        self._lock = threading.Lock()
+        self.encoding = "utf-8"
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def write(self, data: str | bytes) -> int:
+        if data is None:
+            return 0
+        text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else str(data)
+        if not text:
+            return 0
+        clean = scrub_sensitive_text(text)
+        with self._lock:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                _rotate_log_if_needed(self.log_path, self.max_bytes, self.backup_count)
+                with self.log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(clean)
+            except OSError:
+                pass
+        return len(text)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        return None
+
+
+def append_boot_log(log_path: Path, component: str, message: str) -> None:
+    """Append a timestamped, scrubbed diagnostic line to desktop_boot.log with rotation."""
+    clean = scrub_sensitive_text(str(message or "")).rstrip("\r\n")
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    writer = BootLogWriter(log_path)
+    writer.write(f"[{stamp}] [{component}] {clean}\n")
+
+
+def configure_safe_stdio_and_boot_log(paths: Any, component: str) -> tuple[Path, BootLogWriter]:
+    """Ensure desktop_boot.log is initialized and sys.stdout/sys.stderr are never None."""
+    log_path = Path(paths.logs_dir) / "desktop_boot.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    writer = BootLogWriter(log_path)
+    redirect = os.environ.get("CF_REDIRECT_STDIO_TO_LOG") == "1"
+    if redirect or sys.stdout is None:
+        sys.stdout = writer  # type: ignore[assignment]
+    if redirect or sys.stderr is None:
+        sys.stderr = writer  # type: ignore[assignment]
+    append_boot_log(log_path, component, f"boot stdio ready pid={os.getpid()} redirect={redirect}")
+    return log_path, writer
+
+
+def build_safe_uvicorn_log_config() -> dict[str, Any]:
+    """Return a uvicorn logging dictConfig that never invokes sys.stderr.isatty()."""
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {
+                "format": "%(asctime)s %(levelname)s %(name)s: %(message)s",
+            },
+            "access": {
+                "format": "%(asctime)s %(levelname)s access: %(message)s",
+            },
+        },
+        "handlers": {
+            "default": {
+                "formatter": "default",
+                "class": "logging.StreamHandler",
+                "stream": "ext://sys.stderr",
+            },
+            "access": {
+                "formatter": "access",
+                "class": "logging.StreamHandler",
+                "stream": "ext://sys.stdout",
+            },
+        },
+        "loggers": {
+            "uvicorn": {"handlers": ["default"], "level": "WARNING", "propagate": False},
+            "uvicorn.error": {"level": "WARNING", "propagate": True},
+            "uvicorn.access": {"handlers": ["access"], "level": "WARNING", "propagate": False},
+        },
+    }

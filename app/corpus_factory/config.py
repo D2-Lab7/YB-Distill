@@ -11,7 +11,7 @@ from urllib.parse import urlparse, urlunparse
 
 import yaml
 
-from corpus_factory.paths import RuntimePaths, resolve_configured_dir
+from corpus_factory.paths import RuntimePaths, resolve_configured_dir, resolve_configured_dir_raw
 from corpus_factory.security import validate_safe_slug
 
 VALID_WHISPER_MODELS = ("small", "medium", "large-v3-turbo")
@@ -411,6 +411,18 @@ class ConfigStore:
         p = resolve_configured_dir(raw, self.paths.repo_root, self.paths.model_cache_dir)
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    def get_corpus_library_dir_raw(self) -> Path:
+        raw = str(self._data.get("paths", {}).get("corpus_library_dir", "") or "")
+        return resolve_configured_dir_raw(raw, self.paths.repo_root, self.paths.default_corpus_library_dir)
+
+    def get_media_archive_dir_raw(self) -> Path:
+        raw = str(self._data.get("paths", {}).get("media_archive_dir", "") or "")
+        return resolve_configured_dir_raw(raw, self.paths.repo_root, self.paths.media_archive_dir)
+
+    def get_model_cache_dir_raw(self) -> Path:
+        raw = str(self._data.get("paths", {}).get("model_cache_dir", "") or "")
+        return resolve_configured_dir_raw(raw, self.paths.repo_root, self.paths.model_cache_dir)
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(patch, dict):

@@ -127,6 +127,7 @@ def process_work_four_tracks(
     progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
     cancel_event=None,
     staged_dir: Path | None = None,
+    media_staged_dir: Path | None = None,
 ) -> DeliveryResult:
     """Execute the four-track adaptive translation pipeline with disk guard & WinError-safe cleanup."""
     def check():
@@ -135,11 +136,16 @@ def process_work_four_tracks(
 
     check()
     targets = {"images_dir": images_dir, "keyframes_dir": keyframes_dir, "media_archive": media_archive_dir}
+    media_stage_root = media_archive_dir
     if staged_dir is not None:
         staged_dir = Path(staged_dir)
         images_dir = staged_dir / "images"
         keyframes_dir = staged_dir / "keyframes"
-        media_archive_dir = staged_dir / "media"
+        media_stage_root = Path(media_staged_dir) if media_staged_dir is not None else (staged_dir / "media")
+        media_archive_dir = media_stage_root
+    elif media_staged_dir is not None:
+        media_stage_root = Path(media_staged_dir)
+        media_archive_dir = media_stage_root
     else:
         raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -168,15 +174,18 @@ def process_work_four_tracks(
                     result.markdown_body = result.markdown_body.replace(
                         "](" + _rel_md_path(asset, raw_dir) + ")",
                         "](" + _rel_md_path(target / asset.name, raw_dir) + ")")
-            if result.media_archived_path:
-                source = result.media_archived_path
-                target = targets["media_archive"] / source.relative_to(media_archive_dir)
-                result.artifacts.append(dict(kind="media_archive", staged_path=source, target_path=target))
+        if (staged_dir is not None or media_staged_dir is not None) and result.media_archived_path:
+            source = result.media_archived_path
+            target = targets["media_archive"] / source.relative_to(media_stage_root)
+            result.artifacts.append(dict(kind="media_archive", staged_path=source, target_path=target))
         return result
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     # Check disk free space across all actual target write volumes (M01)
-    check_all_target_volumes(staged_dir or raw_dir, tmp_dir, targets["media_archive"], min_free_gb=min_free_disk_gb)
+    vol_checks = [staged_dir or raw_dir, tmp_dir, targets["media_archive"]]
+    if media_staged_dir is not None:
+        vol_checks.append(Path(media_staged_dir))
+    check_all_target_volumes(*vol_checks, min_free_gb=min_free_disk_gb)
 
     # Track 1: image_carousel -> strictly skip ALL audio/video/ffmpeg/whisper pipelines
     if work.work_type == "image" or image_paths:

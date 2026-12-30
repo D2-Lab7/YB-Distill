@@ -176,7 +176,7 @@ class SuspendedTaskStore:
                 tmp.replace(self._suppression)
             return self.clear(task_id)
 
-    def sync_from_jobs(self, paused_jobs, *, preserve_legacy: bool = False) -> None:
+    def sync_from_jobs(self, paused_jobs, *, preserve_legacy: bool = False, items_by_job: dict | None = None) -> None:
         with self._lock:
             tasks = {}
             if preserve_legacy and self.file_path.is_file():
@@ -194,9 +194,32 @@ class SuspendedTaskStore:
                 payload = json.loads(job.get("options_json") or "{}")
                 payload.update(domain=job["domain"], url=job.get("target_url", ""),
                                creator_slug=job.get("creator_slug", ""))
+                cursor = json.loads(job.get("cursor_json") or "{}")
+                if not isinstance(cursor, dict):
+                    cursor = {}
+                if items_by_job and jid in items_by_job:
+                    job_items = items_by_job[jid] or []
+                    if "discovered_works" not in cursor:
+                        disc = []
+                        for it in job_items:
+                            raw_meta = it.get("metadata_json")
+                            if raw_meta:
+                                try:
+                                    disc.append(json.loads(raw_meta))
+                                except Exception:
+                                    pass
+                        cursor["discovered_works"] = disc
+                    if "completed_item_ids" not in cursor:
+                        cursor["completed_item_ids"] = sorted(
+                            str(it.get("item_id") or "")
+                            for it in job_items
+                            if it.get("status") in ("succeeded", "skipped_existing") and it.get("item_id")
+                        )
+                cursor.setdefault("discovery_complete", bool(job.get("discovery_complete")))
+                cursor.setdefault("resume_page_index", int(cursor.get("next_page_index") or 0))
                 tasks[tid] = dict(task_id=tid, job_id=jid, execution_gen=gen,
                                   task_kind=job["job_kind"], platform=job["platform"], payload=payload,
-                                  cursor=json.loads(job.get("cursor_json") or "{}"),
+                                  cursor=cursor,
                                   suspend_reason=job.get("error_summary", ""),
                                   suspended_at=job.get("paused_at") or job.get("updated_at"))
             self._write_all_unlocked(tasks)

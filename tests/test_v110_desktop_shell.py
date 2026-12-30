@@ -277,6 +277,10 @@ def test_c14_two_phase_close_protects_all_six_op_kinds(op_kind: str, tmp_path: P
     reg.unregister(f"op_{op_kind}")
     assert finalized.wait(timeout=3.0)
     assert coord.state == CloseState.READY_TO_DESTROY
+    # P1-03: _final_close_approved MUST stay False until STA disposes tray and calls approve_final_close()
+    assert coord.final_close_approved is False
+    assert coord.can_release_process_locks() is False
+    assert coord.approve_final_close() is True
     assert coord.can_release_process_locks() is True
     assert coord.handle_closing_event() is True
 
@@ -754,3 +758,349 @@ def test_real_pywebview_webview2_window_smoke_and_profile_bytes(tmp_path: Path) 
     total_bytes = sum(p.stat().st_size for p in files)
     assert len(files) > 0 and total_bytes > 0
     print(f"\n[P2-08] WebView2 first-launch profile: {len(files)} files, {total_bytes} bytes")
+
+
+def test_stage5_r2_fts5_probe_and_ps_script_safety() -> None:
+    """P0-02: Shared verify_fts5_available() works and PS scripts contain zero broken temp._fts5_probe MATCH."""
+    from corpus_factory.db import verify_fts5_available
+
+    assert verify_fts5_available() is True
+    for rel in ("scripts/build_portable.ps1", "scripts/verify_portable_cleanroom.ps1"):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "temp._fts5_probe MATCH" not in txt, f"Broken FTS5 MATCH syntax remains in {rel}"
+        assert "verify_fts5_available" in txt, f"Missing shared FTS5 probe call in {rel}"
+
+    # Verify the exact single-quoted PowerShell invocation works cleanly (PS strips bare double quotes inside -c arg)
+    ps_cmd = (
+        "& '" + str(sys.executable) + "' -B -c "
+        "'import sys; sys.path.insert(0, sys.argv[1]); from corpus_factory.db import verify_fts5_available; "
+        "print(chr(70)+chr(84)+chr(83)+chr(53)+chr(95)+chr(79)+chr(75) if verify_fts5_available() else chr(70))' "
+        "'" + str(REPO_ROOT / "app") + "'"
+    )
+    proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0 and proc.stdout.strip() == "FTS5_OK", f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_stage5_r2_close_coordinator_all_gates_and_single_worker(tmp_path: Path) -> None:
+    """P1-01/02/03/07: uvicorn alive, WAL busy, douyin unstopped, concurrent shutdown, DRAIN_BLOCKED retry."""
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    paths.ensure_dirs()
+    paths.instance_file_path.write_text(json.dumps({"pid": os.getpid(), "mode": "desktop"}), encoding="utf-8")
+    paths.wake_key_path.write_text("wake_secret", encoding="utf-8")
+
+    # 1. Two concurrent request_idle_shutdown() calls MUST start exactly 1 drain worker
+    reg_race = ActiveWorkRegistry()
+    barrier = threading.Barrier(2)
+    started = threading.Event()
+    finalized = threading.Event()
+    coord_race = DesktopCloseCoordinator(
+        active_work_registry=reg_race,
+        paths=paths,
+        finalize_sta_close_fn=lambda: finalized.set(),
+        save_window_state_fn=lambda: (started.set(), time.sleep(0.1)),
+        drain_timeout_sec=1.0,
+        shutdown_budget_sec=2.0,
+    )
+    results = []
+    def _req():
+        barrier.wait()
+        results.append(coord_race.request_idle_shutdown())
+    t1 = threading.Thread(target=_req)
+    t2 = threading.Thread(target=_req)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert sum(1 for r in results if r.get("ok") is True) == 1
+    assert coord_race._drain_worker_count == 1
+    assert finalized.wait(timeout=3.0)
+    assert coord_race.final_close_approved is False
+    assert coord_race.approve_final_close() is True
+
+    # 2. Alive uvicorn thread MUST enter DRAIN_BLOCKED and retain instance/wake files
+    paths.instance_file_path.write_text(json.dumps({"pid": os.getpid(), "mode": "desktop"}), encoding="utf-8")
+    paths.wake_key_path.write_text("wake_secret", encoding="utf-8")
+    stop_uv = threading.Event()
+    uv_thread = threading.Thread(target=stop_uv.wait, daemon=True)
+    uv_thread.start()
+    blocked_uv = threading.Event()
+    reg_uv = ActiveWorkRegistry()
+    coord_uv = DesktopCloseCoordinator(
+        active_work_registry=reg_uv,
+        paths=paths,
+        uvicorn_server=SimpleNamespace(should_exit=False),
+        uvicorn_thread=uv_thread,
+        prompt_drain_blocked_fn=lambda _o, _p, _l, cb: (blocked_uv.set(), cb("return_readonly")),
+        finalize_sta_close_fn=lambda: None,
+        drain_timeout_sec=0.2,
+        shutdown_budget_sec=0.4,
+    )
+    try:
+        assert coord_uv.handle_closing_event() is False
+        assert blocked_uv.wait(timeout=3.0)
+        assert coord_uv.state == CloseState.DRAIN_BLOCKED
+        assert "uvicorn_server_alive" in coord_uv.last_block_reasons
+        assert paths.instance_file_path.is_file()
+        assert paths.wake_key_path.is_file()
+        assert coord_uv.can_release_process_locks() is False
+
+        # P1-02: Once blocker resolves, closing again recovers cleanly and finishes shutdown!
+        stop_uv.set()
+        uv_thread.join(timeout=2.0)
+        assert coord_uv.handle_closing_event() is False
+        deadline = time.monotonic() + 3.0
+        while coord_uv.state != CloseState.READY_TO_DESTROY and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert coord_uv.state == CloseState.READY_TO_DESTROY
+        assert coord_uv.approve_final_close() is True
+    finally:
+        stop_uv.set()
+
+    # 3. Douyin verification thread returning False enters DRAIN_BLOCKED
+    blocked_dy = threading.Event()
+    coord_dy = DesktopCloseCoordinator(
+        active_work_registry=ActiveWorkRegistry(),
+        douyin_stop_fn=lambda _t: False,
+        prompt_drain_blocked_fn=lambda _o, _p, _l, _cb: blocked_dy.set(),
+        drain_timeout_sec=0.2,
+        shutdown_budget_sec=0.4,
+    )
+    assert coord_dy.handle_closing_event() is False
+    assert blocked_dy.wait(timeout=2.0)
+    assert coord_dy.state == CloseState.DRAIN_BLOCKED
+    assert "douyin_verify_browser" in coord_dy.last_block_reasons
+
+
+def test_stage5_r2_webview2_barrier_fail_closed(tmp_path: Path) -> None:
+    """P1-04: UDF mismatch or missing default NewWindowRequested handler MUST fail closed."""
+    from corpus_factory.desktop import _install_webview2_barrier_core
+
+    guard = DesktopNavigationGuard(bound_port=18765, open_external_fn=lambda _u: None)
+    wv2_dir = tmp_path / "expected_wv2"
+    wv2_dir.mkdir()
+    log_p = tmp_path / "launcher.log"
+    boot_p = tmp_path / "desktop_boot.log"
+
+    class _FakeEvent:
+        def __iadd__(self, _fn): return self
+        def __isub__(self, _fn): return self
+
+    # Case 1: UserDataFolder mismatch
+    fake_form_bad_udf = SimpleNamespace(
+        browser=SimpleNamespace(webview=SimpleNamespace(
+            CoreWebView2=SimpleNamespace(
+                Environment=SimpleNamespace(UserDataFolder=str(tmp_path / "wrong_wv2")),
+                NewWindowRequested=_FakeEvent(),
+                NavigationCompleted=_FakeEvent(),
+            ),
+            NavigationStarting=_FakeEvent(),
+        ), on_new_window_request=lambda *_: None)
+    )
+    with pytest.raises(RuntimeError, match="UserDataFolder"):
+        _install_webview2_barrier_core(
+            native_form=fake_form_bad_udf, webview2_dir=wv2_dir, bound_port=18765,
+            guard=guard, on_boot_ready=lambda _s: None, on_boot_failed=lambda _m: None,
+            log_path=log_p, boot_log_path=boot_p,
+        )
+
+    # Case 2: Missing default on_new_window_request reference
+    fake_form_no_def = SimpleNamespace(
+        browser=SimpleNamespace(webview=SimpleNamespace(
+            CoreWebView2=SimpleNamespace(
+                Environment=SimpleNamespace(UserDataFolder=str(wv2_dir)),
+                NewWindowRequested=_FakeEvent(),
+                NavigationCompleted=_FakeEvent(),
+            ),
+            NavigationStarting=_FakeEvent(),
+        ))
+    )
+    with pytest.raises(RuntimeError, match="NewWindowRequested"):
+        _install_webview2_barrier_core(
+            native_form=fake_form_no_def, webview2_dir=wv2_dir, bound_port=18765,
+            guard=guard, on_boot_ready=lambda _s: None, on_boot_failed=lambda _m: None,
+            log_path=log_p, boot_log_path=boot_p,
+        )
+
+
+def test_stage5_r2_bridge_reveal_no_mkdir_and_degraded_job_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-06 & P2-08: reveal_in_explorer never mkdirs missing targets; degraded job_object_mode reported."""
+    monkeypatch.setenv("CF_NO_OS_OPEN", "1")
+    monkeypatch.setenv("CF_FORCE_JOB_OBJECT_DEGRADED", "1")
+    paths = build_runtime_paths(user_data_dir=tmp_path / "ud")
+    app = create_app(runtime_paths=paths)
+    bridge = DesktopBridge(
+        app=app,
+        bound_port=18765,
+        get_current_url_fn=lambda: "http://127.0.0.1:18765/",
+    )
+    caps = bridge.get_capabilities()
+    assert caps["fts5_enabled"] is True
+    assert caps["job_object_mode"] == "degraded"
+    assert caps["job_isolation_mode"] == "degraded_psutil_taskkill"
+
+    missing_rel = "coding_ai/does_not_exist_dir"
+    res = bridge.reveal_in_explorer("corpus_library", missing_rel)
+    assert res["ok"] is False and res["code"] == "TARGET_NOT_FOUND"
+    assert not (app.state.config_store.get_corpus_library_dir() / missing_rel).exists()
+
+    # save_export_file blocks commit if shutdown started between dialog and os.replace
+    target_out = tmp_path / "exports" / "blocked.md"
+    lib_dir = app.state.config_store.get_corpus_library_dir()
+    note_path = lib_dir / "coding_ai" / "_singles" / "raw" / "s.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text("# S\n\nBody\n", encoding="utf-8")
+    calls = {"n": 0}
+    def _allow():
+        calls["n"] += 1
+        return calls["n"] == 1
+    bridge_shut = DesktopBridge(
+        app=app,
+        bound_port=18765,
+        get_current_url_fn=lambda: "http://127.0.0.1:18765/",
+        allows_dialogs_fn=_allow,
+        dialog_handlers={"save_file": lambda *_: str(target_out)},
+    )
+    r_shut = bridge_shut.save_export_file("agent_pack", {"scope": "doc", "doc": "coding_ai/_singles/raw/s.md"})
+    assert r_shut["ok"] is False and r_shut["code"] == "SHUTTING_DOWN"
+    assert not target_out.exists()
+
+
+def test_p0_01_real_csharp_launcher_to_real_python_desktop_e2e(tmp_path: Path) -> None:
+    """P0-01: Real csc.exe YB-Distill.exe -> real Python desktop cold start, concurrent click, wake, reopen."""
+    assert CSC_EXE.is_file()
+    cs_src = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === LAUNCHER_CS_BEGIN ===",
+        "// === LAUNCHER_CS_END ===",
+    )
+    assert "Local\\\\YBDistill_Boot_" in cs_src
+    assert "Local\\\\YBDistill_" not in cs_src.replace("Local\\\\YBDistill_Boot_", "")
+
+    cs_file = tmp_path / "launcher.cs"
+    exe_file = tmp_path / "YB-Distill.exe"
+    cs_file.write_text(cs_src, encoding="utf-8")
+    comp = subprocess.run(
+        [
+            str(CSC_EXE), "/nologo", "/optimize+", "/target:winexe", "/platform:x64",
+            f"/out:{exe_file}", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", str(cs_file),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert comp.returncode == 0, f"{comp.stdout}\n{comp.stderr}"
+
+    # Create a junction app/ -> repo app/ so launcher computes PYTHONPATH accurately without copying 300MB
+    mkj = subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "app"), str(REPO_ROOT / "app")], capture_output=True)
+    assert mkj.returncode == 0, mkj.stderr
+    ud_dir = tmp_path / "user_data"
+    env = {
+        **os.environ,
+        "CF_USER_DATA_DIR": str(ud_dir),
+        "CF_LAUNCHER_PYTHON": sys.executable,
+        "CF_HEADLESS_LAUNCHER": "1",
+        "CF_SUPPRESS_BOOT_DIALOG": "1",
+        "CF_NO_OS_OPEN": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    inst_file = ud_dir / "tmp" / "server_instance.json"
+    wake_file = ud_dir / "tmp" / "instance_wake.key"
+    try:
+        # 1. Cold start via real C# launcher -> concurrent second launch
+        p1 = subprocess.Popen([str(exe_file)], cwd=str(tmp_path), env=env)
+        time.sleep(0.15)
+        p2 = subprocess.Popen([str(exe_file)], cwd=str(tmp_path), env=env)
+        assert p1.wait(timeout=30) == 0
+        assert p2.wait(timeout=30) == 0
+        inst1 = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+        assert inst1["window_ready"] is True and inst1["mode"] == "desktop"
+        pid1 = int(inst1["pid"])
+
+        # 2. Subsequent double-click wakes same PID
+        r_wake = subprocess.run([str(exe_file)], cwd=str(tmp_path), env=env, timeout=15)
+        assert r_wake.returncode == 0
+        assert int(json.loads(inst_file.read_text(encoding="utf-8-sig"))["pid"]) == pid1
+
+        # 3. Graceful shutdown
+        wt = wake_file.read_text(encoding="utf-8").strip()
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            assert client.post(f"{inst1['url']}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wt}).status_code == 200
+        deadline = time.monotonic() + 15.0
+        while inst_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not inst_file.exists()
+
+        # 4. Reopen cold start succeeds
+        r_reopen = subprocess.run([str(exe_file)], cwd=str(tmp_path), env=env, timeout=30)
+        assert r_reopen.returncode == 0
+        inst2 = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+        assert inst2["window_ready"] is True
+        wt2 = wake_file.read_text(encoding="utf-8").strip()
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            client.post(f"{inst2['url']}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wt2})
+        deadline = time.monotonic() + 15.0
+        while inst_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+    finally:
+        if inst_file.is_file():
+            try:
+                info = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+                subprocess.run(["taskkill", "/PID", str(info["pid"]), "/T", "/F"], capture_output=True)
+            except Exception:
+                pass
+        subprocess.run(["cmd", "/c", "rmdir", str(tmp_path / "app")], capture_output=True)
+
+
+def test_bat_launchers_ascii_crlf_and_cp936_double_click_boot(tmp_path: Path) -> None:
+    """Verify all 3 .bat launchers are pure ASCII CRLF w/o BOM and actually boot under CP936 cmd.exe."""
+    for name in ("本地热测启动.bat", "run_dev.bat", "start_yb_distill.bat"):
+        raw = (REPO_ROOT / name).read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"{name} has UTF-8 BOM"
+        assert all(b < 128 for b in raw), f"{name} contains non-ASCII byte"
+        # Every LF must be preceded by CR
+        for i, b in enumerate(raw):
+            if b == 10:
+                assert i > 0 and raw[i - 1] == 13, f"{name} contains bare LF at offset {i}"
+
+    ud_dir = tmp_path / "bat_ud"
+    env = {
+        **os.environ,
+        "CF_USER_DATA_DIR": str(ud_dir),
+        "CF_SUPPRESS_BOOT_DIALOG": "1",
+        "CF_HEADLESS_LAUNCHER": "1",
+        "CF_NO_OS_OPEN": "1",
+        "CF_BOOT_WAIT_SEC": "20",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    inst_file = ud_dir / "tmp" / "server_instance.json"
+    wake_file = ud_dir / "tmp" / "instance_wake.key"
+    boot_log = ud_dir / "logs" / "desktop_boot.log"
+    try:
+        res = subprocess.run(
+            ["cmd.exe", "/d", "/c", "chcp 936 >nul & call 本地热测启动.bat --no-pause"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, (
+            f"bat failed rc={res.returncode}\n"
+            f"stdout={res.stdout.decode('utf-8','replace')}\n"
+            f"stderr={res.stderr.decode('utf-8','replace')}"
+        )
+        assert inst_file.is_file()
+        inst = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+        assert inst["window_ready"] is True and inst["mode"] == "desktop"
+        assert boot_log.is_file()
+        log_txt = boot_log.read_text(encoding="utf-8", errors="replace")
+        assert "Traceback" not in log_txt
+
+        wt = wake_file.read_text(encoding="utf-8").strip()
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            assert client.post(f"{inst['url']}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wt}).status_code == 200
+        deadline = time.monotonic() + 15.0
+        while inst_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not inst_file.exists()
+    finally:
+        if inst_file.is_file():
+            try:
+                info = json.loads(inst_file.read_text(encoding="utf-8-sig"))
+                subprocess.run(["taskkill", "/PID", str(info["pid"]), "/T", "/F"], capture_output=True)
+            except Exception:
+                pass

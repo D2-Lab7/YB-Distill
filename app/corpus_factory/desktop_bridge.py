@@ -100,7 +100,7 @@ def _validate_netscape_cookies_text(raw_bytes: bytes) -> tuple[str, int]:
     return text, valid_count
 
 
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
+def _atomic_write_bytes(target: Path, data: bytes, *, pre_commit_check: Callable[[], None] | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
     try:
@@ -108,6 +108,8 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if pre_commit_check is not None:
+            pre_commit_check()
         os.replace(tmp, target)
     except BaseException:
         try:
@@ -123,19 +125,9 @@ def _sanitize_filename(name: str, default_name: str) -> str:
 
 
 def _probe_fts5_enabled() -> bool:
-    import sqlite3
+    from corpus_factory.db import verify_fts5_available
 
-    try:
-        con = sqlite3.connect(":memory:")
-        try:
-            con.execute("CREATE VIRTUAL TABLE temp._fts5_probe USING fts5(content)")
-            con.execute("INSERT INTO temp._fts5_probe VALUES ('yb distill probe')")
-            row = con.execute("SELECT count(*) FROM temp._fts5_probe WHERE temp._fts5_probe MATCH 'distill'").fetchone()
-            return bool(row and row[0] == 1)
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return False
+    return verify_fts5_available()
 
 
 class DesktopBridge:
@@ -193,6 +185,9 @@ class DesktopBridge:
         ok, code = self._assert_trusted(check_shutdown=False)
         if not ok:
             return {"ok": False, "code": code}
+        pm = getattr(self._app.state, "proc_manager", None)
+        job_mode = str(getattr(pm, "job_object_mode", "") or ("degraded" if "degraded" in self._job_isolation_mode else "job_object"))
+        iso_mode = str(getattr(pm, "job_isolation_mode", "") or self._job_isolation_mode)
         return {
             "ok": True,
             "desktop": True,
@@ -200,7 +195,8 @@ class DesktopBridge:
             "tray": sys.platform == "win32",
             "native_dialogs": True,
             "platform": sys.platform,
-            "job_isolation_mode": self._job_isolation_mode,
+            "job_object_mode": job_mode,
+            "job_isolation_mode": iso_mode,
             "fts5_enabled": self._fts5_enabled,
         }
 
@@ -361,7 +357,16 @@ class DesktopBridge:
                     rel_doc_path=str(p.get("doc") or "").strip(),
                 )
 
-            _atomic_write_bytes(target, data)
+            def _pre_commit_verify() -> None:
+                if not self._allows_dialogs_fn():
+                    raise RuntimeError("SHUTTING_DOWN")
+                if not target.parent.is_dir():
+                    raise FileNotFoundError(f"导出目标目录不存在或已失效：{target.parent}")
+                assert_no_reparse_point(target.parent)
+                if target.exists():
+                    assert_no_reparse_point(target)
+
+            _atomic_write_bytes(target, data, pre_commit_check=_pre_commit_verify)
             token = uuid4().hex
             with self._allowlist_lock:
                 self._revealed_allowlist[token] = target.resolve()
@@ -373,6 +378,10 @@ class DesktopBridge:
                 "allowlist_id": token,
                 "bytes": len(data),
             }
+        except RuntimeError as exc:
+            if str(exc) == "SHUTTING_DOWN":
+                return {"ok": False, "code": "SHUTTING_DOWN", "error": "应用正在退出，已取消导出写入。"}
+            return {"ok": False, "code": "EXPORT_FAILED", "error": str(exc)}
         except (PathTraversalError, FileNotFoundError, ValueError, OSError) as exc:
             return {"ok": False, "code": "EXPORT_FAILED", "error": str(exc)}
 
@@ -394,20 +403,26 @@ class DesktopBridge:
                 assert_no_reparse_point(target)
                 base_dir = target.parent
             else:
-                base_dir = cfg.get_corpus_library_dir() if kind == "corpus_library" else cfg.get_media_archive_dir()
+                raw_base = cfg.get_corpus_library_dir_raw() if kind == "corpus_library" else cfg.get_media_archive_dir_raw()
+                assert_no_reparse_point(raw_base)
                 rel = str(ref or "").strip().replace("\\", "/")
                 if rel:
-                    raw_target = base_dir / Path(*[seg for seg in rel.split("/") if seg])
-                    assert_no_reparse_point(raw_target, base_dir=base_dir)
+                    segs = [seg for seg in rel.split("/") if seg]
+                    if any(seg in (".", "..") for seg in segs):
+                        return {"ok": False, "code": "PATH_OUT_OF_BOUNDS", "error": "路径越界被拒绝。"}
+                    raw_target = raw_base / Path(*segs)
+                    assert_no_reparse_point(raw_target, base_dir=raw_base)
                     target = raw_target
                 else:
-                    assert_no_reparse_point(base_dir)
-                    target = base_dir
+                    target = raw_base
+                base_dir = raw_base
 
             resolved_base = Path(os.path.realpath(str(base_dir)))
             resolved_target = Path(os.path.realpath(str(target)))
             if not resolved_target.is_relative_to(resolved_base):
                 return {"ok": False, "code": "PATH_OUT_OF_BOUNDS", "error": "路径越界被拒绝。"}
+            if not resolved_target.exists():
+                return {"ok": False, "code": "TARGET_NOT_FOUND", "error": f"目标路径不存在：{resolved_target}"}
         except PathTraversalError as exc:
             return {"ok": False, "code": "REPARSE_POINT_BLOCKED", "error": str(exc)}
 
@@ -418,9 +433,10 @@ class DesktopBridge:
             if sys.platform == "win32":
                 if resolved_target.is_file():
                     subprocess.Popen(["explorer.exe", f"/select,{resolved_target}"])
-                else:
-                    resolved_target.mkdir(parents=True, exist_ok=True)
+                elif resolved_target.is_dir():
                     subprocess.Popen(["explorer.exe", str(resolved_target)])
+                else:
+                    return {"ok": False, "code": "TARGET_NOT_FOUND", "error": f"目标路径不存在：{resolved_target}"}
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", "-R" if resolved_target.is_file() else "", str(resolved_target)])
             else:

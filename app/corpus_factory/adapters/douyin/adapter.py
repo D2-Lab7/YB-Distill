@@ -527,16 +527,19 @@ class DouyinAdapter(PlatformAdapter):
             "message": reason,
         }
 
-    def stop_manual_verification(self, *, wait_timeout: float = 8.0) -> None:
-        """Close active manual verification browser cleanly and release the isolated profile lock."""
+    def stop_manual_verification(self, *, wait_timeout: float = 8.0) -> bool:
+        """Close active manual verification browser cleanly and return True iff thread exited."""
         self._shared.verify_stop_event.set()
         with self._shared.state_lock:
             t = self._shared.verify_thread
         if t is not None and t.is_alive():
             t.join(timeout=wait_timeout)
+            if t.is_alive():
+                return False
         with self._shared.state_lock:
             if self._shared.verify_thread is t:
                 self._shared.verify_thread = None
+        return True
 
     def _run_discover_with_transport(
         self,
@@ -891,7 +894,8 @@ class DouyinAdapter(PlatformAdapter):
 
         if self._resolver is not None:
             resolved = _assert_identity(self._resolver(target.canonical_url), target.item_id)
-            resolved.canonical_url = target.canonical_url
+            if target.item_id or not resolved.canonical_url:
+                resolved.canonical_url = target.canonical_url
             if domain:
                 resolved.domain = domain
             if creator_slug:
@@ -903,7 +907,8 @@ class DouyinAdapter(PlatformAdapter):
                 self._transport.resolve_single(target.canonical_url, domain=domain, creator_slug=creator_slug),
                 target.item_id,
             )
-            resolved.canonical_url = target.canonical_url
+            if target.item_id or not resolved.canonical_url:
+                resolved.canonical_url = target.canonical_url
             if domain:
                 resolved.domain = domain
             if creator_slug:

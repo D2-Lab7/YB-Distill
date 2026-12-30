@@ -74,7 +74,7 @@ def _hash(path, sync=False):
 def build_manifest_entry(kind, staged_path, target_path, journal_id):
     staged, target = Path(staged_path).absolute(), Path(target_path).absolute()
     assert_no_reparse_point(target)
-    if not journal_id or Path(journal_id).name != journal_id or target.anchor != staged.anchor:
+    if not journal_id or Path(journal_id).name != journal_id or target.anchor.lower() != staged.anchor.lower():
         raise ValueError("非法发布编号或暂存目录跨卷")
     backup = target.with_name(f"{target.name}.bak.{journal_id}")
     if backup.exists() or is_reparse_point(backup):
@@ -159,7 +159,11 @@ def commit_payload(db, con, job_id, uid, payload):
         db.assert_execution_gen_in_tx(con, job_id, gen)
     work = payload.get("work", payload.get("works"))
     fields = dict(payload.get("work_fields", payload.get("work_kwargs", {})))
-    if work is not None:
+    if payload.get("media_archive_update") is not None:
+        upd = dict(payload["media_archive_update"])
+        upd.setdefault("last_job_id", job_id or None)
+        db.update_media_archive_in_tx(con, uid, **upd)
+    elif work is not None:
         if "work" in work:
             fields.update({k: v for k, v in work.items() if k != "work"})
             work = work["work"]
@@ -358,11 +362,11 @@ def _protected(path):
             or name.startswith("suspended_task") and name.endswith(".json") or is_reparse_point(path))
 
 
-def run_startup_recovery(db, paths, *, corpus_library_dir=None, suspended_file=None, tmp_dir=None,
+def run_startup_recovery(db, paths, *, corpus_library_dir=None, media_archive_dir=None, suspended_file=None, tmp_dir=None,
                          deadline=None):
     tmp = Path(tmp_dir or paths.tmp_dir)
     roots = {Path(p).absolute() for p in (corpus_library_dir or paths.default_corpus_library_dir,
-                                         getattr(paths, "media_archive_dir", None), tmp) if p}
+                                         media_archive_dir or getattr(paths, "media_archive_dir", None), tmp) if p}
     if deadline is None:
         deadline = time.monotonic() + 15
 
@@ -392,7 +396,8 @@ def run_startup_recovery(db, paths, *, corpus_library_dir=None, suspended_file=N
                 if phase == "staged":
                     for e in entries:
                         path = Path(e["staged_path"])
-                        if not any(root in path.parents for root in roots) or ".staged" not in str(path):
+                        if not any(root in path.parents for root in roots) or (
+                                ".staged" not in str(path) and ".staging" not in str(path)):
                             raise ValueError("非法暂存路径")
                         _remove(path)
                     db.update_journal(jid, phase="rolled_back")

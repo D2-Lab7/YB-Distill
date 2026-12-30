@@ -26,7 +26,12 @@ from corpus_factory.paths import (
     probe_legacy_active_instance,
     verify_runtime_writable,
 )
-from corpus_factory.security import bind_available_socket
+from corpus_factory.security import (
+    append_boot_log,
+    bind_available_socket,
+    build_safe_uvicorn_log_config,
+    configure_safe_stdio_and_boot_log,
+)
 from corpus_factory.web import create_app
 
 _ERROR_ALREADY_EXISTS = 183
@@ -106,23 +111,21 @@ def main(argv: list[str] | None = None) -> None:
     verify_runtime_writable(paths.user_data_dir)
     paths.ensure_dirs()
     log_path = paths.logs_dir / "launcher.log"
-
-    if os.environ.get("CF_REDIRECT_STDIO_TO_LOG") == "1" or sys.stdout is None or sys.stderr is None:
-        log_fh = log_path.open("a", encoding="utf-8", buffering=1)
-        sys.stdout = log_fh
-        sys.stderr = log_fh
+    boot_log_path, _boot_writer = configure_safe_stdio_and_boot_log(paths, "server")
 
     existing_url, existing_mode = _probe_existing_instance(paths.instance_file_path, paths.instance_id)
     if existing_url:
         if existing_mode == "desktop":
             msg = f"检测到同目录桌面版实例正在运行，拒绝启动无头服务（ExitCode=11）：{existing_url}"
             _append_launcher_log(log_path, msg)
+            append_boot_log(boot_log_path, "server", msg)
             print(f"[YB-Distill] {msg}", file=sys.stderr)
             raise SystemExit(11)
         if not args.no_browser and os.environ.get("CF_NO_BROWSER") != "1":
             webbrowser.open(existing_url)
         msg = f"检测到已有无头实例运行中，已唤醒控制台：{existing_url}"
         _append_launcher_log(log_path, msg)
+        append_boot_log(boot_log_path, "server", msg)
         print(f"[YB-Distill] {msg}")
         return
 
@@ -130,6 +133,7 @@ def main(argv: list[str] | None = None) -> None:
         probe_legacy_active_instance(paths.instance_file_path, paths.instance_id)
     except LegacyInstanceActiveError as exc:
         _append_launcher_log(log_path, str(exc))
+        append_boot_log(boot_log_path, "server", str(exc))
         print(f"[YB-Distill] {exc}", file=sys.stderr)
         raise SystemExit(11) from exc
 
@@ -180,12 +184,21 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_browser and os.environ.get("CF_NO_BROWSER") != "1":
         webbrowser.open(url)
     print(f"[YB-Distill] 无头控制台启动：{url}")
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        use_colors=False,
+        log_config=build_safe_uvicorn_log_config(),
+    )
     server = uvicorn.Server(config)
     try:
         server.run(sockets=[sock])
     except Exception:
-        _append_launcher_log(log_path, f"服务异常退出：\n{traceback.format_exc()}")
+        tb = traceback.format_exc()
+        _append_launcher_log(log_path, f"服务异常退出：\n{tb}")
+        append_boot_log(boot_log_path, "server", f"服务异常退出：\n{tb}")
         raise
     finally:
         sock.close()

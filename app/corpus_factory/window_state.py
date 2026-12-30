@@ -193,6 +193,62 @@ def enumerate_monitor_work_areas() -> list[MonitorWorkArea]:
     return monitors
 
 
+def get_monitor_info_for_hwnd(hwnd: int) -> MonitorWorkArea:
+    """Return real-time rcWork, DPI scale, and device name for the monitor containing hwnd."""
+    monitors = enumerate_monitor_work_areas()
+    primary = next((m for m in monitors if m.is_primary), monitors[0])
+    if sys.platform != "win32" or not hwnd:
+        return primary
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+
+    try:
+        user32 = ctypes.windll.user32
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return primary
+        info = _MONITORINFOEXW()
+        info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return primary
+        dpi_scale = 1.0
+        shcore = getattr(ctypes.windll, "shcore", None)
+        if shcore is not None:
+            dpi_x = wintypes.UINT(96)
+            dpi_y = wintypes.UINT(96)
+            if shcore.GetDpiForMonitor(hmon, _MDT_EFFECTIVE_DPI, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+                if dpi_x.value > 0:
+                    dpi_scale = round(float(dpi_x.value) / 96.0, 4)
+        return MonitorWorkArea(
+            left=int(info.rcWork.left),
+            top=int(info.rcWork.top),
+            right=int(info.rcWork.right),
+            bottom=int(info.rcWork.bottom),
+            dpi_scale=dpi_scale,
+            device_name=str(info.szDevice or ""),
+            is_primary=bool(info.dwFlags & _MONITORINFOF_PRIMARY),
+        )
+    except Exception:
+        return primary
+
+
 def _pick_target_monitor(saved: dict[str, Any] | None, monitors: list[MonitorWorkArea]) -> MonitorWorkArea:
     primary = next((m for m in monitors if m.is_primary), monitors[0])
     if not saved:
