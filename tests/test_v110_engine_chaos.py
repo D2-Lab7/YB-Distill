@@ -1235,3 +1235,228 @@ def test_stage5_r3_cancel_failure_preserves_projection_and_yt_split_redownload(r
     wait_idle(engine.registry)
     assert called["dl"] == 1, engine.db.list_items(r_rd.json()["job"]["job_id"])[0]["error_message"]
     assert engine.db.get_job(r_rd.json()["job"]["job_id"])["status"] == "completed"
+
+
+def test_stage5_r3a_h06_retry_domain_failed_separates_archive_cache_and_sync_opts(runtime, tmp_path):
+    """H06: retry_domain_failed must NOT merge jobs with differing media_archive_dir/model_cache_dir/sync_legacy_caller."""
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    j1 = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                           options={"media_archive_dir": str(tmp_path / "arch_1"), "model_cache_dir": str(tmp_path / "cache_1"), "sync_legacy_caller": False},
+                           items=[work(1)])
+    j2 = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                           options={"media_archive_dir": str(tmp_path / "arch_2"), "model_cache_dir": str(tmp_path / "cache_1"), "sync_legacy_caller": False},
+                           items=[work(2)])
+    j3 = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                           options={"media_archive_dir": str(tmp_path / "arch_1"), "model_cache_dir": str(tmp_path / "cache_2"), "sync_legacy_caller": True},
+                           items=[work(3)])
+    with engine.db.transaction() as con:
+        for j in (j1, j2, j3):
+            con.execute("UPDATE capture_job_items SET status='failed_retryable', error_code='NET_TIMEOUT' WHERE job_id=?", (j["job_id"],))
+            con.execute("UPDATE capture_jobs SET status='completed_with_issues', failed_retryable_count=1 WHERE job_id=?", (j["job_id"],))
+    retried = engine.retry_domain_failed("d")
+    assert len(retried) == 3, f"expected 3 distinct retry groups, got {len(retried)}"
+    seen = {
+        (json.loads(r["options_json"])["media_archive_dir"], json.loads(r["options_json"])["model_cache_dir"], json.loads(r["options_json"])["sync_legacy_caller"])
+        for r in retried
+    }
+    assert seen == {
+        (str(tmp_path / "arch_1"), str(tmp_path / "cache_1"), False),
+        (str(tmp_path / "arch_2"), str(tmp_path / "cache_1"), False),
+        (str(tmp_path / "arch_1"), str(tmp_path / "cache_2"), True),
+    }
+
+
+def test_stage5_r3a_h07_sanitize_lists_migration_and_rebuild_remaining(runtime, tmp_path):
+    """H07: Nested lists, legacy _migrate_task, and rebuild_remaining strip sensitive keys/creds while preserving paths."""
+    from corpus_factory.security import sanitize_persisted_options
+    from corpus_factory.engine.recovery import _migrate_task
+
+    fake_sk = "sk-" + "dummysecret1234567890"
+    fake_sk_2 = "sk-" + "9876543210fedcba9876"
+    sample_arch_path = str(tmp_path / "Users" / "alice" / "MediaArchive")
+    raw = {
+        "media_archive_dir": sample_arch_path,
+        "proxy_url": "http://u:p@proxy:8080",
+        "extra_list": [
+            {"api_key": fake_sk, "note": "use http://bob:pw123@host:9000"},
+            "Bearer abcdefghijklmnop",
+            {"keep": "ok"},
+        ],
+    }
+    cleaned = sanitize_persisted_options(raw)
+    assert cleaned["media_archive_dir"] == sample_arch_path
+    assert "proxy_url" not in cleaned
+    assert "api_key" not in cleaned["extra_list"][0]
+    assert "pw123" not in cleaned["extra_list"][0]["note"]
+    assert "abcdefghijklmnop" not in cleaned["extra_list"][1]
+    assert cleaned["extra_list"][2] == {"keep": "ok"}
+
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    legacy_task = {
+        "task_id": "leg_h07",
+        "task_kind": "single_capture",
+        "platform": "youtube",
+        "payload": {
+            "domain": "d",
+            "url": "https://www.youtube.com/watch?v=h07secret01",
+            "youtube_proxy": "http://user:pass@p:8080",
+            "nested": [{"token": "tok_secret_value", "hint": fake_sk_2}],
+        },
+        "cursor": {"item_id": "h07secret01", "canonical_url": "https://www.youtube.com/watch?v=h07secret01"},
+    }
+    with engine.db.transaction() as con:
+        _migrate_task(engine.db, con, legacy_task)
+        row = con.execute("SELECT options_json FROM capture_jobs WHERE legacy_task_id='leg_h07'").fetchone()
+    assert row is not None
+    opt_txt = row["options_json"]
+    assert "user:pass" not in opt_txt and "tok_secret_value" not in opt_txt and fake_sk_2 not in opt_txt
+
+    # Simulate an existing dirty DB parent job row and verify rebuild_remaining scrubs it
+    parent = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                               items=[work(4)])
+    with engine.db.transaction() as con:
+        con.execute("UPDATE capture_jobs SET status='completed_with_issues', options_json=? WHERE job_id=?",
+                    (json.dumps({"youtube_proxy": "http://dirty:pw@h:8080", "arr": [{"secret": "xyz"}]}), parent["job_id"]))
+        con.execute("UPDATE capture_job_items SET status='failed_retryable' WHERE job_id=?", (parent["job_id"],))
+    child = engine.rebuild_remaining(parent["job_id"], scope="failed_retryable")
+    assert "dirty:pw" not in child["options_json"] and "xyz" not in child["options_json"]
+
+
+def test_stage5_r3a_h02_drain_remaining_records_cancel_error(runtime, monkeypatch):
+    """H02-R: When _drain_remaining cancel() raises db locked, done_ev unblocks AND failure is recorded (not swallowed)."""
+    import sqlite3
+    from corpus_factory.db import DatabaseRecoveryRequiredError
+    app = create_app(runtime_paths=runtime)
+    engine = app.state.job_engine
+    j1 = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                           items=[work(1)])
+    j2 = engine.create_job(domain="d", platform="youtube", creator_slug="c", target_url="u",
+                           items=[work(2)])
+
+    started = threading.Event()
+    gate = threading.Event()
+
+    def _slow_run(jid, **_kw):
+        if jid == j1["job_id"]:
+            started.set()
+            gate.wait(timeout=3.0)
+        return engine.db.get_job(jid)
+
+    orig_cancel = engine.cancel
+    def _locked_cancel(jid):
+        if jid == j2["job_id"]:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_cancel(jid)
+
+    monkeypatch.setattr(engine, "run_job", _slow_run)
+    monkeypatch.setattr(engine, "cancel", _locked_cancel)
+
+    def _fatal_cb(_jid, _res, _exc):
+        raise DatabaseRecoveryRequiredError("DB_RECOVERY_REQUIRED")
+
+    ev1 = engine.submit_job(j1["job_id"], on_complete=_fatal_cb)
+    assert started.wait(timeout=2.0)
+    ev2 = engine.submit_job(j2["job_id"])
+    gate.set()
+    assert ev1.wait(timeout=3.0) and ev2.wait(timeout=3.0)
+    assert j2["job_id"] in engine.unsettled_drain_jobs()
+    assert "database is locked" in engine.unsettled_drain_jobs()[j2["job_id"]]
+    assert engine.registry.has_active_work() is True
+    assert engine.db.get_job(j2["job_id"])["status"] == "queued"
+
+
+def test_stage5_r3a_h03_sync_timeout_hands_off_task_state_all_terminal_modes(tmp_path, monkeypatch):
+    """H03: Single & creator sync timeouts return 202 and auto-close task_state when background job finishes."""
+    from fastapi.testclient import TestClient
+    from corpus_factory.web import create_app
+
+    for target_kind, final_status, expected_task_status in (
+        ("creator", "completed", "idle"),
+        ("creator", "failed_fatal", "error"),
+        ("creator", "cancelled", "stopped"),
+        ("creator", "paused_auth", "waiting_verification"),
+        ("single", "completed", "idle"),
+    ):
+        sub = tmp_path / f"h03_{target_kind}_{final_status}"
+        app = create_app(runtime_paths=build_runtime_paths(user_data_dir=sub))
+        app.state.sync_wait_timeout_sec = 0.08
+        engine = app.state.job_engine
+        started = threading.Event()
+        release = threading.Event()
+
+        def _fake_run(jid, _started=started, _release=release, _fs=final_status, _eng=engine, **_kw):
+            _started.set()
+            _release.wait(timeout=3.0)
+            with _eng.db.transaction() as con:
+                cur = _eng.db.get_job_in_tx(con, jid)
+                _eng.db.update_job_in_tx(con, jid, cur["execution_gen"], status=_fs, error_code=("ERR_X" if _fs == "failed_fatal" else ""))
+            return _eng.db.get_job(jid)
+
+        monkeypatch.setattr(engine, "run_job", _fake_run)
+        client = TestClient(app, base_url="http://localhost")
+        if target_kind == "single":
+            resp = client.post("/api/singles/capture", json={"url": "https://www.youtube.com/watch?v=h03single01", "domain": "d"})
+        else:
+            resp = client.post("/api/creators/harvest", json={"url": "https://www.youtube.com/@h03creator", "domain": "d", "creator_slug": "h03_c"})
+        assert resp.status_code == 202 and resp.json()["code"] == "SYNC_WAIT_TIMEOUT"
+        assert started.wait(timeout=2.0)
+        assert app.state.task_state.to_dict()["status"] == "running"
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not engine.registry.has_active_work() and app.state.task_state.to_dict()["status"] != "running":
+                break
+            time.sleep(0.02)
+        assert engine.registry.has_active_work() is False
+        assert app.state.task_state.to_dict()["status"] == expected_task_status, (
+            f"{target_kind}/{final_status}: expected {expected_task_status}, got {app.state.task_state.to_dict()}"
+        )
+
+
+def test_stage5_r3a_m04_multi_suspended_requires_task_id_or_clear_all(tmp_path):
+    """M04: With 2 suspended tasks, blank DELETE /api/tasks/suspended returns 400; clear_all=true clears both."""
+    from fastapi.testclient import TestClient
+    from corpus_factory.web import create_app
+
+    app = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "m04_ud"))
+    engine = app.state.job_engine
+    j1 = engine.create_job(job_id="m04_a", domain="d1", platform="youtube", creator_slug="c", target_url="u1",
+                           items=[replace(work(1), domain="d1")])
+    j2 = engine.create_job(job_id="m04_b", domain="d2", platform="youtube", creator_slug="c", target_url="u2",
+                           items=[replace(work(2), domain="d2")])
+    with engine.db.transaction() as con:
+        for j in (j1, j2):
+            con.execute("UPDATE capture_jobs SET status='paused_auth' WHERE job_id=?", (j["job_id"],))
+    app.state.suspended_store.sync_from_jobs([engine.db.get_job("m04_a"), engine.db.get_job("m04_b")])
+
+    client = TestClient(app, base_url="http://localhost")
+    r_ambig = client.delete("/api/tasks/suspended")
+    assert r_ambig.status_code == 400 and r_ambig.json()["code"] == "TASK_ID_REQUIRED"
+    assert engine.db.get_job("m04_a")["status"] == "paused_auth"
+    assert engine.db.get_job("m04_b")["status"] == "paused_auth"
+
+    r_all = client.delete("/api/tasks/suspended?clear_all=true")
+    assert r_all.status_code == 200 and r_all.json()["ok"] is True
+    assert engine.db.get_job("m04_a")["status"] == "cancelled"
+    assert engine.db.get_job("m04_b")["status"] == "cancelled"
+
+
+def test_stage5_r3a_m05_stop_tasks_respects_budget_exceeded(tmp_path):
+    """M05: A watermark callback exceeding stop budget causes POST /api/tasks/stop to fail closed with HTTP 500."""
+    from fastapi.testclient import TestClient
+    from corpus_factory.web import create_app
+
+    app = create_app(runtime_paths=build_runtime_paths(user_data_dir=tmp_path / "m05_ud"))
+    app.state.stop_budget_sec = 0.25
+    app.state.proc_manager.register_watermark_callback(lambda: time.sleep(2.0))
+
+    client = TestClient(app, base_url="http://localhost")
+    t0 = time.monotonic()
+    r = client.post("/api/tasks/stop")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"stop_tasks ignored budget and blocked {elapsed:.2f}s"
+    assert r.status_code == 500
+    body = r.json()
+    assert body["stopped"] is False and body["budget_exceeded"] is True

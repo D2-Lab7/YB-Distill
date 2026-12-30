@@ -213,6 +213,11 @@ class CaptureJobEngine:
         self._last_results = {}
         self._last_errors = {}
         self._last_callback_errors = {}
+        self._unsettled_drain_jobs = {}
+
+    def unsettled_drain_jobs(self):
+        with self._queue_lock:
+            return dict(self._unsettled_drain_jobs)
 
     def has_active_job_conflict(self, **filters):
         return has_active_job_conflict(self.db, **filters)
@@ -327,7 +332,9 @@ class CaptureJobEngine:
                 raise JobConflictError("ACTIVE_JOB_CONFLICT")
             gen = parent["execution_gen"] + 1
             fields = {k: parent[k] for k in ("domain", "platform", "creator_slug", "creator_name",
-                                             "target_url", "options_json")}
+                                             "target_url")}
+            parent_opts = sanitize_persisted_options(json.loads(parent.get("options_json") or "{}"))
+            fields["options_json"] = encode(parent_opts)
             child = self.db.create_job_in_tx(con, **fields, parent_job_id=job_id, execution_gen=gen,
                 job_kind=parent["job_kind"] if resume_discovery else "retry_failed_pool",
                 target_kind=parent["target_kind"] if resume_discovery else "retry_batch",
@@ -396,11 +403,10 @@ class CaptureJobEngine:
                 if uid not in latest_by_uid:
                     latest_by_uid[uid] = row
             groups = {}
-            exec_opt_keys = (
-                "retain_raw_media", "visual_demo", "user_note", "perspective", "local_media_path",
-                "whisper_model", "device_mode", "asr_language", "output_language", "model_mirror",
-                "min_free_disk_gb", "max_keyframes", "sample_fps",
-            )
+            non_exec_retry_keys = {
+                "max_items", "since_date", "force_full_rescan", "page_size",
+                "auto_consume", "client_request_id", "initial_items_sha256",
+            }
             for uid, row in latest_by_uid.items():
                 if uid in active_uids or uid in done_uids:
                     continue
@@ -410,10 +416,10 @@ class CaptureJobEngine:
                 if not hit:
                     continue
                 raw_opts = sanitize_persisted_options(json.loads(row.get("options_json") or "{}"))
-                norm_opts = {k: raw_opts[k] for k in exec_opt_keys if k in raw_opts}
-                norm_key = encode(norm_opts)
+                exec_opts = {k: v for k, v in raw_opts.items() if k not in non_exec_retry_keys}
+                norm_key = encode(exec_opts)
                 gkey = (row["platform"], row["creator_slug"], norm_key)
-                groups.setdefault(gkey, (raw_opts, []))[1].append(row)
+                groups.setdefault(gkey, (exec_opts, []))[1].append(row)
             if not groups:
                 raise JobConflictError("NO_RETRYABLE_ITEMS")
             created_jobs = []
@@ -496,11 +502,21 @@ class CaptureJobEngine:
                     rem = self._pending_queue.popleft()
                     self._queued_handles.pop(rem["job_id"], None)
                     self._last_errors[rem["job_id"]] = reason_exc
+                cancel_ok = False
                 try:
                     self.cancel(rem["job_id"])
-                except Exception:
-                    pass
-                self.registry.unregister(rem["reservation"])
+                    cancel_ok = True
+                except Exception as cancel_exc:
+                    _logging.exception("FIFO 排空取消队列任务失败 job_id=%s", rem["job_id"], exc_info=cancel_exc)
+                    with self._queue_lock:
+                        self._unsettled_drain_jobs[rem["job_id"]] = str(cancel_exc)
+                        self._last_errors[rem["job_id"]] = cancel_exc
+                        self._last_callback_errors[rem["job_id"]] = cancel_exc
+                    with self.registry.active_work_registry_lock:
+                        self.registry._accepting_new_work = False
+                    self.registry.update_stage(rem["reservation"], "drain_cancel_failed")
+                if cancel_ok:
+                    self.registry.unregister(rem["reservation"])
                 rem["done_ev"].set()
 
         fatal_exc = None

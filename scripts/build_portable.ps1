@@ -336,6 +336,10 @@ internal static class YtDlpShim
     private static void PumpStream(Stream src, IntPtr dstHandle, ref int ioError)
     {
         bool dstFailed = (dstHandle == IntPtr.Zero || dstHandle == new IntPtr(-1));
+        if (dstFailed)
+        {
+            Interlocked.Exchange(ref ioError, 1);
+        }
         byte[] buf = new byte[65536];
         try
         {
@@ -411,32 +415,47 @@ internal static class YtDlpShim
             IntPtr hErr = GetStdHandle(STD_ERROR_HANDLE);
             int outErr = 0;
             int errErr = 0;
-            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, hOut, ref outErr)) { IsBackground = false };
-            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, hErr, ref errErr)) { IsBackground = false };
+            var tOut = new Thread(() => PumpStream(proc.StandardOutput.BaseStream, hOut, ref outErr)) { IsBackground = true };
+            var tErr = new Thread(() => PumpStream(proc.StandardError.BaseStream, hErr, ref errErr)) { IsBackground = true };
             tOut.Start();
             tErr.Start();
+            bool ioTriggered = false;
+            bool killFailed = false;
             while (!proc.WaitForExit(200))
             {
                 if (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0)
                 {
+                    ioTriggered = true;
                     if (!proc.WaitForExit(5000))
                     {
-                        try { proc.Kill(); } catch { }
-                        proc.WaitForExit(5000);
+                        try { proc.Kill(); } catch { killFailed = true; }
+                        if (!proc.WaitForExit(5000)) { killFailed = true; }
                     }
                     break;
                 }
             }
-            // Full drain to EOF without 3s blind timeout (RFC C24-B)
-            tOut.Join();
-            tErr.Join();
-            int ioFailed = (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0) ? 1 : 0;
+            bool outDone;
+            bool errDone;
+            if (ioTriggered || Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0)
+            {
+                outDone = tOut.Join(5000);
+                errDone = tErr.Join(5000);
+            }
+            else
+            {
+                // Full drain to EOF without 3s blind timeout on healthy path (RFC C24-B)
+                tOut.Join();
+                tErr.Join();
+                outDone = true;
+                errDone = true;
+            }
+            int ioFailed = (Volatile.Read(ref outErr) != 0 || Volatile.Read(ref errErr) != 0 || killFailed || !outDone || !errDone) ? 1 : 0;
             if (ioFailed != 0)
             {
                 try { Console.Error.WriteLine("[yt-dlp shim] Stream forwarding I/O error occurred."); } catch { }
-                return proc.ExitCode != 0 ? proc.ExitCode : 74;
+                return (proc.HasExited && proc.ExitCode != 0) ? proc.ExitCode : 74;
             }
-            return proc.ExitCode;
+            return proc.HasExited ? proc.ExitCode : 74;
         }
     }
 }

@@ -271,10 +271,20 @@ _SENSITIVE_OPT_TOKENS = ("proxy", "api_key", "apikey", "token", "secret", "passw
 _PATH_OPTION_KEYS = frozenset({"media_archive_dir", "model_cache_dir", "local_media_path"})
 
 
+def _sanitize_option_value(val: Any, key_lower: str = "") -> Any:
+    if isinstance(val, dict):
+        return sanitize_persisted_options(val)
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_option_value(item) for item in val]
+    if isinstance(val, str) and key_lower not in _PATH_OPTION_KEYS:
+        return scrub_sensitive_text(val)
+    return val
+
+
 def sanitize_persisted_options(opts: dict[str, Any] | None) -> dict[str, Any]:
     """Strip sensitive/credential-bearing keys (e.g. proxy URLs with auth, tokens, keys) before persistence.
 
-    Preserve local filesystem path options intact (do not corrupt user directory names with `<USER>` redaction).
+    Recursively scrubs nested dicts/lists/tuples while preserving top-level local filesystem path options intact.
     """
     if not isinstance(opts, dict):
         return {}
@@ -283,12 +293,7 @@ def sanitize_persisted_options(opts: dict[str, Any] | None) -> dict[str, Any]:
         lk = str(k).lower()
         if any(tok in lk for tok in _SENSITIVE_OPT_TOKENS):
             continue
-        if isinstance(v, str) and lk not in _PATH_OPTION_KEYS:
-            out[k] = scrub_sensitive_text(v)
-        elif isinstance(v, dict):
-            out[k] = sanitize_persisted_options(v)
-        else:
-            out[k] = v
+        out[k] = _sanitize_option_value(v, lk)
     return out
 
 
@@ -436,18 +441,34 @@ class BootLogWriter:
         return None
 
 
+_BOOT_WRITERS_LOCK = threading.Lock()
+_SHARED_BOOT_WRITERS: dict[str, BootLogWriter] = {}
+
+
+def get_shared_boot_log_writer(log_path: Path) -> BootLogWriter:
+    """Return the process-shared BootLogWriter for a given log path (P3-4)."""
+    p = Path(log_path)
+    key = os.path.normcase(os.path.abspath(str(p)))
+    with _BOOT_WRITERS_LOCK:
+        writer = _SHARED_BOOT_WRITERS.get(key)
+        if writer is None:
+            writer = BootLogWriter(p)
+            _SHARED_BOOT_WRITERS[key] = writer
+        return writer
+
+
 def append_boot_log(log_path: Path, component: str, message: str) -> None:
     """Append a timestamped, scrubbed diagnostic line to desktop_boot.log with rotation."""
     clean = scrub_sensitive_text(str(message or "")).rstrip("\r\n")
     stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-    writer = BootLogWriter(log_path)
+    writer = get_shared_boot_log_writer(log_path)
     writer.write(f"[{stamp}] [{component}] {clean}\n")
 
 
 def configure_safe_stdio_and_boot_log(paths: Any, component: str) -> tuple[Path, BootLogWriter]:
     """Ensure desktop_boot.log is initialized and sys.stdout/sys.stderr are never None."""
     log_path = Path(paths.logs_dir) / "desktop_boot.log"
-    writer = BootLogWriter(log_path)
+    writer = get_shared_boot_log_writer(log_path)
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

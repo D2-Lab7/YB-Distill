@@ -501,7 +501,16 @@ assert md_rel == "cleanroom_upgrade_lab/_singles/raw/20260101_c26_001.md"
 assert media_rel == "youtube/cleanroom_upgrade_lab/single/c26_001/c26_001.mp4"
 assert int(kf_cnt) == 1 and int(retained) == 1
 assert (ud / "Corpus_Library" / md_rel).is_file(), "missing raw md on disk"
-assert (ud / "media_archive" / media_rel).is_file(), "missing archived media on disk"
+idx_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "index.csv"
+img_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "images" / "c26_001" / "img_01.jpg"
+kf_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "keyframes" / "c26_001" / "kf_01.jpg"
+card_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "distilled" / "20260101_c26_001_card.md"
+media_p = ud / "media_archive" / media_rel
+assert idx_p.is_file() and "c26_001" in idx_p.read_text(encoding="utf-8-sig"), "missing or corrupt index.csv reference"
+assert img_p.is_file() and img_p.stat().st_size > 0, "missing image reference on disk"
+assert kf_p.is_file() and kf_p.stat().st_size > 0, "missing keyframe reference on disk"
+assert card_p.is_file() and card_p.stat().st_size > 0, "missing distilled card on disk"
+assert media_p.is_file() and media_p.stat().st_size > 0, "missing archived media on disk"
 assert jobs == 1, f"expected migrated_jobs=1 got {jobs}"
 print(json.dumps({
     "user_version": uv,
@@ -532,6 +541,10 @@ print(json.dumps({
     $postFiles = @(Get-ChildItem -LiteralPath $c26Ud -Recurse -File | ForEach-Object { $_.FullName.Substring($c26Ud.Length + 1).Replace("\", "/") })
     $newAfterUpgrade = @($postFiles | Where-Object { $preExistingFiles -notcontains $_ } | Sort-Object)
     $dbBackups = @($postFiles | Where-Object { $_ -like "*state.db*bak*" -or $_ -like "*.backup*" -or $_ -like "backups/*" } | Sort-Object)
+    if ($dbBackups.Count -lt 1) {
+        throw "C26 升级后未找到数据库迁移前备份（state.db backup 缺失）！"
+    }
+    $hDbAfter = (Get-FileHash -LiteralPath $dbPath -Algorithm SHA256).Hash
 
     # P3-01 / P3-03: 持久化脱敏验收报告与 RFC 完整业务回退清单至净室自动清理目录之外
     $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
@@ -549,6 +562,7 @@ print(json.dumps({
         c26_migrated_legacy_jobs = [int]$c26Obj.migrated_jobs
         rollback_inventory = [ordered]@{
             state_db_before_sha256 = $hDbBefore
+            state_db_after_sha256 = $hDbAfter
             state_db_backups = $dbBackups
             config_yaml_sha256 = $hCfgBefore
             index_csv_sha256 = $hIdxBefore

@@ -1043,6 +1043,7 @@ def test_p0_01_real_csharp_launcher_to_real_python_desktop_e2e(tmp_path: Path) -
                 subprocess.run(["taskkill", "/PID", str(info["pid"]), "/T", "/F"], capture_output=True)
             except Exception:
                 pass
+
         subprocess.run(["cmd", "/c", "rmdir", str(tmp_path / "app")], capture_output=True)
 
 
@@ -1107,6 +1108,7 @@ def test_bat_launchers_ascii_crlf_and_cp936_double_click_boot(tmp_path: Path) ->
                 pass
 
 
+
 def test_stage5_r3_c26_ps51_stdin_migration_and_rollback_manifest(tmp_path: Path) -> None:
     """H01 & P3-1: Extracted C26 seed/verify Python scripts execute cleanly via PS 5.1 stdin pipe."""
     ps_script = REPO_ROOT / "scripts" / "verify_portable_cleanroom.ps1"
@@ -1127,11 +1129,20 @@ def test_stage5_r3_c26_ps51_stdin_migration_and_rollback_manifest(tmp_path: Path
 
     ud = tmp_path / "c26_ud"
     dbp = ud / "state.db"
-    md_p = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles" / "raw" / "20260101_c26_001.md"
+    singles_dir = ud / "Corpus_Library" / "cleanroom_upgrade_lab" / "_singles"
+    md_p = singles_dir / "raw" / "20260101_c26_001.md"
+    idx_p = singles_dir / "index.csv"
+    img_p = singles_dir / "images" / "c26_001" / "img_01.jpg"
+    kf_p = singles_dir / "keyframes" / "c26_001" / "kf_01.jpg"
+    card_p = singles_dir / "distilled" / "20260101_c26_001_card.md"
     media_p = ud / "media_archive" / "youtube" / "cleanroom_upgrade_lab" / "single" / "c26_001" / "c26_001.mp4"
-    md_p.parent.mkdir(parents=True, exist_ok=True)
-    media_p.parent.mkdir(parents=True, exist_ok=True)
+    for parent in (md_p.parent, img_p.parent, kf_p.parent, card_p.parent, media_p.parent):
+        parent.mkdir(parents=True, exist_ok=True)
     md_p.write_text("# raw\n", encoding="utf-8")
+    idx_p.write_text("item_id,title,md_file\nc26_001,C26 Legacy Title,raw/20260101_c26_001.md\n", encoding="utf-8")
+    img_p.write_bytes(b"IMG")
+    kf_p.write_bytes(b"KF")
+    card_p.write_text("# card\n", encoding="utf-8")
     media_p.write_bytes(b"MP4")
 
     seed_run = subprocess.run(
@@ -1409,3 +1420,182 @@ def test_stage5_r3_all_three_bats_cp936_headless_and_desktop_delegation(tmp_path
                 subprocess.run(["taskkill", "/PID", str(info["pid"]), "/T", "/F"], capture_output=True)
             except Exception:
                 pass
+
+
+def test_stage5_r3a_h04_p3_4_abort_boot_shared_writer_and_write_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H04 & P3-4: Real _abort_boot_and_exit has no NameError and reports shared BootLogWriter.write_failed."""
+    import corpus_factory.desktop as desktop_mod
+    from corpus_factory.security import append_boot_log, configure_safe_stdio_and_boot_log
+
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    bad_logs = blocker / "logs"
+
+    class _BadPaths:
+        logs_dir = bad_logs
+
+    # Configure writable path first, then switch to an unwritable file-blocked path via append_boot_log
+    good_logs = tmp_path / "good_logs"
+    class _GoodPaths:
+        logs_dir = good_logs
+    good_log_path, shared_writer = configure_safe_stdio_and_boot_log(_GoodPaths(), "desktop")
+    assert shared_writer.write_failed is False
+    # Force an OSError on the shared writer's path by replacing the file with a directory
+    good_log_path.unlink(missing_ok=True)
+    good_log_path.mkdir(parents=True, exist_ok=True)
+    append_boot_log(good_log_path, "desktop", "should fail on shared writer")
+    assert shared_writer.write_failed is True and shared_writer.last_error
+
+    # Verify _run_desktop_main's abort closure uses boot_writer cleanly without NameError
+    shown: list[str] = []
+    monkeypatch.setattr(desktop_mod, "_show_native_message", lambda title, msg, is_error=True: shown.append(msg))
+    monkeypatch.setenv("CF_BOOT_DEADLINE_EPOCH", str(time.time() - 5.0))
+    ud_expired = tmp_path / "ud_expired"
+    ud_expired.mkdir()
+    monkeypatch.setenv("CF_USER_DATA_DIR", str(ud_expired))
+    rc = desktop_mod.main([])
+    assert rc == 5
+    assert shown and ("启动预算已耗尽" in shown[0] or "deadline" in shown[0].lower())
+
+    # Confirm boot_writer parameter exists and _abort_boot_and_exit never references undefined globals
+    src = (REPO_ROOT / "app" / "corpus_factory" / "desktop.py").read_text(encoding="utf-8")
+    assert "boot_writer: BootLogWriter | None = None" in src
+    assert "if getattr(boot_writer, \"write_failed\", False):" in src
+
+
+def test_stage5_r3a_h05_degraded_wait_oserror_stays_unsettled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """H05: DegradedManagedProcess.wait() raising OSError before setting last_result must NOT be unregistered."""
+    from corpus_factory.media.ffmpeg_tools import run_observed
+    from corpus_factory.proc_guard import DegradedManagedProcess, ProcessTreeManager, _UNSETTLED
+
+    pm = ProcessTreeManager()
+    pm.job_object_mode = "degraded"
+    pm.job_isolation_mode = "degraded_psutil_taskkill"
+    fake = object.__new__(DegradedManagedProcess)
+    fake.pid = 999888777
+    fake.hProcess = None
+    fake.hJob = None
+    fake.stdout_spill_path = None
+    fake._stdout = bytearray()
+    fake._stderr = bytearray()
+    fake._errors = []
+    fake._eof = set()
+    fake._threads = []
+    fake._lock = threading.Lock()
+    fake.last_result = None
+    fake.returncode = None
+
+    class _FakeProc:
+        def poll(self):
+            return None
+        def wait(self, timeout=None):
+            raise OSError("synthetic wait failure")
+
+    fake._proc = _FakeProc()
+    monkeypatch.setattr(fake, "stop", lambda timeout=2.0, stop_deadline=None: None)
+    monkeypatch.setattr(pm, "spawn_suspended", lambda cmd, **kw: (pm._active.__setitem__(fake.pid, fake) or fake))
+
+    try:
+        with pytest.raises(OSError, match="synthetic wait failure"):
+            run_observed(pm, ["dummy"], use_suspended=True, timeout=5)
+        assert fake.pid in pm.active_pids()
+        assert fake.pid in pm.unsettled_pids()
+    finally:
+        with pm._lock:
+            pm._active.pop(fake.pid, None)
+            pm._unsettled.pop(fake.pid, None)
+        _UNSETTLED.pop(fake.pid, None)
+
+
+def test_stage5_r3a_m10_yt_dlp_shim_invalid_initial_handle_exits_nonzero(tmp_path: Path) -> None:
+    """M10: Compiled yt_dlp_shim.cs exits non-zero when initial stdout handle is closed/invalid."""
+    if not CSC_EXE.is_file():
+        pytest.skip("csc.exe not available")
+    cs_src = _extract_cs_block(
+        REPO_ROOT / "scripts" / "build_portable.ps1",
+        "// === YT_DLP_SHIM_CS_BEGIN ===",
+        "// === YT_DLP_SHIM_CS_END ===",
+    )
+    assert "if (dstFailed)\n        {\n            Interlocked.Exchange(ref ioError, 1);" in cs_src.replace("\r\n", "\n")
+    cs_file = tmp_path / "yt_dlp_shim_m10.cs"
+    exe_file = tmp_path / "yt-dlp-m10.exe"
+    cs_file.write_text(cs_src, encoding="utf-8")
+    c_res = subprocess.run([str(CSC_EXE), "/nologo", "/optimize+", "/target:exe", "/platform:x64", f"/out:{exe_file}", str(cs_file)], capture_output=True, text=True)
+    assert c_res.returncode == 0, c_res.stdout + c_res.stderr
+
+    # Run via a Win32 wrapper that spawns the shim with STD_OUTPUT_HANDLE = INVALID_HANDLE_VALUE / NULL (0)
+    launcher_cs = tmp_path / "bad_stdout_launcher.cs"
+    launcher_exe = tmp_path / "bad_stdout_launcher.exe"
+    launcher_cs.write_text(
+        r'''
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+class P {
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool CreateProcess(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    static int Main(string[] args) {
+        var si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(si);
+        si.dwFlags = 0x100; // STARTF_USESTDHANDLES
+        si.hStdInput = IntPtr.Zero;
+        si.hStdOutput = new IntPtr(-1);
+        si.hStdError = new IntPtr(-1);
+        PROCESS_INFORMATION pi;
+        string cmd = "\"" + args[0] + "\" \"" + args[1] + "\"";
+        if (!CreateProcess(null, cmd, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, null, ref si, out pi)) return 99;
+        WaitForSingleObject(pi.hProcess, 10000);
+        uint code; GetExitCodeProcess(pi.hProcess, out code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return (int)code;
+    }
+}
+''',
+        encoding="utf-8",
+    )
+    lc = subprocess.run([str(CSC_EXE), "/nologo", "/target:exe", "/platform:x64", f"/out:{launcher_exe}", str(launcher_cs)], capture_output=True, text=True)
+    assert lc.returncode == 0, lc.stdout + lc.stderr
+    hello = tmp_path / "hello.py"
+    hello.write_text("print('hi')\n", encoding="utf-8")
+    env = {**os.environ, "CF_YTDLP_SHIM_PYTHON": sys.executable}
+    r = subprocess.run([str(launcher_exe), str(exe_file), str(hello)], env=env, capture_output=True, timeout=15)
+    assert r.returncode == 74, f"expected shim exit 74 for invalid initial stdout handle, got {r.returncode}"
+
+
+def test_stage5_r3a_m12_and_n01_deadline_propagation_and_start_bat_desktop_error(tmp_path: Path) -> None:
+    """M12 & N01: run_dev.bat exports CF_BOOT_DEADLINE_EPOCH; start_yb_distill.bat --desktop propagates non-zero exit."""
+    run_dev_txt = (REPO_ROOT / "run_dev.bat").read_text(encoding="ascii")
+    assert "CF_BOOT_DEADLINE_EPOCH" in run_dev_txt and "CF_BOOT_WAIT_SEC" in run_dev_txt
+    start_bat_txt = (REPO_ROOT / "start_yb_distill.bat").read_text(encoding="ascii")
+    assert "goto run_desktop_delegate" in start_bat_txt and ":run_desktop_delegate" in start_bat_txt
+
+    # Pass an already-expired CF_BOOT_DEADLINE_EPOCH via start_yb_distill.bat --desktop --no-pause under CP936
+    # Because run_dev.bat recomputes a fresh deadline for its own wait, inject a guaranteed failing desktop conflict:
+    # hold the DataDirFileLock or pass CF_PORT + fake legacy active server_instance.json? Better: pass a bad path
+    # via CF_USER_DATA_DIR pointing to an existing regular file so verify_runtime_writable fails with ExitCode=2!
+    ud_blocker = tmp_path / "ud_is_file"
+    ud_blocker.write_text("blocked", encoding="utf-8")
+    env = {
+        **os.environ,
+        "CF_USER_DATA_DIR": str(ud_blocker),
+        "CF_SUPPRESS_BOOT_DIALOG": "1",
+        "CF_HEADLESS_LAUNCHER": "1",
+        "CF_NO_OS_OPEN": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    r_fail = subprocess.run(
+        ["cmd.exe", "/d", "/c", "chcp 936 >nul & call start_yb_distill.bat --desktop --no-pause"],
+        cwd=str(REPO_ROOT), env=env, capture_output=True, timeout=20,
+    )
+    assert r_fail.returncode != 0, f"N01: start_yb_distill.bat --desktop swallowed failure exit code (got {r_fail.returncode})"

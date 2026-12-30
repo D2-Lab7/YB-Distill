@@ -898,6 +898,103 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.unroute("**/api/jobs/job_r3_*", _mock_r3_jobs)
             page.unroute("**/api/domains/*/retry_failed")
 
+            # M02 (poll vs page-switch): slow page-1 poll must NOT overwrite page-2 rows
+            poll_release = {"hold": True, "hit": False}
+            def _mock_m02_poll(route):
+                u = route.request.url
+                if "page=1" in u and poll_release["hold"]:
+                    poll_release["hit"] = True
+                    import time as _t
+                    _t.sleep(0.45)
+                    route.fulfill(
+                        status=200, content_type="application/json",
+                        body=_json.dumps({
+                            "ok": True,
+                            "job": _make_job("job_m02_race", "running", total=100),
+                            "items": [{"work_uid": "u_p1", "item_id": "p1", "title": "STALE_PAGE_1_POLL", "status": "succeeded", "delivery_mode": "subtitle_direct"}],
+                            "total": 100, "filtered_total": 100, "offset": 0, "limit": 50,
+                        }),
+                    )
+                    return
+                route.fulfill(
+                    status=200, content_type="application/json",
+                    body=_json.dumps({
+                        "ok": True,
+                        "job": _make_job("job_m02_race", "running", total=100),
+                        "items": [{"work_uid": "u_p2", "item_id": "p2", "title": "FRESH_PAGE_2_CLICK", "status": "succeeded", "delivery_mode": "subtitle_direct"}],
+                        "total": 100, "filtered_total": 100, "offset": 50, "limit": 50,
+                    }),
+                )
+
+            page.route("**/api/jobs/job_m02_race*", _mock_m02_poll)
+            page.route("**/api/domains/*/retry_failed", lambda rt: rt.fulfill(status=202, content_type="application/json", body=_json.dumps({"ok": True, "job": _make_job("job_m02_race", "running", total=100)})))
+            page.click("#btnTopicRetryFailed")
+            page.wait_for_timeout(120)
+            if page.locator("#batchItemsDetailPanel").is_hidden():
+                page.click("#btnBatchToggleDetail")
+                page.wait_for_timeout(80)
+            # Switch to page 2 while page-1 poll is still in flight
+            page.click("#btnBatchNextPage")
+            page.wait_for_timeout(700)
+            m02_txt = page.locator("#batchItemsTableBody").inner_text()
+            assert "FRESH_PAGE_2_CLICK" in m02_txt and "STALE_PAGE_1_POLL" not in m02_txt, f"M02 poll race: {m02_txt}"
+            page.unroute("**/api/domains/*/retry_failed")
+
+            # M04 (frontend guard): clicking Discard when currentSuspendedTaskId is empty sends ZERO DELETE requests
+            del_hits = []
+            page.route("**/api/tasks/suspended*", lambda rt: (del_hits.append(rt.request.method) or rt.continue_()) if rt.request.method == "DELETE" else rt.continue_())
+            page.evaluate("""() => {
+                const b = document.getElementById('suspendedBanner');
+                if (b) b.classList.remove('hidden');
+            }""")
+            page.click("#btnBannerDiscard")
+            page.wait_for_timeout(150)
+            assert del_hits == [], f"M04: blank discard sent DELETE request: {del_hits}"
+            page.unroute("**/api/tasks/suspended*")
+            # Stop main-page mock poll timer before switching to secondary browser contexts
+            page.goto("about:blank")
+            page.unroute("**/api/jobs/job_m02_race*", _mock_m02_poll)
+
+            # M09 & N02: separate fresh page tests for hung bridge failure notify and post-ready panel 500
+            ctx_m09 = browser.new_context(viewport={"width": 1280, "height": 800})
+            p_m09 = ctx_m09.new_page()
+            p_m09.add_init_script("""
+                window.__bootFailedCalls = 0;
+                window.pywebview = {
+                    api: {
+                        get_capabilities: () => new Promise(() => {}),
+                        notify_ui_boot_failed: () => { window.__bootFailedCalls += 1; return new Promise(() => {}); }
+                    }
+                };
+            """)
+            p_m09.goto(f"{base_url}/", wait_until="domcontentloaded")
+            p_m09.wait_for_timeout(7200)
+            assert p_m09.evaluate("() => window.__bootFailedCalls") >= 1
+            # Verify UI toast appeared (meaning initDesktopBridge resolved instead of hanging forever)
+            assert p_m09.locator("#toast").is_visible()
+            ctx_m09.close()
+
+            ctx_n02 = browser.new_context(viewport={"width": 1280, "height": 800})
+            p_n02 = ctx_n02.new_page()
+            p_n02.add_init_script("""
+                window.__readyCalls = 0;
+                window.__failedCalls = 0;
+                window.pywebview = {
+                    api: {
+                        get_capabilities: () => Promise.resolve({ ok: true, desktop: true, fts5_enabled: true }),
+                        get_session_token: () => Promise.resolve('tok_n02_dummy'),
+                        notify_ui_ready: () => { window.__readyCalls += 1; return Promise.resolve({ ok: true }); },
+                        notify_ui_boot_failed: () => { window.__failedCalls += 1; return Promise.resolve({ ok: true }); }
+                    }
+                };
+            """)
+            p_n02.route("**/api/items*", lambda rt: rt.fulfill(status=500, content_type="application/json", body='{"error":"panel boom"}'))
+            p_n02.goto(f"{base_url}/", wait_until="domcontentloaded")
+            p_n02.wait_for_timeout(800)
+            n02_res = p_n02.evaluate("() => ({ ready: window.__readyCalls, failed: window.__failedCalls })")
+            assert n02_res["ready"] == 1 and n02_res["failed"] == 0, f"N02 failed: {n02_res}"
+            ctx_n02.close()
+
             browser.close()
     finally:
         server.should_exit = True

@@ -70,8 +70,13 @@ def check_all_target_volumes(*target_dirs: Path, min_free_gb: float = 2.0) -> di
     return {"free_gb": min_free, "min_free_gb": float(min_free_gb), "volumes": checked}
 
 
-def _kill_process_tree(pid: int) -> list[int]:
-    """Force-terminate a process and all descendants; return list of PIDs still alive (empty == clean)."""
+def _kill_process_tree(pid: int, *, deadline: float | None = None) -> list[int]:
+    """Force-terminate a process and all descendants within an optional monotonic deadline."""
+    def _rem(cap: float) -> float:
+        if deadline is None:
+            return cap
+        return max(0.0, min(cap, deadline - time.monotonic()))
+
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
@@ -95,22 +100,26 @@ def _kill_process_tree(pid: int) -> list[int]:
         pass
 
     all_procs = children + [parent]
-    _gone, alive = psutil.wait_procs(all_procs, timeout=1.5)
+    _gone, alive = psutil.wait_procs(all_procs, timeout=_rem(1.5))
     for proc in alive:
         try:
             proc.kill()
         except psutil.NoSuchProcess:
             continue
 
-    if sys.platform == "win32" and alive:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    _gone2, still_alive = psutil.wait_procs(alive, timeout=2.5)
+    tk_timeout = _rem(5.0)
+    if sys.platform == "win32" and alive and tk_timeout > 0.05:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=tk_timeout,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired:
+            pass
+    _gone2, still_alive = psutil.wait_procs(alive, timeout=_rem(2.5))
     remaining: list[int] = []
     for p in still_alive:
         try:
@@ -196,14 +205,15 @@ class ProcessTreeManager:
             self._unsettled[proc.pid] = proc
             _UNSETTLED[proc.pid] = proc
 
-    def unregister(self, proc: subprocess.Popen[Any] | Win32SuspendedProcess) -> None:
+    def unregister(self, proc: subprocess.Popen[Any] | Win32SuspendedProcess | DegradedManagedProcess) -> None:
         with self._lock:
-            lr = getattr(proc, "last_result", None)
-            if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)) and lr is not None and (not lr.stopped or lr.still_alive):
-                self._active[proc.pid] = proc
-                self._unsettled[proc.pid] = proc
-                _UNSETTLED[proc.pid] = proc
-                return
+            if isinstance(proc, (Win32SuspendedProcess, DegradedManagedProcess)):
+                lr = getattr(proc, "last_result", None)
+                if lr is None or not lr.stopped or lr.still_alive or getattr(proc, "hProcess", None):
+                    self._active[proc.pid] = proc
+                    self._unsettled[proc.pid] = proc
+                    _UNSETTLED[proc.pid] = proc
+                    return
             self._active.pop(proc.pid, None)
 
     def run_managed(
@@ -281,7 +291,7 @@ class ProcessTreeManager:
                     _UNSETTLED[pid] = proc
                     lingering_pids.append(pid)
                 continue
-            leftovers = _kill_process_tree(pid)
+            leftovers = _kill_process_tree(pid, deadline=deadline)
             try:
                 proc.wait(timeout=max(0.0, min(2.0, deadline - time.monotonic())))
             except subprocess.TimeoutExpired:
@@ -299,15 +309,38 @@ class ProcessTreeManager:
 
         watermark_saved = False
         watermark_errors: list[str] = []
+        budget_exceeded = time.monotonic() > deadline
         for cb in callbacks:
-            try:
-                cb()
+            rem_cb = deadline - time.monotonic()
+            if rem_cb <= 0:
+                budget_exceeded = True
+                watermark_errors.append("WATERMARK_BUDGET_EXCEEDED")
+                break
+            cb_err: list[BaseException] = []
+
+            def _run_cb(target_cb: Callable[[], Any] = cb, err_box: list[BaseException] = cb_err) -> None:
+                try:
+                    target_cb()
+                except BaseException as exc:
+                    err_box.append(exc)
+
+            t = threading.Thread(target=_run_cb, name="yb-watermark-cb", daemon=True)
+            t.start()
+            t.join(timeout=max(0.0, rem_cb))
+            if t.is_alive():
+                budget_exceeded = True
+                watermark_errors.append("WATERMARK_TIMEOUT")
+                break
+            if cb_err:
+                watermark_errors.append(str(cb_err[0]))
+            else:
                 watermark_saved = True
-            except Exception as exc:
-                watermark_errors.append(str(exc))
+        if time.monotonic() > deadline:
+            budget_exceeded = True
 
         return {
-            "stopped": len(lingering_pids) == 0,
+            "stopped": len(lingering_pids) == 0 and not budget_exceeded,
+            "budget_exceeded": budget_exceeded,
             "killed_pids": killed_pids,
             "killed_count": len(killed_pids),
             "lingering_pids": sorted(set(lingering_pids)),
@@ -618,18 +651,32 @@ class Win32SuspendedProcess:
     def wait(self, timeout=180.0):
         # 自然等待期间释放互斥锁，让另一线程可以在预算内急停。
         deadline = time.monotonic() + timeout
-        while True:
-            with self._lock:
-                if not self.hProcess:
-                    return self.last_result
-                if not self._bound or self._errors or time.monotonic() >= deadline:
-                    return self._finish(deadline, kill=False)
-                try:
-                    if self._active() == 0:
+        try:
+            while True:
+                with self._lock:
+                    if not self.hProcess:
+                        return self.last_result
+                    if not self._bound or self._errors or time.monotonic() >= deadline:
                         return self._finish(deadline, kill=False)
-                except OSError as exc:
-                    return self._pending(-1, str(exc))
-            time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+                    try:
+                        if self._active() == 0:
+                            return self._finish(deadline, kill=False)
+                    except OSError as exc:
+                        return self._pending(-1, str(exc))
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        except Exception as exc:
+            with self._lock:
+                if self.last_result is None or self.last_result.stopped:
+                    self.last_result = StopResult(
+                        stopped=False,
+                        still_alive=bool(self.hProcess),
+                        active_processes_remaining=1 if self.hProcess else 0,
+                        eof_ok=False,
+                        io_errors=tuple(self._errors) + (f"WAIT_ERROR: {exc!r}",),
+                        lingering_pids=(self.pid,) if self.hProcess else (),
+                    )
+                _UNSETTLED[self.pid] = self
+            raise
 
 
 class DegradedManagedProcess:
@@ -717,9 +764,9 @@ class DegradedManagedProcess:
     def stop(self, timeout=5.0, *, stop_deadline=None):
         deadline = time.monotonic() + timeout if stop_deadline is None else stop_deadline
         with self._lock:
-            leftovers = _kill_process_tree(self.pid)
+            leftovers = _kill_process_tree(self.pid, deadline=deadline)
             try:
-                rem = max(0.1, deadline - time.monotonic())
+                rem = max(0.0, deadline - time.monotonic())
                 self.returncode = self._proc.wait(timeout=rem)
             except subprocess.TimeoutExpired:
                 if self.pid not in leftovers:
@@ -745,13 +792,40 @@ class DegradedManagedProcess:
     def wait(self, timeout=180.0):
         deadline = time.monotonic() + timeout
         try:
-            self.returncode = self._proc.wait(timeout=max(0.1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            self.last_result = StopResult(False, True, 1, False, ("WAIT_TIMEOUT",), (self.pid,))
+            try:
+                self.returncode = self._proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self.last_result = StopResult(False, True, 1, False, ("WAIT_TIMEOUT",), (self.pid,))
+                _UNSETTLED[self.pid] = self
+                return self.last_result
+            for t in self._threads:
+                t.join(max(0.0, deadline - time.monotonic()))
+            eof = len(self._eof) == len(self._threads)
+            stopped = not any(t.is_alive() for t in self._threads) and not self._errors
+            self.last_result = StopResult(stopped, False, 0, eof, tuple(self._errors), ())
+            if not stopped:
+                _UNSETTLED[self.pid] = self
+            else:
+                _UNSETTLED.pop(self.pid, None)
             return self.last_result
-        for t in self._threads:
-            t.join(max(0.0, deadline - time.monotonic()))
-        eof = len(self._eof) == len(self._threads)
-        stopped = not any(t.is_alive() for t in self._threads) and not self._errors
-        self.last_result = StopResult(stopped, False, 0, eof, tuple(self._errors), ())
-        return self.last_result
+        except Exception as exc:
+            try:
+                self.stop(timeout=2.0)
+            except Exception:
+                pass
+            alive = False
+            try:
+                alive = self._proc.poll() is None
+            except Exception:
+                alive = True
+            if self.last_result is None or self.last_result.stopped:
+                self.last_result = StopResult(
+                    stopped=False,
+                    still_alive=alive,
+                    active_processes_remaining=1 if alive else 0,
+                    eof_ok=False,
+                    io_errors=tuple(self._errors) + (f"WAIT_ERROR: {exc!r}",),
+                    lingering_pids=(self.pid,) if alive else (),
+                )
+            _UNSETTLED[self.pid] = self
+            raise

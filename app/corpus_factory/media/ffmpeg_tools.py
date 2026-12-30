@@ -87,9 +87,9 @@ def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
             pm.unregister(proc)
         else:
             lr = getattr(proc, "last_result", None)
-            if lr is not None and (not lr.stopped or lr.still_alive):
+            if lr is None or not lr.stopped or lr.still_alive or getattr(proc, "hProcess", None):
                 pm.mark_unsettled(proc)
-            elif not getattr(proc, "hProcess", None):
+            else:
                 pm.unregister(proc)
     if errors:
         raise errors[0]

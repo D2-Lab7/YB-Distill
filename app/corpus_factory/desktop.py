@@ -51,10 +51,12 @@ from corpus_factory.paths import (
     verify_runtime_writable,
 )
 from corpus_factory.security import (
+    BootLogWriter,
     append_boot_log,
     bind_available_socket,
     build_safe_uvicorn_log_config,
     configure_safe_stdio_and_boot_log,
+    get_shared_boot_log_writer,
 )
 from corpus_factory.web import create_app
 from corpus_factory.window_state import (
@@ -584,7 +586,29 @@ def _compute_webview2_dir(paths: RuntimePaths) -> Path:
     return (paths.profile_dir / "webview2").resolve()
 
 
+def _compute_boot_deadline() -> float:
+    """Compute a unified monotonic startup deadline from CF_BOOT_DEADLINE_EPOCH or wait budget (M12)."""
+    raw_epoch = str(os.environ.get("CF_BOOT_DEADLINE_EPOCH") or "").strip()
+    if raw_epoch:
+        try:
+            rem = float(raw_epoch) - time.time()
+            return time.monotonic() + max(0.0, rem)
+        except ValueError:
+            pass
+    raw_budget = str(
+        os.environ.get("CF_BOOT_WAIT_SEC")
+        or os.environ.get("CF_COLD_START_BUDGET_SEC")
+        or _COLD_START_BUDGET_SEC
+    ).strip()
+    try:
+        budget = float(raw_budget)
+    except ValueError:
+        budget = _COLD_START_BUDGET_SEC
+    return time.monotonic() + max(1.0, budget)
+
+
 def main(argv: list[str] | None = None) -> int:
+    boot_deadline = _compute_boot_deadline()
     args = _parse_args(argv)
     if args.headless_server or os.environ.get("CF_HEADLESS_SERVER") == "1":
         from corpus_factory.server import main as headless_main
@@ -597,8 +621,17 @@ def main(argv: list[str] | None = None) -> int:
 
     paths = build_runtime_paths()
     log_path = paths.logs_dir / "launcher.log"
-    boot_log_path, _boot_writer = configure_safe_stdio_and_boot_log(paths, "desktop")
+    boot_log_path, boot_writer = configure_safe_stdio_and_boot_log(paths, "desktop")
     try:
+        if time.monotonic() >= boot_deadline:
+            append_boot_log(boot_log_path, "desktop", "ExitCode=5 boot deadline expired before preflight.")
+            _show_native_message(
+                "YB-Distill 启动超时 / Launch Timeout",
+                "启动预算已耗尽，请查看 user_data\\logs\\desktop_boot.log。\n\n"
+                "Startup deadline expired. See user_data\\logs\\desktop_boot.log.",
+                is_error=True,
+            )
+            return 5
         try:
             verify_runtime_writable(paths.user_data_dir)
             paths.ensure_dirs()
@@ -611,7 +644,14 @@ def main(argv: list[str] | None = None) -> int:
             _show_native_message("YB-Distill 启动失败 / Launch Failed", msg, is_error=True)
             return 2
 
-        return _run_desktop_main(args, paths, log_path, boot_log_path)
+        return _run_desktop_main(
+            args,
+            paths,
+            log_path,
+            boot_log_path,
+            boot_writer=boot_writer,
+            boot_deadline=boot_deadline,
+        )
     except (SystemExit, KeyboardInterrupt):
         raise
     except BaseException:
@@ -627,7 +667,19 @@ def main(argv: list[str] | None = None) -> int:
         return 5
 
 
-def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: Path, boot_log_path: Path) -> int:
+def _run_desktop_main(
+    args: argparse.Namespace,
+    paths: RuntimePaths,
+    log_path: Path,
+    boot_log_path: Path,
+    *,
+    boot_writer: BootLogWriter | None = None,
+    boot_deadline: float | None = None,
+) -> int:
+    if boot_writer is None:
+        boot_writer = get_shared_boot_log_writer(boot_log_path)
+    if boot_deadline is None:
+        boot_deadline = _compute_boot_deadline()
     wv2_ver, preflight_err = run_webview2_preflight(paths)
     if preflight_err != 0:
         if preflight_err == 10:
@@ -933,12 +985,25 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
     runtime_ref["server"] = server
 
+    if time.monotonic() >= boot_deadline:
+        _append_launcher_log(log_path, "启动预算已在数据库恢复/初始化阶段耗尽。")
+        append_boot_log(boot_log_path, "desktop", "ExitCode=5 boot deadline expired before uvicorn start.")
+        _show_native_message(
+            "YB-Distill 启动超时 / Launch Timeout",
+            "内部服务启动前预算已耗尽，请查看 user_data\\logs\\desktop_boot.log。\n\n"
+            "Startup deadline expired before backend start. See user_data\\logs\\desktop_boot.log.",
+            is_error=True,
+        )
+        sock.close()
+        profile_lock.release()
+        dir_lock.release()
+        mutex.release()
+        return 5
+
     srv_thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, name="yb-uvicorn", daemon=False)
     runtime_ref["server_thread"] = srv_thread
     srv_thread.start()
 
-    cold_budget = float(os.environ.get("CF_COLD_START_BUDGET_SEC") or _COLD_START_BUDGET_SEC)
-    boot_deadline = time.monotonic() + max(5.0, cold_budget)
     start_deadline = boot_deadline
     while not server.started and time.monotonic() < start_deadline:
         if not srv_thread.is_alive():
@@ -1102,6 +1167,9 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
         _maybe_publish_window_ready()
 
     def _on_ui_boot_failed(reason: str) -> None:
+        if runtime_ref.get("ui_ready"):
+            append_boot_log(boot_log_path, "desktop", f"ignored post-ready ui error: {reason}")
+            return
         _abort_boot_and_exit(f"前端桥接初始化失败：{reason}", 5)
 
     bridge = DesktopBridge(
@@ -1188,59 +1256,66 @@ def _run_desktop_main(args: argparse.Namespace, paths: RuntimePaths, log_path: P
             return
         runtime_ref["boot_failed_reason"] = reason
         runtime_ref["boot_exit_code"] = int(exit_code)
-        _append_launcher_log(log_path, f"桌面启动屏障失败 ExitCode={exit_code}: {reason}")
-        append_boot_log(boot_log_path, "desktop", f"boot barrier failed ExitCode={exit_code}: {reason}")
-        log_note_zh = "Logs: user_data\\logs\\desktop_boot.log"
-        if getattr(boot_writer, "write_failed", False):
-            log_note_zh = f"注意：启动日志未能写入（{boot_writer.last_error}）"
-        _show_native_message(
-            "YB-Distill 启动失败 / Launch Failed",
-            f"独立桌面窗口初始化失败，已中止启动：\n{reason}\n\n"
-            f"Desktop initialization failed:\n{reason}\n"
-            f"{log_note_zh}",
-            is_error=True,
-        )
-        runtime_ref["barrier_ready_event"].set()
         try:
-            server.should_exit = True
+            _append_launcher_log(log_path, f"桌面启动屏障失败 ExitCode={exit_code}: {reason}")
+            append_boot_log(boot_log_path, "desktop", f"boot barrier failed ExitCode={exit_code}: {reason}")
+            log_note_zh = "Logs: user_data\\logs\\desktop_boot.log"
+            if getattr(boot_writer, "write_failed", False):
+                log_note_zh = f"注意：启动日志未能写入（{boot_writer.last_error}）"
+            _show_native_message(
+                "YB-Distill 启动失败 / Launch Failed",
+                f"独立桌面窗口初始化失败，已中止启动：\n{reason}\n\n"
+                f"Desktop initialization failed:\n{reason}\n"
+                f"{log_note_zh}",
+                is_error=True,
+            )
         except Exception:
             pass
-        if srv_thread.is_alive():
-            srv_thread.join(timeout=3.0)
-        def _force_close_form() -> None:
-            _unsubscribe_display_events()
-            tray = runtime_ref.get("tray")
-            if tray is not None:
-                tray.dispose_on_sta()
-            form = runtime_ref.get("form")
-            if form is not None and not form.IsDisposed:
+        finally:
+            runtime_ref["barrier_ready_event"].set()
+            try:
+                server.should_exit = True
+            except Exception:
+                pass
+            if srv_thread.is_alive():
+                srv_thread.join(timeout=3.0)
+
+            def _force_close_form() -> None:
+                _unsubscribe_display_events()
+                tray = runtime_ref.get("tray")
+                if tray is not None:
+                    tray.dispose_on_sta()
+                form = runtime_ref.get("form")
+                if form is not None and not form.IsDisposed:
+                    try:
+                        window.events.closing -= coordinator.handle_closing_event
+                    except Exception:
+                        pass
+                    form.Close()
+
+            if runtime_ref.get("form") is not None:
+                _sta_invoke_async(_force_close_form)
+            else:
+                # Blank placeholder timeout fallback: destroy pywebview window & exit open WinForms loop
                 try:
                     window.events.closing -= coordinator.handle_closing_event
                 except Exception:
                     pass
-                form.Close()
-        if runtime_ref.get("form") is not None:
-            _sta_invoke_async(_force_close_form)
-        else:
-            # Blank placeholder timeout fallback: destroy pywebview window & exit open WinForms loop
-            try:
-                window.events.closing -= coordinator.handle_closing_event
-            except Exception:
-                pass
-            try:
-                window.destroy()
-            except Exception:
-                pass
-            try:
-                import System.Windows.Forms as WinForms  # type: ignore
-                for f in list(WinForms.Application.OpenForms):
-                    try:
-                        f.Close()
-                    except Exception:
-                        pass
-                WinForms.Application.Exit()
-            except Exception:
-                pass
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+                try:
+                    import System.Windows.Forms as WinForms  # type: ignore
+
+                    for f in list(WinForms.Application.OpenForms):
+                        try:
+                            f.Close()
+                        except Exception:
+                            pass
+                    WinForms.Application.Exit()
+                except Exception:
+                    pass
 
     def _on_boot_page_ready(src_url: str) -> None:
         if runtime_ref["boot_failed_reason"]:

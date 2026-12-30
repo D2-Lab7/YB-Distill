@@ -200,7 +200,11 @@
       showToast(t("desktop.bridge_init_failed"), true);
       try {
         if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_boot_failed === "function") {
-          await window.pywebview.api.notify_ui_boot_failed(String(reason || "bridge_init_failed"));
+          await withTimeout(
+            Promise.resolve(window.pywebview.api.notify_ui_boot_failed(String(reason || "bridge_init_failed"))),
+            500,
+            "notify_ui_boot_failed"
+          );
         }
       } catch (_) {}
       return false;
@@ -1300,16 +1304,30 @@
     stopJobPolling();
     if (!jobId) return;
     const myGen = state.jobPollGen;
+    const pollPage = Math.max(1, Number(state.jobDetailPage || 1));
+    const pollFilter = state.jobDetailFilter || "all";
+    const pollDetailGen = state.jobDetailReqGen;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     state.jobPollAbort = ctrl;
     try {
-      const data = await fetchJobDetailPage(jobId, state.jobDetailPage || 1, state.jobDetailFilter || "all", ctrl ? ctrl.signal : undefined);
+      const data = await fetchJobDetailPage(jobId, pollPage, pollFilter, ctrl ? ctrl.signal : undefined);
       if (myGen !== state.jobPollGen) return;
       const job = data.job;
       if (!job || job.job_id !== jobId) return;
       state.jobPollFailCount = 0;
-      state.jobDetailTotal = Number(data.filtered_total !== undefined ? data.filtered_total : (data.total || 0));
-      renderJobReport(job, data.items || []);
+      const detailStillFresh = (
+        pollDetailGen === state.jobDetailReqGen &&
+        state.activeJobId === jobId &&
+        Math.max(1, Number(state.jobDetailPage || 1)) === pollPage &&
+        (state.jobDetailFilter || "all") === pollFilter
+      );
+      if (detailStillFresh) {
+        state.jobDetailTotal = Number(data.filtered_total !== undefined ? data.filtered_total : (data.total || 0));
+        renderJobReport(job, data.items || []);
+      } else {
+        // User switched page/filter while this poll was in flight: update summary only, never overwrite newer rows (M02).
+        renderJobReport(job);
+      }
       if (!TERMINAL_JOB_STATUSES.has(job.status) && !["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
         state.jobPollTimer = setTimeout(() => pollJobStatus(jobId), 1000);
       } else {
@@ -1921,12 +1939,21 @@
 
   async function triggerDiscardSuspendedTask() {
     const btn = $("btnBannerDiscard");
+    const tid = String(state.currentSuspendedTaskId || "").trim();
+    if (!tid) {
+      showToast(
+        state.lang === "en"
+          ? "Missing suspended task ID; refusing to discard without explicit target."
+          : "缺少挂起任务标识，已阻止无目标放弃请求。",
+        true
+      );
+      return;
+    }
     if (btn) btn.disabled = true;
     try {
-      // P2-03: Explicitly pass current task_id so only the selected suspended projection/job is discarded
-      const tid = String(state.currentSuspendedTaskId || "").trim();
-      const url = tid ? `/api/tasks/suspended?task_id=${encodeURIComponent(tid)}` : "/api/tasks/suspended";
-      const opts = tid ? { method: "DELETE", body: { task_id: tid } } : { method: "DELETE" };
+      // P2-03 / M04: Always pass explicit task_id so only the selected suspended projection/job is discarded
+      const url = `/api/tasks/suspended?task_id=${encodeURIComponent(tid)}`;
+      const opts = { method: "DELETE", body: { task_id: tid } };
       const res = await (await apiFetch(url, opts)).json();
       updateSuspendedBanner(res.suspended_task || null);
       showToast(t("capture.banner_discarded"));
@@ -3204,12 +3231,33 @@
     if (!bridgeOk) {
       return;
     }
+    let uiReadySent = false;
     try {
       await loadSettings();
       await refreshStatus();
       if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_ready === "function") {
-        await window.pywebview.api.notify_ui_ready({ url: location.href });
+        await withTimeout(
+          Promise.resolve(window.pywebview.api.notify_ui_ready({ url: location.href })),
+          2000,
+          "notify_ui_ready"
+        );
       }
+      uiReadySent = true;
+    } catch (err) {
+      if (!uiReadySent && state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_boot_failed === "function") {
+        state.desktopBridgeFailed = true;
+        try {
+          await withTimeout(
+            Promise.resolve(window.pywebview.api.notify_ui_boot_failed(String(err && err.message ? err.message : err))),
+            500,
+            "notify_ui_boot_failed"
+          );
+        } catch (_) {}
+      }
+      showToast(formatErr(err), true);
+      return;
+    }
+    try {
       await Promise.all([
         refreshDouyinAuthStatus({ quiet: true }),
         refreshYoutubeAuthStatus(),
@@ -3219,12 +3267,7 @@
         loadRecentJobsForBanner(),
       ]);
     } catch (err) {
-      if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_ui_boot_failed === "function") {
-        state.desktopBridgeFailed = true;
-        try {
-          await window.pywebview.api.notify_ui_boot_failed(String(err && err.message ? err.message : err));
-        } catch (_) {}
-      }
+      // Never call notify_ui_boot_failed after notify_ui_ready() has succeeded (N02).
       showToast(formatErr(err), true);
     }
   }

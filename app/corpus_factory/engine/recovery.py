@@ -321,8 +321,10 @@ def _migrate_task(db, con, task):
         raise ValueError("旧任务作品与专题不一致")
     if not domain or not platform:
         raise ValueError("挂起任务缺少专题或平台")
+    from corpus_factory.security import sanitize_persisted_options
+    safe_opts = sanitize_persisted_options(payload)
     job = db.create_job_in_tx(con, legacy_task_id=tid, job_kind=kind, platform=platform, domain=domain,
-                              creator_slug=slug, target_kind=target, target_url=url, options_json=encode(payload),
+                              creator_slug=slug, target_kind=target, target_url=url, options_json=encode(safe_opts),
                               cursor_json=encode(cursor), discovery_complete=int(complete),
                               status="cancelled" if orphan else "paused_auth",
                               error_code="LEGACY_ORPHAN_WORK_MISSING" if orphan else "")

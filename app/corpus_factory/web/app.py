@@ -691,6 +691,37 @@ def create_app(
                 raise RuntimeError(f"JOB_COUNT_MISMATCH {job['job_id']}")
             return current
 
+    _sync_bind_lock = threading.Lock()
+    _sync_task_bindings: dict[str, tuple[str, int, str]] = {}
+
+    def _finish_bound_sync_task(job_id: str, final_job: dict[str, Any] | None, exc: BaseException | None = None) -> None:
+        with _sync_bind_lock:
+            binding = _sync_task_bindings.pop(job_id, None)
+        if not binding:
+            return
+        tid, tgen, label = binding
+        if exc is not None or final_job is None:
+            task_state.finish_task(tid, tgen, "error", f"{label} 后台异常：{exc}" if exc else f"{label} 未返回终态")
+            return
+        st = str(final_job.get("status") or "")
+        err_msg = str(final_job.get("error_summary") or final_job.get("error_code") or "")
+        if st in ("completed", "completed_with_issues"):
+            proc_n = int(final_job.get("succeeded_count") or 0)
+            task_state.finish_task(tid, tgen, "idle", f"{label} 已完成（入库 {proc_n} 条）")
+        elif st == "paused_auth":
+            task_state.finish_task(tid, tgen, "waiting_verification", err_msg or "等待人工验证")
+        elif st == "cancelled":
+            task_state.finish_task(tid, tgen, "stopped", "任务已被用户停止。")
+        else:
+            task_state.finish_task(tid, tgen, "error", err_msg or f"{label} 失败（{st}）")
+
+    def _handoff_sync_task_to_job(job_id: str, task_id: str, task_gen: int, label: str) -> None:
+        with _sync_bind_lock:
+            _sync_task_bindings[job_id] = (task_id, task_gen, label)
+        latest = db.get_job(job_id)
+        if latest and latest.get("status") not in ("queued", "discovering", "running", "pausing"):
+            _finish_bound_sync_task(job_id, latest, None)
+
     def _dispatch(job):
         jid = job["job_id"]
         job_gen = job["execution_gen"]
@@ -722,6 +753,10 @@ def create_app(
                     _refresh_projection()
                 except Exception as proj_exc:
                     logging.warning("刷新挂起投影失败 job_id=%s err=%s", jid, proj_exc)
+                try:
+                    _finish_bound_sync_task(jid, result or db.get_job(jid), exc)
+                except Exception as task_exc:
+                    logging.warning("同步超时任务收尾异常 job_id=%s err=%s", jid, task_exc)
                 if recovery_exc is not None:
                     raise recovery_exc
 
@@ -1738,8 +1773,9 @@ def create_app(
             "suspended_tasks": suspended_store.list_all(),
         }
 
-    def _clear_suspended_sync(task_id: str = "", *, hide_only: bool = False) -> JSONResponse:
-        # P2-03 / M04: By default cancel matching paused_auth DB job(s) so topic mutual exclusion is released cleanly.
+    def _clear_suspended_sync(task_id: str = "", *, hide_only: bool = False, clear_all: bool = False) -> JSONResponse:
+        # P2-03 / M04: Require explicit task_id or clear_all=true when multiple suspended tasks exist.
+        # By default cancel matching paused_auth DB job(s) so topic mutual exclusion is released cleanly.
         # If any cancel fails, preserve that job's projection and return 500 instead of falsely claiming success.
         matched_paused = []
         cancelled_ids = []
@@ -1747,6 +1783,23 @@ def create_app(
         succeeded_jobs = []
         with projection_lock:
             paused = _paused_jobs()
+            if not task_id and not clear_all:
+                unique_ids: set[str] = set()
+                for job in paused:
+                    unique_ids.add(str(job.get("legacy_task_id") or job.get("job_id") or ""))
+                for item in suspended_store.list_all():
+                    unique_ids.add(str(item.get("task_id") or item.get("job_id") or ""))
+                unique_ids.discard("")
+                if len(unique_ids) > 1:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "ok": False,
+                            "code": "TASK_ID_REQUIRED",
+                            "error": "当前存在多条挂起任务，请显式指定 task_id，或传 clear_all=true 执行批量清除。",
+                            "pending_task_ids": sorted(unique_ids),
+                        },
+                    )
             for job in paused:
                 if not task_id or task_id in (job.get("job_id"), job.get("legacy_task_id")):
                     matched_paused.append(job)
@@ -1805,50 +1858,57 @@ def create_app(
             }
         )
 
-    async def _extract_optional_task_id(request: Request) -> tuple[str | None, bool, JSONResponse | None]:
+    async def _extract_optional_task_id(request: Request) -> tuple[str | None, bool, bool, JSONResponse | None]:
         query_tid = str(request.query_params.get("task_id") or "").strip()
         raw_hide_q = str(request.query_params.get("hide_only") or "").strip().lower()
         hide_only = raw_hide_q in ("1", "true", "yes")
+        raw_all_q = str(request.query_params.get("clear_all") or "").strip().lower()
+        clear_all = raw_all_q in ("1", "true", "yes")
         raw_bytes = (await request.body()).strip()
         if not raw_bytes:
-            return query_tid, hide_only, None
+            return query_tid, hide_only, clear_all, None
         try:
             raw_body = _json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
-            return None, False, JSONResponse(status_code=400, content={"error": f"Fail-Loud：请求体必须为合法 JSON：{exc}"})
+            return None, False, False, JSONResponse(status_code=400, content={"error": f"Fail-Loud：请求体必须为合法 JSON：{exc}"})
         if not isinstance(raw_body, dict):
-            return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：请求体必须为 JSON 对象。"})
+            return None, False, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：请求体必须为 JSON 对象。"})
         tid_val = raw_body.get("task_id")
         if tid_val is not None and not isinstance(tid_val, str):
-            return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：task_id 必须为字符串。"})
+            return None, False, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：task_id 必须为字符串。"})
         if "hide_only" in raw_body:
             if not isinstance(raw_body["hide_only"], bool):
-                return None, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：hide_only 必须为布尔值。"})
+                return None, False, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：hide_only 必须为布尔值。"})
             hide_only = raw_body["hide_only"]
-        return str(tid_val or query_tid).strip(), hide_only, None
+        if "clear_all" in raw_body:
+            if not isinstance(raw_body["clear_all"], bool):
+                return None, False, False, JSONResponse(status_code=400, content={"error": "Fail-Loud：clear_all 必须为布尔值。"})
+            clear_all = raw_body["clear_all"]
+        return str(tid_val or query_tid).strip(), hide_only, clear_all, None
 
     @app.delete("/api/tasks/suspended")
     async def delete_suspended_task(request: Request) -> JSONResponse:
-        tid, hide_only, err_resp = await _extract_optional_task_id(request)
+        tid, hide_only, clear_all, err_resp = await _extract_optional_task_id(request)
         if err_resp is not None:
             return err_resp
-        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only)
+        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only, clear_all=clear_all)
 
     @app.post("/api/tasks/suspended/clear")
     async def clear_suspended_task(request: Request) -> JSONResponse:
-        tid, hide_only, err_resp = await _extract_optional_task_id(request)
+        tid, hide_only, clear_all, err_resp = await _extract_optional_task_id(request)
         if err_resp is not None:
             return err_resp
-        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only)
+        return await run_in_threadpool(_clear_suspended_sync, tid or "", hide_only=hide_only, clear_all=clear_all)
 
     @app.post("/api/tasks/stop")
     def stop_tasks() -> JSONResponse:
         import time as _time
 
-        deadline = _time.monotonic() + 18.0
+        budget_sec = float(getattr(app.state, "stop_budget_sec", 18.0))
+        deadline = _time.monotonic() + max(0.05, budget_sec)
         registry.cancel_all()
         rem_proc = max(0.0, deadline - _time.monotonic())
-        res = proc_manager.stop_all(timeout=min(10.0, rem_proc))
+        res = proc_manager.stop_all(timeout=rem_proc)
         reg = _build_registry()
         dy = reg.get("douyin")
         douyin_stopped = True
@@ -1862,7 +1922,7 @@ def create_app(
                 douyin_stopped = False
         elif dy is not None and hasattr(dy, "stop_manual_verification"):
             douyin_stopped = False
-        # P2-02 / M05: Wait for registered worker threads to drain strictly within the 18s absolute deadline
+        # P2-02 / M05: Wait for registered worker threads to drain strictly within the absolute stop deadline
         while _time.monotonic() < deadline and registry.has_active_work():
             _time.sleep(0.05)
         active_remaining = registry.snapshot()
@@ -1871,18 +1931,16 @@ def create_app(
             for upid in proc_manager.unsettled_pids():
                 if upid not in lingering:
                     lingering.append(upid)
-        res = {
-            **res,
-            "lingering_pids": sorted(set(lingering)),
-            "douyin_stopped": douyin_stopped,
-            "active_ops_remaining": active_remaining,
-            "stopped": bool(res.get("stopped", True)) and not lingering and douyin_stopped and not active_remaining,
-        }
+        budget_exceeded = bool(res.get("budget_exceeded")) or (_time.monotonic() > deadline)
         cancel_errors: list[dict[str, str]] = []
         cancelled_paused = []
         with projection_lock:
             paused = _paused_jobs()
             for pj in paused:
+                if _time.monotonic() >= deadline:
+                    budget_exceeded = True
+                    cancel_errors.append({"job_id": str(pj["job_id"]), "error": "STOP_BUDGET_EXCEEDED"})
+                    continue
                 try:
                     engine.cancel(pj["job_id"])
                     cancelled_paused.append(pj)
@@ -1897,6 +1955,24 @@ def create_app(
                     cleared_sus += suspended_store.clear_projection(
                         pj.get("legacy_task_id") or pj["job_id"], paused_jobs=[pj]
                     )
+        if _time.monotonic() > deadline:
+            budget_exceeded = True
+        res = {
+            **res,
+            "lingering_pids": sorted(set(lingering)),
+            "douyin_stopped": douyin_stopped,
+            "active_ops_remaining": active_remaining,
+            "budget_exceeded": budget_exceeded,
+            "stopped": (
+                bool(res.get("stopped", True))
+                and not lingering
+                and douyin_stopped
+                and not active_remaining
+                and not budget_exceeded
+                and not res.get("watermark_errors")
+                and not cancel_errors
+            ),
+        }
         task_state.last_stop_result = res
         if not res["stopped"] or res.get("watermark_errors") or cancel_errors:
             task_state.set(
@@ -3093,6 +3169,8 @@ def create_app(
 
             st = final_job["status"]
             if st in ("queued", "discovering", "running", "pausing"):
+                task_closed = True
+                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, "单条采集")
                 return JSONResponse(status_code=202, content={
                     "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
                     "job_id": final_job["job_id"], "job": _sanitize_job_for_api(final_job),
@@ -3315,7 +3393,14 @@ def create_app(
                                 f"UPDATE capture_job_items SET needs_url_refresh=1 WHERE job_id=? AND work_uid IN ({marks})",
                                 (seed_job["job_id"], *refresh_uids),
                             )
-                    done_ev = engine.submit_job(seed_job["job_id"])
+                    def _on_seed_done(_done_jid, _result, _exc):
+                        try:
+                            _refresh_projection()
+                        except Exception as proj_exc:
+                            logging.warning("刷新挂起投影失败 job_id=%s err=%s", _done_jid, proj_exc)
+                        _finish_bound_sync_task(_done_jid, _result or db.get_job(_done_jid), _exc)
+
+                    done_ev = engine.submit_job(seed_job["job_id"], on_complete=_on_seed_done)
                     wait_sec = float(getattr(app.state, "sync_wait_timeout_sec", 600.0))
                     done_ev.wait(timeout=wait_sec)
                     final_job, err_resp = db.get_job(seed_job["job_id"]), None
@@ -3334,6 +3419,7 @@ def create_app(
             st = final_job["status"]
             if st in ("queued", "discovering", "running", "pausing"):
                 task_closed = True
+                _handoff_sync_task_to_job(final_job["job_id"], task_id, task_gen, f"创作者 {creator_slug} 采集")
                 return JSONResponse(status_code=202, content={
                     "ok": False, "code": "SYNC_WAIT_TIMEOUT", "status": st,
                     "creator_slug": creator_slug, "job_id": final_job["job_id"],

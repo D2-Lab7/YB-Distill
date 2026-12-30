@@ -66,14 +66,7 @@ if not exist "%VENV_PY%" (
 )
 
 cd /d "%REPO_ROOT%"
-if /I "%ENTRY_MOD%"=="corpus_factory.desktop" (
-    if "%NO_PAUSE%"=="1" (
-        call "%~dp0run_dev.bat" --no-pause %PASS_ARGS%
-    ) else (
-        call "%~dp0run_dev.bat" %PASS_ARGS%
-    )
-    exit /b %ERRORLEVEL%
-)
+if /I "%ENTRY_MOD%"=="corpus_factory.desktop" goto run_desktop_delegate
 "%VENV_PY%" -B -m %ENTRY_MOD% %PASS_ARGS%
 set "EXIT_RC=%ERRORLEVEL%"
 if not "%EXIT_RC%"=="0" (
@@ -83,3 +76,12 @@ if not "%EXIT_RC%"=="0" (
     exit /b %EXIT_RC%
 )
 exit /b 0
+
+:run_desktop_delegate
+if "%NO_PAUSE%"=="1" (
+    call "%~dp0run_dev.bat" --no-pause %PASS_ARGS%
+) else (
+    call "%~dp0run_dev.bat" %PASS_ARGS%
+)
+set "DELEGATE_RC=%ERRORLEVEL%"
+exit /b %DELEGATE_RC%
