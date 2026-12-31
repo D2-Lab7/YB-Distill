@@ -1,16 +1,17 @@
-# YB-Distill 系统架构与扩展契约（v1.1.0 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.1.1 · D² Lab）
 
 本文档定义 YB-Distill 的独立桌面程序壳（`pywebview==6.1` + WebView2）、三层物理隔离拓扑、异步两层批量采集与原子数据层、四大核心扩展接口契约以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 
 ---
 
-## 0. v1.1.0 独立桌面程序壳与引擎关键升级
+## 0. v1.1.x 独立桌面程序壳、YouTube 隔离登录与引擎关键升级
 
 1. **单主进程独立桌面壳**：`desktop.py` 在 Python 主线程运行 `webview.start(gui="edgechromium", private_mode=False, storage_path=user_data/.local_profile/webview2)`，与抖音隔离浏览器 `.local_profile/douyin` 物理分离；`window_state.py`（`SCHEMA_VERSION = 3`）提供 `1400×920` DIPs DPI 自适应居中窗口（含 `pywebview==6.1` DIP 预补偿），配合固定顶栏/页签栏与 `.workspace-scroll` 首屏零废滚动条桌面壳；`--headless-server` / `CF_HEADLESS_SERVER=1` 在导入任何桌面依赖前先行分流至 `server.py`。
 2. **空白占位页初始化屏障与端口级会话令牌**：先用纯空白 HTML 建窗，待 `CoreWebView2` 就绪后在 STA 线程解除默认 `NewWindowRequested` 并挂载唯一 `DesktopNavigationGuard`，随后签发单次 `<boot_ticket>`（TTL=30s）授权进入 `/_desktop_boot`。业务写请求强制校验 `Host` 端口与内存级 `X-YB-Session-Token`。
 3. **两阶段关窗与 `DRAIN_BLOCKED` 守卫**：`desktop_tray.py` 复用 WinForms STA `NotifyIcon`（文本截断 `<= 63` 字符）；`ActiveWorkRegistry.try_begin_shutdown_if_idle()` 原子判定并关闭 6 类在途作业入口；后台协调线程在 `20.0s` 预算内执行 `15.0s` 排空、`proc_manager.stop_all`、`uvicorn` 停机与 `wal_checkpoint(TRUNCATE)`，未收敛进入 `DRAIN_BLOCKED` 且严禁释锁。
 4. **原子数据层与全产物发布日志**：`state.db` 升级至 `PRAGMA user_version = 2`（`works` 41 列、`capture_jobs`、`capture_job_items`、`publish_journal`、`schema_migrations`），配合 Win32 挂起态 Job Object（`Win32SuspendedProcess`）进程树强杀与 4 步启动崩溃自愈。
 5. **四大远期扩展卡槽（`v1.2.0 / v1.3.0`）**：`AdapterRegistry` 插件注册表、两段式预选勾选状态与计数（`pending_selection` / `skipped_unselected`）、`DesktopBridge.pick_local_media_files` 本地文件白名单令牌，以及构建/净室 `SQLite FTS5` 编译可用性必检。
+6. **YouTube 原生隔离浏览器登录与链接防呆（`v1.1.1`）**：新增 `YouTubeBrowserAuthManager`（`app/corpus_factory/adapters/youtube/browser_auth.py`），以纯标准库直连回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、强制绕过系统代理），使用隔离目录 `user_data/.local_profile/youtube_browser` 并按 `MozillaCookieJar`/`YoutubeDLCookieJar` 双兼容规范原子落盘，同步后立即发送 `Browser.close` 自动收起登录窗；双平台解析器支持中文编码 `@频道名` 安全解码与 `TARGET_KIND_MISMATCH` 结构化防呆切页。
 
 ---
 
@@ -32,7 +33,7 @@ flowchart TB
     subgraph L2["层 2：私有数据层 ./user_data/ （.gitignore 硬隔离）"]
         CFG["config.yaml / creators.yaml"]
         DB["state.db (SQLite WAL)\n含永久 canonical_url 与水位线"]
-        PROF[".local_profile/\ndouyin 会话 / youtube_cookies.txt"]
+        PROF[".local_profile/\ndouyin / webview2 / youtube_browser & cookies"]
         ARCH["media_archive/\n无损原视频 .mp4 与高清原图"]
         CACHE["cache/models/\nHF / ModelScope / Torch 模型缓存"]
         TMP["tmp/checkpoints/\n断点续传中间批结果\n& suspended_task.json 挂起上下文"]
@@ -100,7 +101,7 @@ flowchart TB
 | `resolve_single(canonical_url, ...)` | 永久主页 URL | `WorkMetadata`（含最新可用流地址/图片列表/章节/字幕元信息） | 过期/受限/拦截显式抛错，支持事后补下重解析 |
 | `fetch_subtitles(work, ...)` | `WorkMetadata` | `list[SubtitleSegment]`（清洗时间轴重叠后） | 无可用字幕返回空列表，不伪造文本 |
 
-已注册实现：`douyin`（直连 IPv4 + 嵌套滚动 + 滑块挂起续跑）、`youtube`（`yt-dlp` + 独立代理 + 可选 cookies + 字幕直通 + `>30m` 分段锚点）；标准扩展槽：`xiaohongshu`、`tiktok`。
+已注册实现：`douyin`（直连 IPv4 + 嵌套滚动 + 滑块挂起续跑）、`youtube`（`yt-dlp` + 独立代理 + 原生隔离浏览器一键登录/可选 `cookies.txt` + 字幕直通 + `>30m` 分段锚点）；标准扩展槽：`xiaohongshu`、`tiktok`。
 
 ### 2.2 `MediaProvider`（`./app/corpus_factory/media/base.py`）
 统一媒体探针、音轨剥离、多语种 VAD 转写、抗干扰九宫格稳态抽帧、OCR 与 `2×2` Contact Sheet 拼图接口。

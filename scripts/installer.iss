@@ -3,7 +3,7 @@
 ; Zero Unicode Emoji, zero hardcoded host drive paths.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\_build_tmp\installer_stage"
@@ -294,6 +294,12 @@ begin
     Result := True;
     Exit;
   end;
+  if IsLockFileHeld(Base + '\user_data\.local_profile\youtube_browser\lockfile') then
+  begin
+    Log('Active lock detected: youtube_browser\lockfile');
+    Result := True;
+    Exit;
+  end;
 
   if IsBinaryInUse(Base + '\YB-Distill.exe') then
   begin
@@ -412,6 +418,11 @@ begin
     Exit;
   end;
   if HasLockedFileInDir(Base + '\user_data\.local_profile\webview2', '*', 4) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if HasLockedFileInDir(Base + '\user_data\.local_profile\youtube_browser', '*', 4) then
   begin
     Result := True;
     Exit;

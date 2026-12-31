@@ -30,7 +30,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $InitContent = Get-Content -LiteralPath (Join-Path $RepoRoot "app\corpus_factory\__init__.py") -Raw -Encoding UTF8
 $mVer = [regex]::Match($InitContent, '__version__\s*=\s*"([^"]+)"')
-$AuthVersion = if ($mVer.Success) { $mVer.Groups[1].Value } else { "1.1.0" }
+$AuthVersion = if ($mVer.Success) { $mVer.Groups[1].Value } else { "1.1.1" }
 if ([string]::IsNullOrWhiteSpace($ZipPath)) {
     $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v$AuthVersion-win64-portable.zip"
 }

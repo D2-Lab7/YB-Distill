@@ -4,7 +4,7 @@
   <p><strong>简体中文 | <a href="./README_EN.md">English</a></strong></p>
   <p><strong>把冗长的抖音、YouTube 视频和博主主页，榨成干爽好读、能直接喂给 AI Agent 的 Markdown 知识包</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.0-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.1-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-本地运行%20·%20零遥测-177A48?style=flat-square" />
@@ -77,8 +77,8 @@
 ## 4 步快速上手
 
 ### 第 1 步：启动与双平台连接
-- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.0-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
-- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.0-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
+- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.1-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
+- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.1-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
 - **源码本地热测**：直接双击仓库根目录的 `本地热测启动.bat`，默认直接拉起独立桌面窗口（同目录已有实例在线时自动唤醒置顶）；支持 `--restart` 空闲态平滑重启加载新代码，以及 `--headless-server` 供命令行无头调试（完整保留 `user_data/` 登录态和测试数据）。
 - 顶栏右侧内置两个状态胶囊，点开即可管理：
   - **抖音胶囊**（`已登录` / `免登模式`）：单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时，点「打开隔离浏览器扫码登录」并刷新状态。
@@ -86,7 +86,7 @@
 
 ### 第 2 步：采集素材与日常整理
 - **单条视频 / 图文精拆**：粘贴抖音或 YouTube 链接自动识别平台。教程录屏勾上「截取关键画面配在文字旁」；拆解重点保留 4 个高频选项，「补充备注」默认单行，切到「自定义拆解要求」才展开。
-- **博主主页批量采集与容错战报（v1.1.0 升级）**：采用异步两层任务引擎，支持发现/消费双阶段实时进度条、**暂停 / 继续 / 终止 / 归档**、暂停长批次后切去单条精拆插队再无缝续跑。提供 **5 项 KPI 批次战报摘要卡**（总发现 / 新增成功 / 已有跳过 / 永久受限跳过 / 可重试失败），可展开逐条查看会员专享、年龄受限、未开播首映、进程超时等人话原因；支持状态筛选胶囊、单条重试与专题级 **「一键补抓失败项」**（含可选复查首映）。
+- **博主主页批量采集与容错战报**：采用异步两层任务引擎，支持发现/消费双阶段实时进度条、**暂停 / 继续 / 终止 / 归档**、暂停长批次后切去单条精拆插队再无缝续跑。提供 **5 项 KPI 批次战报摘要卡**（总发现 / 新增成功 / 已有跳过 / 永久受限跳过 / 可重试失败），可展开逐条查看会员专享、年龄受限、未开播首映、进程超时等人话原因；支持状态筛选胶囊、单条重试与专题级 **「一键补抓失败项」**（含可选复查首映）。
 - **明确交付形态标签**：入库记录直接标注 `字幕直通 · 免下原片`、`图文与关键帧 · 免下原片`、`语音转写 · 免下原片` 或 `已存本地原片`，杜绝只出文字图片误以为失败。
 - **跨专题移动与干净删除**：在「最近采集记录」和「知识库」中都支持把条目原子化移动到其他专题（同步迁移文稿、关键帧、精拆笔记与数据库归属），或删除条目（可选是否一并清理本地 `media_archive` 原视频）。
 
@@ -125,7 +125,7 @@ YB-Distill/
 ├── app/                             # 程序文件（升级时替换这里）
 └── user_data/                       # 你的全部数据（升级时务必保留）
     ├── config.yaml / state.db       # 配置、专题元数据与采集记录
-    ├── .local_profile/              # 抖音浏览器登录态与 YouTube cookies.txt
+    ├── .local_profile/              # 抖音与 YouTube 隔离浏览器配置及登录通行证
     ├── media_archive/               # 保存的原视频 / 原图
     └── Corpus_Library/              # 蒸馏后的 Markdown 笔记与关键帧
 ```

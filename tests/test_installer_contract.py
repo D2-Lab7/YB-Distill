@@ -68,6 +68,7 @@ def test_installer_iss_required_directives_and_safety_hooks() -> None:
         "MB_DEFBUTTON1",
         ".data_dir.lock",
         ".webview2_profile.lock",
+        "youtube_browser",
         "WAIT_HANDLE_MAX_MS = 5000",
         "WAIT_HANDLE_STEP_MS = 250",
         "ShouldCreateStartMenuIcons",

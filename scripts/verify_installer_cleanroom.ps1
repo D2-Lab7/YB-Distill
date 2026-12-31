@@ -15,6 +15,7 @@
 [CmdletBinding()]
 param(
     [string]$SetupPath = "",
+    [string]$LegacySetupPath = "",
     [string]$ReportDir = ""
 )
 
@@ -47,12 +48,19 @@ if ($ActualSha -ne $ExpectedSha) {
 }
 $SetupSize = (Get-Item -LiteralPath $SetupPath).Length
 
+if ([string]::IsNullOrWhiteSpace($LegacySetupPath) -and $Version -ne "1.1.0") {
+    $DefaultLegacySetup = Join-Path $DistDir "YB-Distill-v1.1.0-win64-setup.exe"
+    if (Test-Path -LiteralPath $DefaultLegacySetup -PathType Leaf) {
+        $LegacySetupPath = $DefaultLegacySetup
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($ReportDir)) {
     $ReportDir = Join-Path $RepoRoot "user_data\logs\cleanroom_reports"
 }
 New-Item -ItemType Directory -Path $ReportDir -Force | Out-Null
 
-$CleanroomBase = Join-Path $DistDir "_cleanroom_tmp"
+$CleanroomBase = Join-Path $DistDir "_build_tmp"
 New-Item -ItemType Directory -Path $CleanroomBase -Force | Out-Null
 $OrigTemp = $env:TEMP
 $OrigTmp = $env:TMP
@@ -88,7 +96,7 @@ function Snapshot-Shortcuts {
 $ShortcutBefore = Snapshot-Shortcuts
 $StepResults = New-Object System.Collections.Generic.List[string]
 
-function Invoke-InstallerSilent([string]$TargetDir, [string]$LogFile) {
+function Invoke-SpecificInstallerSilent([string]$InstallerExe, [string]$TargetDir, [string]$LogFile) {
     $argList = @(
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
@@ -98,8 +106,12 @@ function Invoke-InstallerSilent([string]$TargetDir, [string]$LogFile) {
         "/DIR=`"$TargetDir`"",
         "/LOG=`"$LogFile`""
     )
-    $p = Start-Process -FilePath $SetupPath -ArgumentList $argList -Wait -PassThru
+    $p = Start-Process -FilePath $InstallerExe -ArgumentList $argList -Wait -PassThru
     return $p.ExitCode
+}
+
+function Invoke-InstallerSilent([string]$TargetDir, [string]$LogFile) {
+    return (Invoke-SpecificInstallerSilent -InstallerExe $SetupPath -TargetDir $TargetDir -LogFile $LogFile)
 }
 
 function Invoke-UninstallerSilent([string]$UninsExe, [string]$ExtraFlag, [string]$LogFile) {
@@ -418,14 +430,108 @@ sys.exit(0 if ok else 1)
     $StepResults.Add("Step 5 (Reinstall Resume + Junction Guard + Uninstall Branch B /WIPEUSERDATA=1): PASS (ExitCode=0, install dir & registry removed, external sentinel intact)")
     Write-Host "  PASS: Step 5 重装接续、重解析点防误删与卸载分支 B（彻底清除 user_data）通过"
 
+    # ---- Step 6: 真 v1.1.0 -> v$Version 跨版覆盖安装升级 + youtube_browser 保护 ----
+    $CrossDir = Join-Path $OwnedDir "YB Distill 跨版升级目录"
+    if (-not [string]::IsNullOrWhiteSpace($LegacySetupPath) -and (Test-Path -LiteralPath $LegacySetupPath -PathType Leaf)) {
+        $CrossExe = Join-Path $CrossDir "YB-Distill.exe"
+        $CrossUnins = Join-Path $CrossDir "unins000.exe"
+        $CrossAppDir = Join-Path $CrossDir "app"
+        $CrossPy = Join-Path $CrossAppDir "python\python.exe"
+        $CrossUd = Join-Path $CrossDir "user_data"
+        $CrossInst = Join-Path $CrossUd "tmp\server_instance.json"
+        $CrossWake = Join-Path $CrossUd "tmp\instance_wake.key"
+        $CrossDb = Join-Path $CrossUd "state.db"
+
+        $log6a = Join-Path $LogDir "step6a_install_v110.log"
+        $code6a = Invoke-SpecificInstallerSilent -InstallerExe $LegacySetupPath -TargetDir $CrossDir -LogFile $log6a
+        if ($code6a -ne 0) {
+            throw "Step 6a 静默安装旧版 v1.1.0 失败（ExitCode=$code6a），详见日志：$log6a"
+        }
+        $reg6a = Get-ItemProperty -LiteralPath $RegPath
+        if ([string]$reg6a.DisplayVersion -ne "1.1.0") {
+            throw "Step 6a 旧版注册表 DisplayVersion 异常：expected=1.1.0 actual=$($reg6a.DisplayVersion)"
+        }
+        $null = Start-DesktopAndWait -ExePath $CrossExe -WorkDir $CrossDir -InstanceFile $CrossInst -WakeFile $CrossWake
+        Stop-DesktopGracefully -InstanceFile $CrossInst -WakeFile $CrossWake
+        if (@(Get-OwnedProcesses).Count -gt 0) {
+            throw "Step 6a 旧版退出后仍有测试进程残留。"
+        }
+
+        $CrossNote = Join-Path $CrossUd "Corpus_Library\gate5_cross_note.md"
+        New-Item -ItemType Directory -Path (Split-Path $CrossNote) -Force | Out-Null
+        [System.IO.File]::WriteAllText($CrossNote, "# Cross Upgrade v1.1.0 -> v$Version`n`nPreserve note intact.`n", (New-Object System.Text.UTF8Encoding($false)))
+        $CrossNoteSha = (Get-FileHash -LiteralPath $CrossNote -Algorithm SHA256).Hash.ToLowerInvariant()
+
+        $CrossYtDir = Join-Path $CrossUd ".local_profile\youtube_browser"
+        New-Item -ItemType Directory -Path $CrossYtDir -Force | Out-Null
+        $CrossYtMarker = Join-Path $CrossYtDir "profile_marker.txt"
+        [System.IO.File]::WriteAllText($CrossYtMarker, "yt-isolated-profile-sentinel", (New-Object System.Text.UTF8Encoding($false)))
+        $CrossYtSha = (Get-FileHash -LiteralPath $CrossYtMarker -Algorithm SHA256).Hash.ToLowerInvariant()
+        Test-DbIntegrity -PyExe $CrossPy -DbPath $CrossDb
+
+        $log6b = Join-Path $LogDir "step6b_upgrade_to_target.log"
+        $code6b = Invoke-SpecificInstallerSilent -InstallerExe $SetupPath -TargetDir $CrossDir -LogFile $log6b
+        if ($code6b -ne 0) {
+            throw "Step 6b 覆盖安装升级至 v$Version 失败（ExitCode=$code6b），详见日志：$log6b"
+        }
+        $reg6b = Get-ItemProperty -LiteralPath $RegPath
+        if ([string]$reg6b.DisplayVersion -ne $Version) {
+            throw "Step 6b 升级后注册表 DisplayVersion 异常：expected=$Version actual=$($reg6b.DisplayVersion)"
+        }
+        if ((Get-FileHash -LiteralPath $CrossNote -Algorithm SHA256).Hash.ToLowerInvariant() -ne $CrossNoteSha) {
+            throw "Step 6b 跨版升级后测试笔记 SHA-256 发生变化！"
+        }
+        if ((Get-FileHash -LiteralPath $CrossYtMarker -Algorithm SHA256).Hash.ToLowerInvariant() -ne $CrossYtSha) {
+            throw "Step 6b 跨版升级后 youtube_browser 标记文件 SHA-256 发生变化！"
+        }
+        Test-DbIntegrity -PyExe $CrossPy -DbPath $CrossDb
+
+        $null = Start-DesktopAndWait -ExePath $CrossExe -WorkDir $CrossDir -InstanceFile $CrossInst -WakeFile $CrossWake
+        Stop-DesktopGracefully -InstanceFile $CrossInst -WakeFile $CrossWake
+        if (@(Get-OwnedProcesses).Count -gt 0) {
+            throw "Step 6b 新版退出后仍有测试进程残留。"
+        }
+
+        $CrossYtJunction = Join-Path $CrossYtDir "ext_junction_yt"
+        $mkYtOut = (& cmd.exe /c mklink /J "`"$CrossYtJunction`"" "`"$SentinelDir`"" 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Step 6c 创建 youtube_browser 目录联接失败：$mkYtOut"
+        }
+        $log6c = Join-Path $LogDir "step6c_uninstall_wipe.log"
+        $code6c = Invoke-UninstallerSilent -UninsExe $CrossUnins -ExtraFlag "/WIPEUSERDATA=1" -LogFile $log6c
+        if ($code6c -ne 0) {
+            throw "Step 6c 跨版升级后 /WIPEUSERDATA=1 卸载失败（ExitCode=$code6c），详见日志：$log6c"
+        }
+        if (Test-Path -LiteralPath $CrossDir) {
+            $leftoversCross = @(Get-ChildItem -LiteralPath $CrossDir -Recurse -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+            throw "Step 6c 卸载后跨版目录未彻底清除（残留：$($leftoversCross -join ', ')）！"
+        }
+        if (Test-Path -LiteralPath $RegPath) {
+            throw "Step 6c 卸载后 HKCU 卸载注册表项仍存在！"
+        }
+        if (-not (Test-Path -LiteralPath $SentinelFile -PathType Leaf) -or (Get-FileHash -LiteralPath $SentinelFile -Algorithm SHA256).Hash.ToLowerInvariant() -ne $SentinelShaBefore) {
+            throw "Step 6c 安全失败：卸载器跨 youtube_browser 目录联接误删或改动了外部哨兵！"
+        }
+        if (@(Get-OwnedProcesses).Count -gt 0) {
+            throw "Step 6c 完成后检测到残留测试进程！"
+        }
+        Assert-NoShortcutResidue
+        $StepResults.Add("Step 6 (Cross-version Upgrade v1.1.0 -> v$Version + youtube_browser Junction Guard + Wipe Uninstall): PASS (ExitCode=0, DisplayVersion 1.1.0->$Version, note/marker/state.db/sentinel intact, registry clean)")
+        Write-Host "  PASS: Step 6 真跨版升级（v1.1.0 -> v$Version）与 youtube_browser 重解析点防误删通过"
+    }
+
     $OverallPass = $true
 } finally {
     Stop-OwnedProcessesForce
     if (Test-Path -LiteralPath $OwnedDir) {
         # Remove any junction point safely before cleaning the test sandbox.
-        $jCand = Join-Path $InstallDir "user_data\ext_junction_test"
-        if (Test-Path -LiteralPath $jCand) {
-            try { [System.IO.Directory]::Delete($jCand, $false) } catch { }
+        foreach ($jCand in @(
+            (Join-Path $InstallDir "user_data\ext_junction_test"),
+            (Join-Path $OwnedDir "YB Distill 跨版升级目录\user_data\.local_profile\youtube_browser\ext_junction_yt")
+        )) {
+            if (Test-Path -LiteralPath $jCand) {
+                try { [System.IO.Directory]::Delete($jCand, $false) } catch { }
+            }
         }
         Remove-Item -LiteralPath $OwnedDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -440,7 +546,8 @@ sys.exit(0 if ok else 1)
 }
 
 $TimestampUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-$ReportPath = Join-Path $ReportDir "gate5_v110_installer_cleanroom_report.md"
+$VerSlug = $Version -replace '\.', ''
+$ReportPath = Join-Path $ReportDir "gate5_v${VerSlug}_installer_cleanroom_report.md"
 $StatusText = if ($OverallPass) { "ALL_PASS" } else { "FAILED" }
 $ReportLines = @(
     "# Gate 5 · YB-Distill v$Version 标准安装包（setup.exe）全生命周期净室验收报告",

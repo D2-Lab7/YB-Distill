@@ -4,7 +4,7 @@
 
 ## [1.1.1] - 2026-12-31
 
-### YouTube 原生隔离浏览器弹窗登录、链接防呆与体验闭环（本地热测验收版）
+### YouTube 原生隔离浏览器弹窗登录、链接防呆与体验闭环
 - **YouTube 原生隔离浏览器弹窗登录（`YouTubeBrowserAuthManager`）**：纯标准库直连本机回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、零 `Runtime.enable` / `Page.enable`、强制绕过系统代理并校验回环端口，零新增第三方 pip 依赖，`scripts/portable_build_lock.json` 保持 56 包不变）。支持一键拉起原生 `msedge.exe`（回退 `chrome.exe`）隔离目录 `user_data/.local_profile/youtube_browser` 并同步继承 `youtube_proxy`；点击同步后单次 `Storage.getCookies` 提取并按 `MozillaCookieJar` / `YoutubeDLCookieJar` 双兼容规范（会话 Cookie 过期列写空串 `""`）原子落盘，随后自动发送 `Browser.close` 并确认进程退出以防后台轮换 Cookie 失效。
 - **全链路安全与状态一致性加固**：`security.py` 增补回环 WebSocket / 调试端口及 YouTube 登录态 Cookie 脱敏规则；`StateDB.readonly_connection()` 采用 `?mode=ro` + `PRAGMA query_only=ON` 供只读状态查询；`save_verified_cookies()` 强化备份失败阻断、`_cas()` 返回值校验与回滚 Fail-Loud；`clear_auth()` / `_wipe_profile_dir()` 与 `sync()` 通过操作锁和 `_session_gen` 串行隔离，避免并发误报与目录残留；`close()` 接入桌面两阶段关窗、`server.py` 停机与一键清除凭证。
 - **中文频道 URL 解码与 `TARGET_KIND_MISMATCH` 智能切页**：双平台 URL 解析器对百分号编码路径安全解码并保持规范 URL 幂等（保留可读中文 `creator_slug`）；单条/主页接口对严格 `job_kind`/`target_kind` 参数独立校验，在链接合法但模式贴反时返回结构化 `TARGET_KIND_MISMATCH` 与推荐目标模式，前端提供一键切页带入并清除错误。
@@ -14,7 +14,7 @@
   - 移除参数校验失败与 `4xx` 请求残留的假进度条，运行中无精确总量阶段改用确定性不定进度条（`.progress-fill.indeterminate`）；
   - 未完成条目（`status !== 'completed'`）交付形态统一显示 `—`（不再误显示为 `仅文稿（历史记录）`），并在记录表中按状态隐藏无效的 `补下原片 / 重提画面 / 移动` 操作按钮，同步补齐输入框下方、欢迎弹窗与使用手册中的双平台免登直采预期说明。
 - **审计闭环说明**：经 3 轮 Codex 独立只读审计（R1 → R2 → R3，已达 2+1 轮硬上限），R3 检出 `0 P0 / 0 P1 / 1 P2 / 0 P3`（`_wipe_profile_dir()` 捕获 `FileNotFoundError` 时需复查根目录是否仍存在），已补齐 3 行修复及确定性回归测试 `test_r3_p2_01_wipe_profile_fnf_child_keeps_retrying_and_returns_409`。
-- **发布范围说明**：本条目对应本地分支 `feat/v1.1.1` 热测验收态，待真机登录验收后再行封包与发布，暂未生成 `v1.1.1` 安装包或便携包。
+- **双形态正式包与安装器兼容**：产出 `YB-Distill-v1.1.1-win64-setup.exe`（标准向导安装版）与 `YB-Distill-v1.1.1-win64-portable.zip`（免安装绿色便携版）；`scripts/installer.iss` 运行态占用检测及 `/KEEPUSERDATA=1` / `/WIPEUSERDATA=1` 卸载逻辑已完整兼容 `user_data/.local_profile/youtube_browser` 目录与 `FILE_ATTRIBUTE_REPARSE_POINT` 重解析点防越界保护。
 
 ## [1.1.0] - 2026-12-31
 
