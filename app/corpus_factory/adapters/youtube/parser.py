@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from corpus_factory.adapters.base import ParsedTarget
 from corpus_factory.models import ChapterMarker, SubtitleSegment, format_hms
@@ -21,6 +21,19 @@ def _to_seconds(hrs: str | None, mins: str, secs: str, ms: str) -> float:
     return h * 3600 + int(mins) * 60 + int(secs) + int(ms) / 1000.0
 
 
+def _encode_url_path_segment(decoded_seg: str) -> str:
+    """Keep readable Unicode (e.g. CJK) while re-encoding ASCII delimiters like #, ?, %, space."""
+    out: list[str] = []
+    for ch in decoded_seg:
+        if ord(ch) > 127:
+            out.append(ch)
+        elif ch.isascii() and (ch.isalnum() or ch in "@._~-"):
+            out.append(ch)
+        else:
+            out.append(quote(ch, safe=""))
+    return "".join(out)
+
+
 def extract_youtube_video_id(url: str) -> str:
     raw = (url or "").strip()
     if not raw:
@@ -29,8 +42,12 @@ def extract_youtube_video_id(url: str) -> str:
         raw = "https://" + raw
     parsed = urlparse(raw)
     host = parsed.netloc.lower()
+    try:
+        safe_path = _safe_unquote_path(parsed.path)
+    except ValueError:
+        return ""
     if host.endswith("youtu.be"):
-        cand = parsed.path.strip("/").split("/", 1)[0]
+        cand = safe_path.strip("/").split("/", 1)[0]
         return cand if _YT_ID_RE.match(cand) else ""
     if "youtube.com" not in host:
         return ""
@@ -39,12 +56,30 @@ def extract_youtube_video_id(url: str) -> str:
         cand = qs["v"][0].strip()
         if _YT_ID_RE.match(cand):
             return cand
+    low_path = safe_path.lower()
     for prefix in ("/shorts/", "/embed/", "/live/"):
-        if prefix in parsed.path:
-            cand = parsed.path.split(prefix, 1)[1].split("/", 1)[0].strip()
+        if prefix in low_path:
+            idx = low_path.index(prefix) + len(prefix)
+            cand = safe_path[idx:].split("/", 1)[0].strip()
             if _YT_ID_RE.match(cand):
                 return cand
     return ""
+
+
+def _safe_unquote_path(path: str) -> str:
+    """Safely percent-decode each URL path segment while blocking traversal and control chars."""
+    raw_path = path or ""
+    if not raw_path:
+        return ""
+    segments: list[str] = []
+    for seg in raw_path.split("/"):
+        decoded = unquote(seg)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+            raise ValueError("链接包含非法控制字符。")
+        if "/" in decoded or "\\" in decoded or decoded in (".", "..") or ".." in decoded:
+            raise ValueError("链接包含非法路径编码。")
+        segments.append(decoded)
+    return "/".join(segments)
 
 
 def normalize_youtube_channel_feed_url(url: str) -> str:
@@ -64,9 +99,10 @@ def parse_youtube_target(raw_input: str) -> ParsedTarget:
     if "youtube.com" not in host and "youtu.be" not in host:
         raise ValueError(f"不是有效的 YouTube 链接：{raw_input}")
 
+    safe_path = _safe_unquote_path(parsed.path)
     vid = extract_youtube_video_id(url)
     if vid:
-        is_shorts = "/shorts/" in parsed.path.lower()
+        is_shorts = "/shorts/" in safe_path.lower()
         canonical = (
             f"https://www.youtube.com/shorts/{vid}"
             if is_shorts
@@ -82,7 +118,7 @@ def parse_youtube_target(raw_input: str) -> ParsedTarget:
         )
 
     qs = parse_qs(parsed.query)
-    if "/playlist" in parsed.path.lower() and qs.get("list"):
+    if "/playlist" in safe_path.lower() and qs.get("list"):
         list_id = qs["list"][0].strip()
         return ParsedTarget(
             platform="youtube",
@@ -92,11 +128,12 @@ def parse_youtube_target(raw_input: str) -> ParsedTarget:
             raw_url=url,
         )
 
-    channel = re.fullmatch(r"/(@[^/]+|(?:channel|c|user)/[^/]+)(?:/.*)?", parsed.path)
+    channel = re.fullmatch(r"/(@[^/]+|(?:channel|c|user)/[^/]+)(?:/.*)?", safe_path)
     if channel:
         base = channel[1]
+        encoded_base = "/".join(_encode_url_path_segment(seg) for seg in base.split("/"))
         return ParsedTarget("youtube", "creator", base.split("/")[-1],
-                            f"https://www.youtube.com/{base}/videos", url)
+                            f"https://www.youtube.com/{encoded_base}/videos", url)
 
     raise ValueError(f"未能识别的 YouTube URL 格式：{raw_input}")
 

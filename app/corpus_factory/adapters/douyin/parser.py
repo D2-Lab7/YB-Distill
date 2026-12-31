@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from corpus_factory.adapters.base import ParsedTarget
 from corpus_factory.models import WorkMetadata
@@ -17,18 +17,50 @@ _DOUYIN_URL_RE = re.compile(
 _ITEM_ID_RE = re.compile(r"/(?:video|note|slides|share/video|share/note)/(\d{8,24})", re.IGNORECASE)
 
 
+def _encode_url_path_segment(decoded_seg: str) -> str:
+    out: list[str] = []
+    for ch in decoded_seg:
+        if ord(ch) > 127:
+            out.append(ch)
+        elif ch.isascii() and (ch.isalnum() or ch in "@._~-"):
+            out.append(ch)
+        else:
+            out.append(quote(ch, safe=""))
+    return "".join(out)
+
+
 def extract_douyin_item_id(url: str) -> str:
     if not url:
         return ""
-    m = _ITEM_ID_RE.search(url)
+    parsed = urlparse(url)
+    try:
+        safe_path = _safe_unquote_path(parsed.path)
+    except ValueError:
+        return ""
+    m = _ITEM_ID_RE.search(safe_path)
     if m:
         return m.group(1)
-    qs = parse_qs(urlparse(url).query)
+    qs = parse_qs(parsed.query)
     for key in ("modal_id", "aweme_id", "item_ids"):
         vals = qs.get(key)
         if vals and str(vals[0]).strip().isdigit() and len(str(vals[0]).strip()) >= 8:
             return str(vals[0]).strip()
     return ""
+
+
+def _safe_unquote_path(path: str) -> str:
+    raw_path = path or ""
+    if not raw_path:
+        return ""
+    segments: list[str] = []
+    for seg in raw_path.split("/"):
+        decoded = unquote(seg)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+            raise ValueError("链接包含非法控制字符。")
+        if "/" in decoded or "\\" in decoded or decoded in (".", "..") or ".." in decoded:
+            raise ValueError("链接包含非法路径编码。")
+        segments.append(decoded)
+    return "/".join(segments)
 
 
 def parse_douyin_targets(raw_text: str) -> list[ParsedTarget]:
@@ -44,7 +76,8 @@ def parse_douyin_targets(raw_text: str) -> list[ParsedTarget]:
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
         parsed = urlparse(url)
-        if parsed.netloc.lower() == "v.douyin.com" and not parsed.path.endswith("/"):
+        safe_path = _safe_unquote_path(parsed.path)
+        if parsed.netloc.lower() == "v.douyin.com" and not safe_path.endswith("/"):
             url = url + "/"
 
         item_id = extract_douyin_item_id(url)
@@ -54,9 +87,10 @@ def parse_douyin_targets(raw_text: str) -> list[ParsedTarget]:
             kind = "single"
             w_hint = "image" if is_note else "video"
             dedup = f"id:{item_id}"
-        elif "/user/" in parsed.path:
-            sec_uid = parsed.path.split("/user/", 1)[1].split("/", 1)[0].strip()
-            canonical = f"https://www.douyin.com/user/{sec_uid}" if sec_uid else url
+        elif "/user/" in safe_path:
+            sec_uid = safe_path.split("/user/", 1)[1].split("/", 1)[0].strip()
+            encoded_sec = _encode_url_path_segment(sec_uid)
+            canonical = f"https://www.douyin.com/user/{encoded_sec}" if sec_uid else url
             kind = "creator"
             w_hint = "video"
             dedup = f"user:{sec_uid or url.lower()}"

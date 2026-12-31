@@ -1988,3 +1988,98 @@ textarea::-webkit-scrollbar-corner,
 .md-body pre::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+/* v1.1.1: inline auth expectation hint, mismatch quick-switch bar, and YouTube login modal */
+.capture-auth-hint {
+  margin-top: calc(-1 * var(--cf-space-2));
+  margin-bottom: var(--cf-space-2);
+  font-size: var(--cf-text-xs);
+  line-height: 1.35;
+  color: var(--cf-text-muted);
+}
+
+#capturePaneSingle .checks-row {
+  margin-bottom: var(--cf-space-2);
+}
+
+#capturePaneSingle .field {
+  margin-bottom: var(--cf-space-3);
+}
+
+.mismatch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cf-space-2);
+  padding: var(--cf-space-2) var(--cf-space-3);
+  margin-bottom: var(--cf-space-3);
+  border-radius: var(--cf-radius-sm);
+  border: 1px solid var(--cf-status-warn-border);
+  background: var(--cf-status-warn-bg);
+  color: var(--cf-status-warn);
+  font-size: var(--cf-text-xs);
+  font-weight: 600;
+}
+
+.yt-login-lead {
+  margin: 0 0 var(--cf-space-2);
+  font-size: var(--cf-text-xs);
+  line-height: 1.5;
+  color: var(--cf-text-secondary);
+}
+
+.yt-login-actions {
+  flex-wrap: wrap;
+  gap: var(--cf-space-2);
+}
+
+.yt-advanced-details {
+  margin-top: var(--cf-space-3);
+  border: 1px solid var(--cf-border-subtle);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-bg-subtle);
+}
+
+.yt-advanced-details > summary {
+  padding: var(--cf-space-2) var(--cf-space-3);
+  font-size: var(--cf-text-xs);
+  font-weight: 600;
+  color: var(--cf-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.yt-advanced-body {
+  padding: 0 var(--cf-space-3) var(--cf-space-3);
+}
+
+.btn-link-subtle {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--cf-accent-primary-ink);
+  padding-left: var(--cf-space-1);
+  padding-right: var(--cf-space-1);
+  text-decoration: underline;
+}
+
+.btn-link-subtle:hover {
+  color: var(--cf-accent-primary-hover);
+}
+
+#youtubeModal .modal-card {
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+/* Indeterminate progress state (no fabricated percentage before real denominator exists) */
+.progress-fill.indeterminate {
+  width: 34% !important;
+  animation: yb-progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes yb-progress-slide {
+  0% { transform: translateX(-100%); }
+  50% { transform: translateX(100%); }
+  100% { transform: translateX(220%); }
+}

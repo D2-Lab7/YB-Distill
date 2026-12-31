@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.1.0', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.1.1', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
@@ -337,7 +337,14 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert "免登直连" in page.inner_text("#youtubeCapsuleText")
             page.click("#btnYoutubeCapsule")
             page.wait_for_selector("#youtubeModal:not(.hidden)")
+            # v1.1.1: Recommended browser login section visible by default, cookies.txt collapsed
+            assert page.locator("#btnOpenYtBrowserLogin").is_visible()
+            assert page.locator("#btnSyncYtBrowserLogin").is_visible()
+            assert page.locator("#ytAdvancedDetails").evaluate("el => el.hasAttribute('open')") is False
             _assert_no_horiz_overflow("#youtubeModal .modal-card", "youtubeModal")
+            page.locator("#ytAdvancedDetails > summary").click()
+            page.wait_for_timeout(120)
+            assert page.locator("#ytAdvancedDetails").evaluate("el => el.hasAttribute('open')") is True
             cookie_file = tmp_path / "yt_test_cookies.txt"
             cookie_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tUI_TEST_COOKIE\n", encoding="utf-8")
             page.set_input_files("#ytCookiesFileInput", str(cookie_file))
@@ -347,6 +354,172 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.wait_for_timeout(300)
             assert "免登直连" in page.inner_text("#youtubeCapsuleText")
             page.click("#btnCloseYoutubeModal")
+
+            # v1.1.1: URL mismatch quick-switch (both directions) & zero fake progress bars
+            page.fill("#singleUrlInput", "https://www.youtube.com/@%E4%BA%9A%E9%87%8CYaRi")
+            page.click("#btnCaptureSingle")
+            page.wait_for_selector("#singleMismatchBar:not(.hidden)")
+            assert page.locator("#singleProgressBox").is_hidden()
+            page.click("#btnSwitchToCreatorPane")
+            page.wait_for_selector("#capturePaneCreator.active")
+            assert page.locator("#creatorUrlInput").input_value() == "https://www.youtube.com/@亚里YaRi/videos"
+
+            page.fill("#creatorUrlInput", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            page.click("#btnHarvestCreator")
+            page.wait_for_selector("#creatorMismatchBar:not(.hidden)")
+            assert page.locator("#creatorProgressBox").is_hidden()
+            page.click("#btnSwitchToSinglePane")
+            page.wait_for_selector("#capturePaneSingle.active")
+            assert page.locator("#singleUrlInput").input_value() == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            page.fill("#singleUrlInput", "")
+
+            # Server 4xx mismatch/error must never leave #singleProgressBox visible, and in-flight state uses indeterminate (zero fake 1/4 or 20%)
+            p_4xx = context.new_page()
+            p_4xx.goto(base_url, wait_until="networkidle")
+            if p_4xx.locator("#onboardingModal:not(.hidden)").is_visible():
+                p_4xx.click("#btnOnboardSkip")
+                p_4xx.wait_for_selector("#onboardingModal", state="hidden")
+            p_4xx.evaluate(
+                """() => {
+                    const orig = window.fetch.bind(window);
+                    window.fetch = (url, opts) => {
+                        if (String(url).includes('/api/singles/capture')) {
+                            return new Promise((resolve) => {
+                                window.__resolveFake400 = () => resolve(new Response(
+                                    JSON.stringify({ ok: false, code: 'INVALID_CAPTURE', error: 'bad input' }),
+                                    { status: 400, headers: { 'Content-Type': 'application/json' } }
+                                ));
+                            });
+                        }
+                        return orig(url, opts);
+                    };
+                }"""
+            )
+            p_4xx.fill("#singleUrlInput", "https://www.youtube.com/watch?v=bad4xx00001")
+            p_4xx.click("#btnCaptureSingle")
+            p_4xx.wait_for_selector("#singleProgressBox:not(.hidden)")
+            assert p_4xx.locator("#singleProgressFill.indeterminate").count() == 1
+            assert p_4xx.inner_text("#singleProgressStats").strip() == "..."
+            assert "20%" not in (p_4xx.locator("#singleProgressFill").get_attribute("style") or "")
+            p_4xx.evaluate("() => window.__resolveFake400()")
+            p_4xx.wait_for_timeout(250)
+            assert p_4xx.locator("#singleProgressBox").is_hidden()
+            p_4xx.close()
+
+            # v1.1.1 R1 P1-02: Modal opened for Job A MUST resume Job A even if UI switches to Job B before skip/sync
+            import json as _j
+
+            p_ctx = context.new_page()
+            resumed_paths: list[str] = []
+
+            def _make_ctx_job(jid, st, total=1):
+                return {
+                    "job_id": jid,
+                    "job_kind": "creator_harvest",
+                    "target_kind": "creator",
+                    "platform": "youtube",
+                    "domain": "coding_ai",
+                    "target_url": "https://www.youtube.com/@demo/videos",
+                    "status": st,
+                    "total_discovered": total,
+                    "succeeded_count": 0,
+                    "skipped_existing_count": 0,
+                    "skipped_permanent_count": 0,
+                    "failed_retryable_count": 0,
+                    "failed_fatal_count": 0,
+                    "cancelled_count": 0,
+                    "archived": 0,
+                }
+
+            def _mock_ctx_jobs(rt):
+                u = rt.request.url
+                if rt.request.method == "POST" and "/resume" in u:
+                    resumed_paths.append(u)
+                    rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_j.dumps({"ok": True, "job": _make_ctx_job("job_modal_A", "running", total=1)}),
+                    )
+                    return
+                if u.endswith("/api/jobs/job_modal_A"):
+                    rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_j.dumps({"ok": True, "job": _make_ctx_job("job_modal_A", "paused_auth", total=1), "items": []}),
+                    )
+                    return
+                if u.endswith("/api/jobs/job_modal_B"):
+                    rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_j.dumps({"ok": True, "job": _make_ctx_job("job_modal_B", "paused_auth", total=1), "items": []}),
+                    )
+                    return
+                if "status=interrupted" in u:
+                    rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_j.dumps({"ok": True, "jobs": [_make_ctx_job("job_modal_B", "paused_auth", total=1)]}),
+                    )
+                    return
+                rt.continue_()
+
+            eng_ctx = app.state.job_engine
+            j_modal_a = eng_ctx.create_job(
+                job_id="job_modal_A",
+                job_kind="creator_harvest",
+                target_kind="creator",
+                platform="youtube",
+                domain="coding_ai",
+                target_url="https://www.youtube.com/@demoA/videos",
+                creator_slug="demoA",
+                items=[],
+            )
+            with app.state.db.transaction() as con:
+                app.state.db.update_job_in_tx(con, "job_modal_A", j_modal_a["execution_gen"], status="paused_auth")
+
+            p_ctx.route("**/api/jobs**", _mock_ctx_jobs)
+            p_ctx.goto(base_url, wait_until="networkidle")
+            if p_ctx.locator("#onboardingModal:not(.hidden)").is_visible():
+                p_ctx.click("#btnOnboardSkip")
+                p_ctx.wait_for_selector("#onboardingModal", state="hidden")
+            p_ctx.click("#segCaptureCreator")
+            p_ctx.wait_for_selector("#btnJobVerifyAuth:not(.hidden)")
+            p_ctx.click("#btnJobVerifyAuth")
+            p_ctx.wait_for_selector("#youtubeModal:not(.hidden)")
+            # Trigger UI switch to Job B via recovery jump button while modal remains open for Job A
+            p_ctx.evaluate("() => { document.getElementById('btnRecoveryJump').click(); }")
+            p_ctx.wait_for_timeout(200)
+            p_ctx.click("#btnYtSkipLoginRetry")
+            p_ctx.wait_for_timeout(300)
+            assert resumed_paths and all("job_modal_A" in rp for rp in resumed_paths), f"Wrong resume target: {resumed_paths}"
+
+            # v1.1.1 R2 P1-01: Unlinked waiting_verification item MUST NOT bind or resume unrelated activeJob B
+            with app.state.db.transaction() as con:
+                w_unlinked = WorkMetadata(
+                    platform="youtube",
+                    item_id="v111_unlink_1",
+                    domain="coding_ai",
+                    creator_slug="_singles",
+                    work_type="video",
+                    canonical_url="https://www.youtube.com/watch?v=v111unlk001",
+                    title="Unlinked Auth Video",
+                )
+                app.state.db.upsert_work_in_tx(
+                    con, w_unlinked, status="waiting_verification", error_class="AUTH_OR_VERIFICATION_REQUIRED", error_code="YT_BOT_OR_LOGIN", last_job_id=""
+                )
+            p_ctx.click("#btnRefreshItems")
+            p_ctx.wait_for_timeout(200)
+            unlink_row = p_ctx.locator("#itemsTableBody tr", has_text="Unlinked Auth Video")
+            unlink_row.locator('button[data-verify-platform="youtube"]').click()
+            p_ctx.wait_for_selector("#youtubeModal:not(.hidden)")
+            assert "继续采集" not in p_ctx.inner_text("#btnSyncYtBrowserLogin")
+            assert p_ctx.locator("#btnYtSkipLoginRetry").is_hidden()
+            p_ctx.click("#btnCloseYoutubeModal")
+            p_ctx.close()
+            with app.state.db.transaction() as con:
+                con.execute("DELETE FROM capture_jobs WHERE job_id='job_modal_A'")
+                con.execute("DELETE FROM works WHERE item_id='v111_unlink_1'")
 
             # 2b2. Language toggle persists across reload
             page.click("#btnLangToggle")
@@ -458,8 +631,10 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.wait_for_timeout(500)
 
             page.click("#btnResumeTask")
-            page.wait_for_timeout(300)
-            assert "已重置急停状态" in page.inner_text("#captureStatusText")
+            page.wait_for_function(
+                "() => document.getElementById('captureStatusText').textContent.includes('已重置急停状态')",
+                timeout=5000,
+            )
 
             # Suspended banner: YouTube opens YouTube modal (zero Douyin verify requests) + discard persists across reload
             yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -686,7 +861,61 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             detail_txt = page.inner_text("#batchItemsTableBody")
             assert "会员专享" in detail_txt and "超时" in detail_txt
             assert "字幕直通" in detail_txt
+            assert "仅文稿（历史记录）" not in detail_txt
             _assert_no_horiz_overflow("#batchReportCard", "batchReportCard")
+
+            # v1.1.1: Unfinished items in recent records show '—' delivery and hide redownload/reextract/move
+            with app.state.db.transaction() as con:
+                w_auth = WorkMetadata(
+                    platform="youtube",
+                    item_id="v111_auth_1",
+                    domain="coding_ai",
+                    creator_slug="demo_v110",
+                    work_type="video",
+                    canonical_url="https://www.youtube.com/watch?v=v111auth001",
+                    title="Waiting Auth Video",
+                )
+                app.state.db.upsert_work_in_tx(
+                    con, w_auth, status="waiting_verification", error_class="AUTH_OR_VERIFICATION_REQUIRED", error_code="YT_BOT_OR_LOGIN"
+                )
+            page.click("#btnRefreshItems")
+            page.wait_for_timeout(200)
+            auth_row = page.locator("#itemsTableBody tr", has_text="Waiting Auth Video")
+            assert auth_row.count() == 1
+            assert "仅文稿（历史记录）" not in auth_row.inner_text()
+            assert "—" in auth_row.locator("td").nth(4).inner_text()
+            assert auth_row.locator('button[data-verify-platform="youtube"]').is_visible()
+            assert auth_row.locator("button[data-redownload]").count() == 0
+            assert auth_row.locator("button[data-reextract]").count() == 0
+            assert auth_row.locator("button[data-move-uid]").count() == 0
+            fail_row = page.locator("#itemsTableBody tr", has_text="Timeout Video")
+            assert "—" in fail_row.locator("td").nth(4).inner_text()
+            assert fail_row.locator("button[data-retry-uid]").is_visible()
+            assert fail_row.locator("button[data-redownload]").count() == 0
+            assert fail_row.locator("button[data-reextract]").count() == 0
+            assert fail_row.locator("button[data-move-uid]").count() == 0
+
+            # v1.1.1: paused_auth batch shows direct YouTube login button & upgrades sync button label
+            with app.state.db.transaction() as con:
+                app.state.db.update_job_in_tx(
+                    con, j_ui["job_id"], j_ui["execution_gen"], status="paused_auth"
+                )
+            page.reload(wait_until="networkidle")
+            page.click("#segCaptureCreator")
+            page.wait_for_selector("#btnJobVerifyAuth:not(.hidden)")
+            assert "YouTube" in page.inner_text("#btnJobVerifyAuth")
+            page.click("#btnJobVerifyAuth")
+            page.wait_for_selector("#youtubeModal:not(.hidden)")
+            assert "继续采集" in page.inner_text("#btnSyncYtBrowserLogin")
+            page.click("#btnCloseYoutubeModal")
+            # Restore job status for subsequent assertions
+            with app.state.db.transaction() as con:
+                app.state.db.update_job_in_tx(
+                    con, j_ui["job_id"], j_ui["execution_gen"], status="completed_with_issues"
+                )
+            page.reload(wait_until="networkidle")
+            page.click("#segCaptureCreator")
+            page.wait_for_selector("#batchReportCard:not(.hidden)")
 
             # Filter pills on recent items table
             page.click("#pillFilterRetryable")
@@ -1103,6 +1332,7 @@ def test_ui_playwright_desktop_shell_zero_scrollbars(tmp_path: Path) -> None:
             page.wait_for_timeout(150)
 
             for vp in (
+                {"width": 1400, "height": 920},
                 {"width": 1400, "height": 880},
                 {"width": 1280, "height": 780},
                 {"width": 1920, "height": 1000},

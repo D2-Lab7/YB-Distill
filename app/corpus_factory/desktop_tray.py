@@ -90,6 +90,7 @@ def format_drain_blocked_summary(
         "active_ops": "在途任务未结束",
         "lingering_processes": "子进程树未退出",
         "douyin_verify_browser": "抖音验证浏览器线程未退出",
+        "youtube_auth_browser": "YouTube 隔离登录浏览器未退出",
         "uvicorn_server_alive": "内部 HTTP 服务线程仍在运行",
         "wal_checkpoint_busy": "SQLite WAL 检查点繁忙或失败",
     }
@@ -97,6 +98,7 @@ def format_drain_blocked_summary(
         "active_ops": "active tasks still running",
         "lingering_processes": "child processes still alive",
         "douyin_verify_browser": "Douyin verification browser thread still alive",
+        "youtube_auth_browser": "YouTube isolated login browser still alive",
         "uvicorn_server_alive": "local HTTP server thread still alive",
         "wal_checkpoint_busy": "SQLite WAL checkpoint busy or failed",
     }
@@ -149,6 +151,7 @@ class DesktopCloseCoordinator:
         db: Any = None,
         paths: Any = None,
         douyin_stop_fn: Callable[[float], Any] | None = None,
+        youtube_browser_stop_fn: Callable[[float], Any] | None = None,
         save_window_state_fn: Callable[[], Any] | None = None,
         hide_window_fn: Callable[[], Any] | None = None,
         show_window_fn: Callable[[], Any] | None = None,
@@ -181,6 +184,7 @@ class DesktopCloseCoordinator:
         self.db = db
         self.paths = paths
         self.douyin_stop_fn = douyin_stop_fn
+        self.youtube_browser_stop_fn = youtube_browser_stop_fn
         self.save_window_state_fn = save_window_state_fn
         self.hide_window_fn = hide_window_fn
         self.show_window_fn = show_window_fn
@@ -461,6 +465,16 @@ class DesktopCloseCoordinator:
                 logging.warning("停止抖音验证浏览器异常：%s", exc)
                 douyin_stopped = False
 
+        youtube_stopped = True
+        if self.youtube_browser_stop_fn is not None:
+            rem_yt = max(0.5, min(3.0, budget_deadline - time.monotonic()))
+            try:
+                res_yt = self.youtube_browser_stop_fn(rem_yt)
+                youtube_stopped = True if res_yt is None else bool(res_yt)
+            except Exception as exc:
+                logging.warning("停止 YouTube 隔离登录浏览器异常：%s", exc)
+                youtube_stopped = False
+
         still_alive_ops = self.registry.snapshot()
         if still_alive_ops:
             block_reasons.append("active_ops")
@@ -468,6 +482,8 @@ class DesktopCloseCoordinator:
             block_reasons.append("lingering_processes")
         if not douyin_stopped:
             block_reasons.append("douyin_verify_browser")
+        if not youtube_stopped:
+            block_reasons.append("youtube_auth_browser")
 
         if block_reasons:
             self._enter_drain_blocked(still_alive_ops, sorted(set(lingering_pids)), block_reasons, time.monotonic() - start_mono)

@@ -82,7 +82,7 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 - **Source hot-test**: double-click `本地热测启动.bat` (or run `.\run_dev.bat`) at the repo root. It opens the standalone desktop window directly (or brings the existing instance to front). Pass `--restart` to gracefully restart when idle, or `--headless-server` for CLI/headless debugging.
 - Two status capsules sit on the top right:
   - **Douyin capsule** (`Signed in` / `Guest`): single videos usually work logged-out; use the modal to open an isolated browser for QR login when batch-harvesting channels or hitting frequent captchas.
-  - **YouTube capsule** (`Cookies` / `Direct`): configure your proxy, auto-detect Windows system proxy, run a live connectivity probe, and optionally import a browser-exported Netscape `cookies.txt` (stored strictly in local `user_data/.local_profile/`, excluded from diagnostics).
+  - **YouTube capsule** (`Cookies` / `Direct`): public videos capture without signing in by default. When bot verification, age-restricted, or members-only access is triggered, use the recommended **Open Browser to Sign in to YouTube** button to sign in once in an isolated native browser window, then click sync to save and auto-close. Manual Netscape `cookies.txt` import remains available inside the collapsed advanced fallback section (stored strictly in local `user_data/.local_profile/`, excluded from diagnostics).
 
 ### Step 2: Capture &amp; Organize
 - Paste a Douyin or YouTube URL (auto-detected). Toggle keyframe screenshots for software demos and slides. Channel batch capture runs on an **async two-layer fault-tolerant job engine (v1.1.0)** with **Pause / Resume / Cancel / Archive**, a **5-KPI Batch Report Card** (Discovered / Succeeded / Existing Skipped / Restricted Skipped / Retryable Failed), plain-language skip/failure reasons (members-only, age-restricted, upcoming premiere, subprocess timeout), status filter pills, single-item retry, one-click topic retry pool (with optional upcoming premiere recheck), and explicit delivery mode tags (`Direct Subtitle · No Video`, `Images & Frames · No Video`, `Whisper ASR · No Video`, `Local Video Saved`).
@@ -109,7 +109,7 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 2. **Narrated videos with background music won't be misclassified as silent:**
    The energy VAD and effective-character guard protect real narration even with BGM or demo pauses. Truly silent screen recordings keep their raw `.mp4` locally, and missing/broken Whisper dependencies fail loudly with clear errors instead of silently turning into blank transcripts.
 3. **YouTube proxy timeouts or "Sign in to confirm you're not a bot":**
-   Open the **YouTube** capsule in the topbar: auto-detect your system proxy and run **Test YouTube Connectivity** (leave blank if you use TUN global mode or don't need a proxy). Only import `cookies.txt` when YouTube specifically asks for bot verification or restricted access.
+   Open the **YouTube** capsule in the topbar: auto-detect your system proxy and run **Test YouTube Connectivity** (leave blank if you use TUN global mode or don't need a proxy). When YouTube asks for bot verification or restricted access, click **Open Browser to Sign in to YouTube**, sign in inside the isolated window, then return and click sync (auto-saves and closes the window). Manual `cookies.txt` import is kept under the collapsed advanced section.
 4. **Upgrading and uninstalling without losing data:**
    Code and data live in separate folders:
 

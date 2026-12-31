@@ -323,9 +323,13 @@ class CaptureJobEngine:
         self.reconcile_unsettled_drain_job(job_id)
         return res
 
-    def resume(self, job_id):
+    def resume(self, job_id, *, expected_status: str | None = None, expected_execution_gen: int | None = None):
         with self._lock, self.db.transaction() as con:
             job = self.db.get_job_in_tx(con, job_id)
+            if expected_status is not None and job["status"] != expected_status:
+                raise JobConflictError(f"JOB_STATUS_CHANGED:{job['status']}")
+            if expected_execution_gen is not None and int(job["execution_gen"]) != int(expected_execution_gen):
+                raise StaleExecutionGenError(f"STALE_EXECUTION_GEN:{job_id}/{expected_execution_gen}")
             if job_id in self._tokens or job["status"] not in {
                     "paused_user", "paused_auth", "paused_circuit_breaker", "interrupted", "pending_selection"}:
                 raise JobConflictError("不可恢复")

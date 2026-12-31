@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import logging
 import sqlite3
 import json
 import os
@@ -94,11 +95,18 @@ def classify_error(error="", platform="", *, error_code="", stdout="", stderr=""
 def _atomic_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-    with temp.open("xb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temp, path)
+    try:
+        with temp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class YouTubeAuthStateStore:
@@ -194,6 +202,35 @@ class YouTubeAuthStateStore:
         if not data:
             raise ValueError("cookies 文件为空")
         return self._replace(data.encode() if isinstance(data, str) else data)
+
+    def save_verified_cookies(self, data):
+        if not data:
+            raise ValueError("cookies 文件为空")
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        with self._writer:
+            old = self._read()
+            had_prev = self.cookies_path.is_file()
+            prev_bytes = self.cookies_path.read_bytes() if had_prev else None
+            try:
+                _atomic_write(self.cookies_path, raw)
+                new = self._fresh(old["cookies_generation"] + 1, self._digest())
+                new["cookie_health"] = "valid"
+                new["platform_verification_state"] = "clear"
+                cas_ok = self._cas(old, new)
+                if not cas_ok:
+                    raise RuntimeError("YouTube 登录状态提交冲突，请重试。")
+            except BaseException as orig_exc:
+                # Roll back cookies file to keep data and health state consistent; never swallow rollback failure.
+                try:
+                    if had_prev and prev_bytes is not None:
+                        _atomic_write(self.cookies_path, prev_bytes)
+                    elif not had_prev:
+                        self.cookies_path.unlink(missing_ok=True)
+                except OSError as rb_exc:
+                    logging.error("回滚 YouTube cookies 失败：%s", type(rb_exc).__name__)
+                    raise RuntimeError(f"YouTube 登录状态提交失败且回滚失败：{rb_exc}") from orig_exc
+                raise
+            return self._read()
 
     def delete(self):
         return self._replace(None)

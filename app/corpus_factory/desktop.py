@@ -1085,6 +1085,17 @@ def _run_desktop_main(
             append_boot_log(boot_log_path, "desktop", f"douyin stop error: {exc}")
             return False
 
+    def _stop_youtube_browser(timeout: float) -> bool:
+        try:
+            mgr = getattr(app.state, "youtube_browser_auth", None)
+            if mgr is not None and hasattr(mgr, "close"):
+                res = mgr.close(wait_timeout=timeout)
+                return True if not isinstance(res, dict) else bool(res.get("stopped", True))
+            return True
+        except Exception as exc:
+            append_boot_log(boot_log_path, "desktop", f"youtube browser stop error: {exc}")
+            return False
+
     def _prompt_close_choice(active_ops: list[dict[str, Any]], lang: str, on_choice: Any) -> None:
         def _show_dlg() -> None:
             import System.Windows.Forms as WinForms  # type: ignore
@@ -1179,6 +1190,7 @@ def _run_desktop_main(
         db=app.state.db,
         paths=paths,
         douyin_stop_fn=_stop_douyin_verify,
+        youtube_browser_stop_fn=_stop_youtube_browser,
         save_window_state_fn=_capture_window_state,
         hide_window_fn=_hide_window,
         show_window_fn=_show_and_activate,
@@ -1496,6 +1508,12 @@ def _run_desktop_main(
         )
     finally:
         _unsubscribe_display_events()
+        try:
+            yt_mgr = getattr(app.state, "youtube_browser_auth", None)
+            if yt_mgr is not None and hasattr(yt_mgr, "close"):
+                yt_mgr.close(wait_timeout=2.0)
+        except Exception:
+            pass
         if runtime_ref["boot_failed_reason"]:
             try:
                 server.should_exit = True

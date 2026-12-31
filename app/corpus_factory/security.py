@@ -43,6 +43,17 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"ghp_[A-Za-z0-9]{16,}"), "ghp_****"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), r"\1****"),
     (re.compile(r"((?:https?|socks5h?)://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1****\2"),
+    (re.compile(r"ws://(?:127\.0\.0\.1|localhost):\d+/devtools/[^\s'\"<>]+", re.IGNORECASE), "ws://127.0.0.1:<PORT>/devtools/****"),
+    (re.compile(r"""(?i)(webSocketDebuggerUrl["']?\s*[:=]\s*["']?)[^"'\s,}]+"""), r"\1****"),
+    (re.compile(r"(?i)(--remote-debugging-port=)\d+"), r"\1****"),
+    (
+        re.compile(
+            r"((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID|LOGIN_INFO|HSID|SSID|APISID)"
+            r"\s*[:=\t]\s*['\"]?)([^'\"\s,;}\r\n]+)",
+            re.IGNORECASE,
+        ),
+        r"\1****",
+    ),
     (
         re.compile(
             r"((?:api[_-]?key|secret|token|password|passwd|sessionid(?:_ss)?|sid_tt|uid_tt|cookie)"

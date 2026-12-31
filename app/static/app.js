@@ -31,6 +31,13 @@
     _lastLlmTest: null,
     _lastVlmTest: null,
     _lastYtTest: null,
+    _lastYtAuth: null,
+    _lastDouyinAuth: null,
+    _ytModalTargetUrl: "",
+    _ytModalResumeCtx: null,
+    _ytModalDisableAutoResume: false,
+    _pendingMismatchCreatorUrl: "",
+    _pendingMismatchSingleUrl: "",
     isDesktop: false,
     desktopCaps: null,
     desktopBridgeFailed: false,
@@ -274,13 +281,20 @@
     return String(fallbackMsg || errCode || "");
   }
 
-  function formatDeliveryBadge(item) {
-    const st = String((item && item.status) || "");
-    if (st === "skipped_permanent") {
-      return { text: t("delivery.skipped_permanent"), cls: "delivery-badge warn" };
-    }
-    if (st === "failed_retryable" || st === "failed_fatal" || st === "failed") {
-      return { text: t("delivery.failed_retryable"), cls: "delivery-badge danger" };
+  const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+
+  function isWorkCompleted(item) {
+    return String((item && item.status) || "").toLowerCase() === "completed";
+  }
+
+  function isBatchItemCompleted(item) {
+    return String((item && item.status) || "").toLowerCase() === "succeeded";
+  }
+
+  function formatDeliveryBadge(item, { source = "work" } = {}) {
+    const isCompleted = source === "batch" ? isBatchItemCompleted(item) : isWorkCompleted(item);
+    if (!isCompleted) {
+      return { text: "—", cls: "muted" };
     }
     const mode = String((item && item.delivery_mode) || "");
     if (mode === "media_retained" || (item && item.media_exists)) {
@@ -295,7 +309,149 @@
     if (mode === "whisper_text_only") {
       return { text: t("delivery.whisper_text_only"), cls: "delivery-badge" };
     }
-    return { text: t("delivery.legacy_unknown"), cls: "delivery-badge" };
+    if (mode === "legacy_unknown") {
+      return { text: t("delivery.legacy_unknown"), cls: "delivery-badge" };
+    }
+    return { text: "—", cls: "muted" };
+  }
+
+  function encodePathSegKeepUnicode(decodedSeg) {
+    let out = "";
+    for (const ch of String(decodedSeg || "")) {
+      const cp = ch.codePointAt(0);
+      if (cp > 127) {
+        out += ch;
+      } else if (/^[A-Za-z0-9@._~-]$/.test(ch)) {
+        out += ch;
+      } else {
+        out += encodeURIComponent(ch);
+      }
+    }
+    return out;
+  }
+
+  function safeDecodeUrlPath(rawUrl) {
+    try {
+      const hasScheme = /^https?:\/\//i.test(rawUrl);
+      const u = new URL(hasScheme ? rawUrl : `https://${rawUrl}`);
+      const decodedPath = u.pathname
+        .split("/")
+        .map((seg) => {
+          try {
+            const dec = decodeURIComponent(seg);
+            if (/[\x00-\x1f\x7f/\\]/.test(dec) || dec === "..") return seg;
+            return dec;
+          } catch (_) {
+            return seg;
+          }
+        })
+        .join("/");
+      return { url: u, decodedPath };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function inspectInputUrlMismatch(rawInput, currentPane) {
+    const raw = String(rawInput || "").trim();
+    if (!raw) return null;
+    const match = raw.match(/(?:https?:\/\/)?(?:(?:v|www|m|live)\.)?(?:youtube\.com|youtu\.be|douyin\.com|iesdouyin\.com)\/[^\s，。！？、；：（）【】《》"'<>]+/i);
+    if (!match) return null;
+    const candidate = match[0].trim().replace(/[.,;!?)]+$/, "");
+    const parsed = safeDecodeUrlPath(candidate);
+    if (!parsed) return null;
+    const host = parsed.url.hostname.toLowerCase();
+    const p = parsed.decodedPath;
+    const pLow = p.toLowerCase();
+
+    if (host.includes("youtube.com") || host.endsWith("youtu.be")) {
+      let vid = "";
+      if (host.endsWith("youtu.be")) {
+        const cand = p.replace(/^\/+/, "").split("/")[0];
+        if (YT_VIDEO_ID_RE.test(cand)) vid = cand;
+      } else {
+        const qv = (parsed.url.searchParams.get("v") || "").trim();
+        if (YT_VIDEO_ID_RE.test(qv)) {
+          vid = qv;
+        } else {
+          const mSeg = p.match(/\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/i);
+          if (mSeg && YT_VIDEO_ID_RE.test(mSeg[1])) vid = mSeg[1];
+        }
+      }
+      if (vid) {
+        if (currentPane === "creator") {
+          const norm = pLow.includes("/shorts/")
+            ? `https://www.youtube.com/shorts/${vid}`
+            : `https://www.youtube.com/watch?v=${vid}`;
+          return { suggested_mode: "single", normalized_url: norm, platform: "youtube" };
+        }
+        return null;
+      }
+      const isPlaylist = pLow.includes("/playlist") && Boolean(parsed.url.searchParams.get("list"));
+      const chanMatch = p.match(/^\/(@[^/]+|(?:channel|c|user)\/[^/]+)(?:\/.*)?$/);
+      if (isPlaylist || chanMatch) {
+        if (currentPane === "single") {
+          const norm = isPlaylist
+            ? `https://www.youtube.com/playlist?list=${encodeURIComponent(parsed.url.searchParams.get("list"))}`
+            : `https://www.youtube.com/${chanMatch[1].split("/").map(encodePathSegKeepUnicode).join("/")}/videos`;
+          return { suggested_mode: "creator", normalized_url: norm, platform: "youtube" };
+        }
+        return null;
+      }
+      return null;
+    }
+
+    if (host.includes("douyin.com") || host.includes("iesdouyin.com")) {
+      const itemMatch = p.match(/\/(?:video|note|slides|share\/video|share\/note)\/(\d{8,24})/i);
+      const modalId = parsed.url.searchParams.get("modal_id") || parsed.url.searchParams.get("aweme_id");
+      if (itemMatch || (modalId && /^\d{8,24}$/.test(modalId))) {
+        if (currentPane === "creator") {
+          const id = itemMatch ? itemMatch[1] : modalId;
+          const isNote = /\/(?:note|share\/note|slides)\//i.test(p);
+          return { suggested_mode: "single", normalized_url: `https://www.douyin.com/${isNote ? "note" : "video"}/${id}`, platform: "douyin" };
+        }
+        return null;
+      }
+      if (pLow.includes("/user/")) {
+        if (currentPane === "single") {
+          const sec = p.split(/\/user\//i)[1].split("/")[0].trim();
+          return { suggested_mode: "creator", normalized_url: sec ? `https://www.douyin.com/user/${encodePathSegKeepUnicode(sec)}` : parsed.url.href, platform: "douyin" };
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function hideAndResetSingleProgress() {
+    const box = $("singleProgressBox");
+    if (box) box.classList.add("hidden");
+    if ($("singleProgressStats")) $("singleProgressStats").textContent = "...";
+    if ($("singleProgressFill")) {
+      $("singleProgressFill").classList.remove("indeterminate");
+      $("singleProgressFill").style.width = "0%";
+    }
+    if ($("singleProgressDetail")) $("singleProgressDetail").textContent = "";
+    if ($("singleWhisperDlAlert")) $("singleWhisperDlAlert").classList.add("hidden");
+  }
+
+  function clearMismatchBars() {
+    state._pendingMismatchCreatorUrl = "";
+    state._pendingMismatchSingleUrl = "";
+    if ($("singleMismatchBar")) $("singleMismatchBar").classList.add("hidden");
+    if ($("creatorMismatchBar")) $("creatorMismatchBar").classList.add("hidden");
+  }
+
+  function showMismatchBar(currentPane, normalizedUrl) {
+    if (currentPane === "single") {
+      state._pendingMismatchCreatorUrl = normalizedUrl;
+      if ($("singleMismatchText")) $("singleMismatchText").textContent = t("capture.mismatch_to_creator");
+      if ($("singleMismatchBar")) $("singleMismatchBar").classList.remove("hidden");
+    } else {
+      state._pendingMismatchSingleUrl = normalizedUrl;
+      if ($("creatorMismatchText")) $("creatorMismatchText").textContent = t("capture.mismatch_to_single");
+      if ($("creatorMismatchBar")) $("creatorMismatchBar").classList.remove("hidden");
+    }
   }
 
   async function apiFetch(url, options = {}) {
@@ -644,6 +800,40 @@
     }
   }
 
+  function resolveYoutubeResumeContext(opts = {}) {
+    if (opts && opts.disableAutoResume) return null;
+    if (opts && opts.jobId) {
+      const id = String(opts.jobId);
+      const matchActive = state.activeJob && String(state.activeJob.job_id) === id;
+      return {
+        kind: "job",
+        id,
+        executionGen: matchActive && typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null,
+      };
+    }
+    if (opts && opts.suspendedTaskId) return { kind: "suspended", id: String(opts.suspendedTaskId) };
+    if (state.activeJob && state.activeJob.status === "paused_auth" && String(state.activeJob.platform || "").toLowerCase() === "youtube") {
+      return {
+        kind: "job",
+        id: String(state.activeJob.job_id),
+        executionGen: typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null,
+      };
+    }
+    if (state.currentSuspendedTask && String(state.currentSuspendedTask.platform || "").toLowerCase() === "youtube") {
+      return { kind: "suspended", id: String(state.currentSuspendedTask.task_id) };
+    }
+    if (state._lastYtAuth && state._lastYtAuth.paused_youtube_job_id) {
+      return { kind: "job", id: String(state._lastYtAuth.paused_youtube_job_id), executionGen: null };
+    }
+    return null;
+  }
+
+  function hasPendingYoutubeResumeContext() {
+    if (state._ytModalDisableAutoResume) return false;
+    if (state._ytModalResumeCtx && state._ytModalResumeCtx.id) return true;
+    return Boolean(resolveYoutubeResumeContext());
+  }
+
   function updateYoutubeCapsuleUi(data) {
     state._lastYtAuth = data;
     const cap = $("btnYoutubeCapsule");
@@ -652,8 +842,28 @@
     const cDot = $("ytCookiesDot");
     const cTxt = $("ytCookiesStatusText");
     const clearBtn = $("btnClearYtCookies");
+    const syncBtn = $("btnSyncYtBrowserLogin");
+    const closeBrowserBtn = $("btnCloseYtBrowserLogin");
+    const skipBtn = $("btnYtSkipLoginRetry");
     const health = String((data && data.cookie_health) || "unknown");
     const verify = String((data && data.platform_verification_state) || "clear");
+    const pendingResume = hasPendingYoutubeResumeContext();
+    const canClear = Boolean(data && (data.has_cookies || data.has_browser_profile || data.browser_open || data.can_clear_auth));
+
+    if (syncBtn) {
+      syncBtn.textContent = pendingResume
+        ? t("modal.yt_btn_sync_and_resume")
+        : t("modal.yt_btn_sync_browser");
+    }
+    if (closeBrowserBtn) {
+      closeBrowserBtn.classList.toggle("hidden", !(data && data.browser_open));
+    }
+    if (skipBtn) {
+      skipBtn.classList.toggle("hidden", !pendingResume);
+    }
+    if (clearBtn) {
+      clearBtn.disabled = !canClear;
+    }
 
     if (health === "expired") {
       cap.classList.remove("is-ok");
@@ -661,7 +871,6 @@
       txt.textContent = t("topbar.youtube_warn_expired");
       if (cDot) cDot.className = "status-dot dot-warn";
       if (cTxt) cTxt.textContent = t("modal.yt_cookies_expired");
-      if (clearBtn) clearBtn.disabled = !(data && data.has_cookies);
       return;
     }
     if (verify === "required") {
@@ -670,7 +879,6 @@
       txt.textContent = t("topbar.youtube_warn_verify");
       if (cDot) cDot.className = "status-dot dot-warn";
       if (cTxt) cTxt.textContent = t("modal.yt_verify_required");
-      if (clearBtn) clearBtn.disabled = !(data && data.has_cookies);
       return;
     }
     if (data && data.has_cookies) {
@@ -684,14 +892,12 @@
           time: data.updated_at || "",
         });
       }
-      if (clearBtn) clearBtn.disabled = false;
     } else {
       cap.classList.remove("is-ok");
       dot.className = "status-dot dot-info";
       txt.textContent = t("topbar.youtube_direct");
       if (cDot) cDot.className = "status-dot dot-info";
       if (cTxt) cTxt.textContent = t("modal.yt_cookies_none");
-      if (clearBtn) clearBtn.disabled = true;
     }
   }
 
@@ -902,10 +1108,18 @@
 
     if (running && task.task_kind === "single_capture") {
       sBox.classList.remove("hidden");
-      const tot = Number(task.total || 4);
-      const cur = Math.min(tot, Number(task.current || 1));
-      $("singleProgressStats").textContent = `${cur} / ${tot}`;
-      $("singleProgressFill").style.width = `${tot > 0 ? Math.round((cur / tot) * 100) : 20}%`;
+      const tot = Number(task.total || 0);
+      const cur = Math.max(0, Number(task.current || 0));
+      const fill = $("singleProgressFill");
+      if (tot > 0 && cur > 0) {
+        $("singleProgressStats").textContent = `${Math.min(tot, cur)} / ${tot}`;
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${Math.min(100, Math.round((Math.min(tot, cur) / tot) * 100))}%`;
+      } else {
+        $("singleProgressStats").textContent = "...";
+        fill.style.width = "";
+        fill.classList.add("indeterminate");
+      }
       $("singleProgressDetail").textContent = localMsg;
       $("singleWhisperDlAlert").classList.toggle("hidden", !isWhisperDl);
     } else if (!running && task.task_kind !== "single_capture") {
@@ -916,8 +1130,16 @@
       cBox.classList.remove("hidden");
       const tot = Number(task.total || 0);
       const cur = Number(task.current || 0);
-      $("creatorProgressStats").textContent = tot > 0 ? `${cur} / ${tot}` : "...";
-      $("creatorProgressFill").style.width = `${tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 12}%`;
+      const fill = $("creatorProgressFill");
+      if (tot > 0) {
+        $("creatorProgressStats").textContent = `${Math.min(tot, cur)} / ${tot}`;
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${Math.min(100, Math.round((cur / tot) * 100))}%`;
+      } else {
+        $("creatorProgressStats").textContent = "...";
+        fill.style.width = "";
+        fill.classList.add("indeterminate");
+      }
       const detailSuffix = (state.lang !== "en" && task.detail) ? ` · ${task.detail}` : "";
       $("creatorProgressDetail").textContent = `${localMsg}${detailSuffix}`;
       $("creatorWhisperDlAlert").classList.toggle("hidden", !isWhisperDl);
@@ -930,7 +1152,7 @@
       const curC = Number(task.current || 0);
       const totB = Number(task.sub_total || 0);
       const doneB = Number(task.sub_current || 0);
-      const rawPct = totC > 0 ? Math.round((((Math.max(1, curC) - 1) + (totB > 0 ? doneB / totB : 0)) / totC) * 100) : 10;
+      const rawPct = totC > 0 ? Math.round((((Math.max(1, curC) - 1) + (totB > 0 ? doneB / totB : 0)) / totC) * 100) : 0;
       const pct = Math.min(99, Math.max(0, rawPct));
       renderBatchProgress({
         title: t("distill.progress_title"),
@@ -938,7 +1160,7 @@
         total: totB,
         costUsd: task.cost_usd || 0,
         detail: localMsg,
-        overridePct: pct,
+        overridePct: totC > 0 ? pct : null,
         badgeText: t("distill.badge_running"),
       });
     }
@@ -1155,21 +1377,57 @@
     $("kpiSkippedPermanent").textContent = String(skipPerm);
     $("kpiFailedRetryable").textContent = String(failRet);
 
+    const cFill = $("creatorProgressFill");
     if (st === "discovering" || st === "queued") {
       $("creatorProgressStats").textContent = `${tot}`;
-      $("creatorProgressFill").style.width = tot > 0 ? "25%" : "10%";
+      cFill.style.width = "";
+      cFill.classList.add("indeterminate");
       $("creatorProgressDetail").textContent = t("batch.progress_discovering", {
         tot,
         ins: Number(job.page_inserted_count || 0),
         dup: Number(job.page_duplicate_count || 0),
       });
-    } else {
-      const pct = tot > 0 ? Math.min(100, Math.round((done / tot) * 100)) : (TERMINAL_JOB_STATUSES.has(st) ? 100 : 15);
+    } else if (tot > 0) {
+      const pct = Math.min(100, Math.round((done / tot) * 100));
       $("creatorProgressStats").textContent = `${done} / ${tot}`;
-      $("creatorProgressFill").style.width = `${pct}%`;
+      cFill.classList.remove("indeterminate");
+      cFill.style.width = `${pct}%`;
       $("creatorProgressDetail").textContent = t("batch.progress_running", {
         done,
         tot,
+        ok: okN,
+        skip: skipEx + skipPerm,
+        fail: failRet + Number(job.failed_fatal_count || 0),
+      });
+    } else if (TERMINAL_JOB_STATUSES.has(st)) {
+      $("creatorProgressStats").textContent = `${done} / 0`;
+      cFill.classList.remove("indeterminate");
+      cFill.style.width = "100%";
+      $("creatorProgressDetail").textContent = t("batch.progress_running", {
+        done,
+        tot: 0,
+        ok: okN,
+        skip: skipEx + skipPerm,
+        fail: failRet + Number(job.failed_fatal_count || 0),
+      });
+    } else if (["paused_auth", "paused_user", "paused_circuit_breaker", "interrupted"].includes(st)) {
+      $("creatorProgressStats").textContent = `${done}`;
+      cFill.classList.remove("indeterminate");
+      cFill.style.width = "0%";
+      $("creatorProgressDetail").textContent = t("batch.progress_running", {
+        done,
+        tot: 0,
+        ok: okN,
+        skip: skipEx + skipPerm,
+        fail: failRet + Number(job.failed_fatal_count || 0),
+      });
+    } else {
+      $("creatorProgressStats").textContent = `${done}`;
+      cFill.style.width = "";
+      cFill.classList.add("indeterminate");
+      $("creatorProgressDetail").textContent = t("batch.progress_running", {
+        done,
+        tot: 0,
         ok: okN,
         skip: skipEx + skipPerm,
         fail: failRet + Number(job.failed_fatal_count || 0),
@@ -1187,6 +1445,18 @@
 
     const alertBar = $("batchAlertBanner");
     const alertTxt = $("batchAlertText");
+    const verifyTopBtn = $("btnJobVerifyAuth");
+    const verifyBannerBtn = $("btnBatchBannerVerify");
+    const isYtJob = String(job.platform || "").toLowerCase() === "youtube";
+    const verifyLabel = isYtJob ? t("batch.btn_verify_yt") : t("batch.btn_verify_dy");
+    if (verifyTopBtn) {
+      verifyTopBtn.textContent = verifyLabel;
+      verifyTopBtn.classList.toggle("hidden", st !== "paused_auth");
+    }
+    if (verifyBannerBtn) {
+      verifyBannerBtn.textContent = verifyLabel;
+      verifyBannerBtn.classList.toggle("hidden", st !== "paused_auth");
+    }
     if (st === "paused_circuit_breaker") {
       alertTxt.textContent = t("batch.alert_cb");
       alertBar.classList.remove("hidden");
@@ -1237,7 +1507,7 @@
     }
     const parentTerminal = Boolean(state.activeJob && TERMINAL_JOB_STATUSES.has(state.activeJob.status));
     tbody.innerHTML = rows.map((r) => {
-      const dbadge = formatDeliveryBadge(r);
+      const dbadge = formatDeliveryBadge(r, { source: "batch" });
       const reason = formatErrorReason(r.error_code, r.error_message);
       const canRetry = parentTerminal && ["failed_retryable", "failed_fatal", "interrupted"].includes(r.status);
       return `
@@ -1435,8 +1705,30 @@
       const cName = t(`ctype.${it.content_type || "speech_standard"}`);
       const domName = domainLabelBySlug(it.domain);
       const hasMd = Boolean(it.output_md_path);
-      const dbadge = formatDeliveryBadge(it);
-      const isFailed = ["failed_retryable", "failed_fatal", "failed"].includes(it.status);
+      const dbadge = formatDeliveryBadge(it, { source: "work" });
+      const st = String(it.status || "").toLowerCase();
+      const isCompleted = isWorkCompleted(it);
+      const isWaitingAuth = st === "waiting_verification" || st === "paused_auth";
+      const isFailed = ["failed_retryable", "failed_fatal", "failed", "interrupted"].includes(st);
+      const verifyUrl = String(it.canonical_url || "");
+      let actionHtml = "";
+      if (isWaitingAuth) {
+        actionHtml += `<button class="btn btn-primary btn-sm" data-verify-platform="${escapeHtml(it.platform)}" data-verify-url="${escapeHtml(verifyUrl)}" data-verify-job-id="${escapeHtml(it.last_job_id || "")}" type="button">${escapeHtml(t("capture.action_verify_login"))}</button>`;
+      } else if (isFailed) {
+        actionHtml += `<button class="btn btn-primary btn-sm" data-retry-uid="${escapeHtml(it.work_uid)}" type="button">${escapeHtml(t("capture.action_retry"))}</button>`;
+      } else if (isCompleted) {
+        actionHtml += `
+          <button class="btn btn-secondary btn-sm" data-redownload="${escapeHtml(it.item_id)}" data-work-uid="${escapeHtml(it.work_uid)}" data-has-media="${it.media_exists ? "1" : "0"}" type="button">
+            ${escapeHtml(it.media_exists ? t("capture.action_open_media") : t("capture.action_redownload"))}
+          </button>
+          <button class="btn btn-secondary btn-sm" data-reextract="${escapeHtml(it.item_id)}" data-work-uid="${escapeHtml(it.work_uid)}" type="button">${escapeHtml(t("capture.action_reextract"))}</button>
+          ${hasMd ? `<button class="btn btn-secondary btn-sm" data-view-doc="${escapeHtml(it.output_md_path)}" type="button">${escapeHtml(t("capture.action_view_doc"))}</button>` : ""}
+          <button class="btn btn-secondary btn-sm" data-handoff-copy="${escapeHtml(it.work_uid)}" data-handoff-domain="${escapeHtml(it.domain)}" data-handoff-persp="${escapeHtml(it.single_perspective || "domain_lens")}" data-handoff-note="${escapeHtml(it.user_note || "")}" data-handoff-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_copy_short"))}</button>
+          <button class="btn btn-secondary btn-sm" data-handoff-api="${escapeHtml(it.work_uid)}" data-handoff-domain="${escapeHtml(it.domain)}" data-handoff-persp="${escapeHtml(it.single_perspective || "domain_lens")}" data-handoff-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_api_short"))}</button>
+          <button class="btn btn-secondary btn-sm" data-move-uid="${escapeHtml(it.work_uid)}" data-move-domain="${escapeHtml(it.domain)}" data-move-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_move"))}</button>
+        `;
+      }
+      actionHtml += `<button class="btn btn-link-danger btn-sm" data-delete-uid="${escapeHtml(it.work_uid)}" data-delete-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_delete"))}</button>`;
       return `
         <tr>
           <td><strong>${escapeHtml(it.title || it.item_id)}</strong>${it.error_code ? `<div class="muted">${escapeHtml(formatErrorReason(it.error_code, it.error_message))}</div>` : ""}</td>
@@ -1445,22 +1737,29 @@
           <td><span class="badge pending">${escapeHtml(cName)}</span></td>
           <td><span class="${dbadge.cls}">${escapeHtml(dbadge.text)}</span></td>
           <td>
-            <div class="row-actions">
-              ${isFailed ? `<button class="btn btn-primary btn-sm" data-retry-uid="${escapeHtml(it.work_uid)}" type="button">${escapeHtml(t("capture.action_retry"))}</button>` : ""}
-              <button class="btn btn-secondary btn-sm" data-redownload="${escapeHtml(it.item_id)}" data-work-uid="${escapeHtml(it.work_uid)}" data-has-media="${it.media_exists ? "1" : "0"}" type="button">
-                ${escapeHtml(it.media_exists ? t("capture.action_open_media") : t("capture.action_redownload"))}
-              </button>
-              <button class="btn btn-secondary btn-sm" data-reextract="${escapeHtml(it.item_id)}" data-work-uid="${escapeHtml(it.work_uid)}" type="button">${escapeHtml(t("capture.action_reextract"))}</button>
-              ${hasMd ? `<button class="btn btn-secondary btn-sm" data-view-doc="${escapeHtml(it.output_md_path)}" type="button">${escapeHtml(t("capture.action_view_doc"))}</button>` : ""}
-              ${it.status === "completed" ? `<button class="btn btn-secondary btn-sm" data-handoff-copy="${escapeHtml(it.work_uid)}" data-handoff-domain="${escapeHtml(it.domain)}" data-handoff-persp="${escapeHtml(it.single_perspective || "domain_lens")}" data-handoff-note="${escapeHtml(it.user_note || "")}" data-handoff-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_copy_short"))}</button>` : ""}
-              ${it.status === "completed" ? `<button class="btn btn-secondary btn-sm" data-handoff-api="${escapeHtml(it.work_uid)}" data-handoff-domain="${escapeHtml(it.domain)}" data-handoff-persp="${escapeHtml(it.single_perspective || "domain_lens")}" data-handoff-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_api_short"))}</button>` : ""}
-              <button class="btn btn-secondary btn-sm" data-move-uid="${escapeHtml(it.work_uid)}" data-move-domain="${escapeHtml(it.domain)}" data-move-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_move"))}</button>
-              <button class="btn btn-link-danger btn-sm" data-delete-uid="${escapeHtml(it.work_uid)}" data-delete-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_delete"))}</button>
-            </div>
+            <div class="row-actions">${actionHtml}</div>
           </td>
         </tr>
       `;
     }).join("");
+
+    tbody.querySelectorAll("[data-verify-platform]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const plat = String(btn.getAttribute("data-verify-platform") || "").toLowerCase();
+        const url = String(btn.getAttribute("data-verify-url") || "").trim();
+        const jobId = String(btn.getAttribute("data-verify-job-id") || "").trim();
+        if (plat === "youtube") {
+          if (jobId) {
+            await openYoutubeModal({ targetUrl: url, jobId });
+          } else {
+            // Do not bind or resume an unrelated activeJob when item has no unambiguous job_id (R2 P1-01).
+            await openYoutubeModal({ targetUrl: url, disableAutoResume: true });
+          }
+        } else {
+          await triggerVerifyDouyin("", { targetUrl: url });
+        }
+      });
+    });
 
     tbody.querySelectorAll("[data-retry-uid]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -1918,15 +2217,80 @@
     }
   }
 
-  async function openYoutubeModal() {
+  async function openYoutubeModal(opts = {}) {
+    state._ytModalTargetUrl = String((opts && opts.targetUrl) || "").trim();
+    state._ytModalDisableAutoResume = Boolean(opts && opts.disableAutoResume);
+    // Freeze the resume target at modal-open time so later UI switches never redirect resume to another job (P1-02 / R2 P1-01).
+    state._ytModalResumeCtx = state._ytModalDisableAutoResume ? null : resolveYoutubeResumeContext(opts);
     await refreshYoutubeAuthStatus();
+    if (!state._ytModalDisableAutoResume && !state._ytModalResumeCtx && !(opts && (opts.jobId || opts.suspendedTaskId))) {
+      state._ytModalResumeCtx = resolveYoutubeResumeContext({});
+    }
+    updateYoutubeCapsuleUi(state._lastYtAuth || {});
     $("ytConnTestResult").textContent = "";
+    if ($("ytBrowserActionResult")) $("ytBrowserActionResult").textContent = "";
+    if ($("ytAdvancedDetails")) $("ytAdvancedDetails").removeAttribute("open");
     $("youtubeModal").classList.remove("hidden");
   }
 
-  async function triggerResumeFlow() {
+  function closeYoutubeModal() {
+    $("youtubeModal").classList.add("hidden");
+    state._ytModalResumeCtx = null;
+    state._ytModalDisableAutoResume = false;
+    state._ytModalTargetUrl = "";
+  }
+
+  async function resumePendingYoutubeOrJob(frozenCtx = null) {
+    const ctx = frozenCtx || state._ytModalResumeCtx;
+    if (!ctx || !ctx.id) return false;
+    if (ctx.kind === "job") {
+      try {
+        const body = { expected_status: "paused_auth" };
+        if (typeof ctx.executionGen === "number") body.expected_execution_gen = ctx.executionGen;
+        const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(ctx.id)}/resume`, {
+          method: "POST",
+          body,
+        })).json();
+        if (data.job) {
+          setCapturePane("creator");
+          renderJobReport(data.job);
+          pollJobStatus(data.job.job_id);
+          showToast(t("batch.resumed_ok"));
+        }
+        return true;
+      } catch (err) {
+        if (err && err.status === 409) {
+          showToast(t("modal.yt_resume_state_changed"), true);
+        } else {
+          showToast(formatErr(err), true);
+        }
+        return false;
+      }
+    }
+    if (ctx.kind === "suspended") {
+      await triggerResumeFlow(ctx.id);
+      return true;
+    }
+    return false;
+  }
+
+  async function triggerActiveJobVerify() {
+    const job = state.activeJob;
+    if (!job) return;
+    const plat = String(job.platform || "").toLowerCase();
+    const targetUrl = String(job.target_url || "").trim();
+    if (plat === "youtube") {
+      await openYoutubeModal({ targetUrl, jobId: job.job_id });
+    } else {
+      await triggerVerifyDouyin("", { targetUrl });
+    }
+  }
+
+  async function triggerResumeFlow(explicitTaskId = "") {
     try {
-      const body = state.currentSuspendedTaskId ? { task_id: state.currentSuspendedTaskId } : {};
+      const explicit = typeof explicitTaskId === "string" ? explicitTaskId : "";
+      const tid = String(explicit || state.currentSuspendedTaskId || "").trim();
+      const body = tid ? { task_id: tid } : {};
       const resp = await apiFetch("/api/tasks/resume", { method: "POST", body });
       const res = await resp.json();
       // P2-02: Recognize async 202 + job resume response distinctly from waiting_verification
@@ -2143,7 +2507,7 @@
     const openYtModal = () => openYoutubeModal();
     $("btnYoutubeCapsule").addEventListener("click", openYtModal);
     $("btnOpenYtModalFromSettings").addEventListener("click", openYtModal);
-    $("btnCloseYoutubeModal").addEventListener("click", () => $("youtubeModal").classList.add("hidden"));
+    $("btnCloseYoutubeModal").addEventListener("click", closeYoutubeModal);
     $("btnDetectProxyYtModal").addEventListener("click", () => detectProxyIntoInput("ytModalProxyInput"));
     $("btnSaveYtProxyModal").addEventListener("click", async () => {
       try {
@@ -2221,14 +2585,152 @@
       }
     });
     $("btnClearYtCookies").addEventListener("click", async () => {
+      const clearBtn = $("btnClearYtCookies");
+      const syncBtn = $("btnSyncYtBrowserLogin");
+      const out = $("ytBrowserActionResult");
+      clearBtn.disabled = true;
+      if (syncBtn) syncBtn.disabled = true;
       try {
-        const res = await (await apiFetch("/api/auth/youtube/cookies", { method: "DELETE" })).json();
+        const res = await (await apiFetch("/api/auth/youtube/cookies?wipe_profile=true", { method: "DELETE" })).json();
         updateYoutubeCapsuleUi(res);
+        if (out) out.textContent = "";
         showToast(t("topbar.youtube_direct"));
       } catch (err) {
-        showToast(formatErr(err), true);
+        if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
+        const msg = t("modal.yt_clear_failed", { msg: formatErr(err) });
+        if (out) {
+          out.textContent = msg;
+          out.className = "inline-test-result text-danger";
+        }
+        showToast(msg, true);
+      } finally {
+        if (syncBtn) syncBtn.disabled = false;
+        updateYoutubeCapsuleUi(state._lastYtAuth || {});
       }
     });
+    if ($("btnOpenYtBrowserLogin")) {
+      $("btnOpenYtBrowserLogin").addEventListener("click", async () => {
+        const btn = $("btnOpenYtBrowserLogin");
+        const out = $("ytBrowserActionResult");
+        btn.disabled = true;
+        if (out) {
+          out.textContent = t("modal.yt_browser_opening");
+          out.className = "inline-test-result muted";
+        }
+        try {
+          const payload = state._ytModalTargetUrl ? { target_url: state._ytModalTargetUrl } : {};
+          const res = await (await apiFetch("/api/youtube/browser/open", { method: "POST", body: payload })).json();
+          updateYoutubeCapsuleUi(res);
+          const msg = res.already_open ? t("modal.yt_browser_already_open") : t("modal.yt_browser_open_ok");
+          if (out) {
+            out.textContent = msg;
+            out.className = "inline-test-result text-ok";
+          }
+          showToast(msg);
+        } catch (err) {
+          const msg = formatErr(err);
+          if (out) {
+            out.textContent = msg;
+            out.className = "inline-test-result text-danger";
+          }
+          showToast(msg, true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    if ($("btnSyncYtBrowserLogin")) {
+      $("btnSyncYtBrowserLogin").addEventListener("click", async () => {
+        const btn = $("btnSyncYtBrowserLogin");
+        const clearBtn = $("btnClearYtCookies");
+        const out = $("ytBrowserActionResult");
+        const frozenCtx = state._ytModalResumeCtx ? { ...state._ytModalResumeCtx } : null;
+        const allowGuest = Boolean($("chkYtGuestPass") && $("chkYtGuestPass").checked);
+        btn.disabled = true;
+        if (clearBtn) clearBtn.disabled = true;
+        if (out) {
+          out.textContent = t("modal.yt_browser_syncing");
+          out.className = "inline-test-result muted";
+        }
+        try {
+          const res = await (await apiFetch("/api/youtube/browser/sync", {
+            method: "POST",
+            body: { allow_guest_pass: allowGuest },
+          })).json();
+          updateYoutubeCapsuleUi(res);
+          const closedOk = res.closed !== false;
+          const okMsg = closedOk
+            ? t("modal.yt_browser_sync_ok", { count: res.cookies_count || 0 })
+            : t("modal.yt_browser_sync_close_warn", { count: res.cookies_count || 0 });
+          if (out) {
+            out.textContent = okMsg;
+            out.className = closedOk ? "inline-test-result text-ok" : "inline-test-result text-warn";
+          }
+          showToast(okMsg, !closedOk);
+          if (frozenCtx && closedOk) {
+            closeYoutubeModal();
+            await resumePendingYoutubeOrJob(frozenCtx);
+          }
+        } catch (err) {
+          const msg = formatErr(err);
+          if (err && err.payload && typeof err.payload.browser_open === "boolean") {
+            updateYoutubeCapsuleUi(err.payload);
+          }
+          if (out) {
+            out.textContent = msg;
+            out.className = "inline-test-result text-danger";
+          }
+          showToast(msg, true);
+        } finally {
+          btn.disabled = false;
+          updateYoutubeCapsuleUi(state._lastYtAuth || {});
+        }
+      });
+    }
+    if ($("btnCloseYtBrowserLogin")) {
+      $("btnCloseYtBrowserLogin").addEventListener("click", async () => {
+        const out = $("ytBrowserActionResult");
+        try {
+          const res = await (await apiFetch("/api/youtube/browser/close", { method: "POST" })).json();
+          updateYoutubeCapsuleUi(res);
+          if (out) {
+            out.textContent = t("modal.yt_browser_closed_ok");
+            out.className = "inline-test-result muted";
+          }
+        } catch (err) {
+          if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
+          showToast(formatErr(err), true);
+        }
+      });
+    }
+    if ($("btnYtSkipLoginRetry")) {
+      $("btnYtSkipLoginRetry").addEventListener("click", async () => {
+        const frozenCtx = state._ytModalResumeCtx ? { ...state._ytModalResumeCtx } : null;
+        closeYoutubeModal();
+        await resumePendingYoutubeOrJob(frozenCtx);
+      });
+    }
+    if ($("btnSwitchToCreatorPane")) {
+      $("btnSwitchToCreatorPane").addEventListener("click", () => {
+        const target = state._pendingMismatchCreatorUrl || $("singleUrlInput").value.trim();
+        clearMismatchBars();
+        hideAndResetSingleProgress();
+        setCapturePane("creator");
+        $("creatorUrlInput").value = target;
+        $("btnHarvestCreator").focus();
+      });
+    }
+    if ($("btnSwitchToSinglePane")) {
+      $("btnSwitchToSinglePane").addEventListener("click", () => {
+        const target = state._pendingMismatchSingleUrl || $("creatorUrlInput").value.trim();
+        clearMismatchBars();
+        setCapturePane("single");
+        $("singleUrlInput").value = target;
+        $("btnCaptureSingle").focus();
+      });
+    }
+    if ($("btnJobVerifyAuth")) $("btnJobVerifyAuth").addEventListener("click", triggerActiveJobVerify);
+    if ($("btnBatchBannerVerify")) $("btnBatchBannerVerify").addEventListener("click", triggerActiveJobVerify);
 
     // Segmented controls
     $("segCaptureSingle").addEventListener("click", () => setCapturePane("single"));
@@ -2331,8 +2833,8 @@
     $("btnCloseTopicManager").addEventListener("click", () => $("topicManagerModal").classList.add("hidden"));
 
     // Resume / Verify / Discard
-    $("btnResumeTask").addEventListener("click", triggerResumeFlow);
-    $("btnBannerResume").addEventListener("click", triggerResumeFlow);
+    $("btnResumeTask").addEventListener("click", () => triggerResumeFlow());
+    $("btnBannerResume").addEventListener("click", () => triggerResumeFlow());
     $("btnBannerVerify").addEventListener("click", triggerVerifySuspendedTask);
     if ($("btnBannerDiscard")) {
       $("btnBannerDiscard").addEventListener("click", triggerDiscardSuspendedTask);
@@ -2471,15 +2973,31 @@
 
     // Capture single
     $("btnCaptureSingle").addEventListener("click", async () => {
+      clearMismatchBars();
+      const rawUrl = $("singleUrlInput").value.trim();
+      if (!rawUrl) {
+        hideAndResetSingleProgress();
+        showToast(t("capture.url_placeholder"), true);
+        return;
+      }
+      const mismatch = inspectInputUrlMismatch(rawUrl, "single");
+      if (mismatch && mismatch.suggested_mode === "creator") {
+        hideAndResetSingleProgress();
+        showMismatchBar("single", mismatch.normalized_url);
+        showToast(t("capture.mismatch_to_creator"), true);
+        return;
+      }
       $("singleProgressBox").classList.remove("hidden");
-      $("singleProgressStats").textContent = "1 / 4";
-      $("singleProgressFill").style.width = "20%";
+      $("singleProgressStats").textContent = "...";
+      $("singleProgressFill").style.width = "";
+      $("singleProgressFill").classList.add("indeterminate");
+      $("singleProgressDetail").textContent = t("stage.resolving");
       startTaskPolling();
       try {
         const resp = await apiFetch("/api/singles/capture", {
           method: "POST",
           body: {
-            url: $("singleUrlInput").value.trim(),
+            url: rawUrl,
             domain: $("activeDomainSelect").value,
             perspective: $("singlePerspectiveSelect").value,
             visual_demo: $("chkVisualDemo").checked,
@@ -2489,9 +3007,11 @@
         });
         const res = await resp.json();
         if (resp.status === 202 || res.ok === false || res.status === "waiting_verification") {
+          hideAndResetSingleProgress();
           $("singleResultActions").classList.add("hidden");
           showToast(res.message || t("capture.banner_verify"), true);
         } else {
+          $("singleProgressFill").classList.remove("indeterminate");
           $("singleProgressStats").textContent = "4 / 4";
           $("singleProgressFill").style.width = "100%";
           $("singleProgressDetail").textContent = t(`ctype.${res.content_type || "speech_standard"}`);
@@ -2511,6 +3031,11 @@
         await loadDistillOverview();
         await refreshStatus();
       } catch (err) {
+        hideAndResetSingleProgress();
+        $("singleResultActions").classList.add("hidden");
+        if (err && err.payload && err.payload.code === "TARGET_KIND_MISMATCH") {
+          showMismatchBar("single", String(err.payload.normalized_url || rawUrl));
+        }
         showToast(formatErr(err), true);
       } finally {
         stopTaskPolling();
@@ -2521,10 +3046,19 @@
 
     // Capture creator batch (v1.1.0 async two-layer job engine)
     $("btnHarvestCreator").addEventListener("click", async () => {
+      clearMismatchBars();
       const maxVal = $("creatorMaxItems").value.trim();
       const targetUrl = $("creatorUrlInput").value.trim();
       if (!targetUrl) {
+        if (!state.activeJobId) $("creatorProgressBox").classList.add("hidden");
         showToast(t("capture.creator_url_placeholder"), true);
+        return;
+      }
+      const mismatch = inspectInputUrlMismatch(targetUrl, "creator");
+      if (mismatch && mismatch.suggested_mode === "single") {
+        if (!state.activeJobId) $("creatorProgressBox").classList.add("hidden");
+        showMismatchBar("creator", mismatch.normalized_url);
+        showToast(t("capture.mismatch_to_single"), true);
         return;
       }
       $("creatorHarvestStatus").textContent = t("capture.harvest_scanning");
@@ -2532,6 +3066,7 @@
       const reqId = (window.crypto && window.crypto.randomUUID) ? window.crypto.randomUUID() : `req_${Date.now()}_${Math.random().toString(16).slice(2)}`;
       try {
         const reqBody = {
+          job_kind: "creator_harvest",
           target_url: targetUrl,
           domain: $("activeDomainSelect").value,
           creator_name: $("creatorNameInput").value.trim(),
@@ -2556,6 +3091,10 @@
           pollJobStatus(res.job.job_id);
         }
       } catch (err) {
+        if (!state.activeJobId) $("creatorProgressBox").classList.add("hidden");
+        if (err && err.payload && err.payload.code === "TARGET_KIND_MISMATCH") {
+          showMismatchBar("creator", String(err.payload.normalized_url || targetUrl));
+        }
         const msg = formatErr(err);
         $("creatorHarvestStatus").textContent = t("capture.harvest_failed", { msg });
         showToast(msg, true);
@@ -2572,6 +3111,23 @@
     });
     $("btnJobResume").addEventListener("click", async () => {
       if (!state.activeJobId) return;
+      if (state.activeJob && state.activeJob.status === "paused_auth") {
+        const plat = String(state.activeJob.platform || "").toLowerCase();
+        if (plat === "youtube") {
+          await refreshYoutubeAuthStatus();
+          if (state._lastYtAuth && state._lastYtAuth.verification_required) {
+            await openYoutubeModal({ targetUrl: String(state.activeJob.target_url || ""), jobId: state.activeJob.job_id });
+            showToast(t("batch.alert_auth"), true);
+            return;
+          }
+        } else if (plat === "douyin") {
+          await refreshDouyinAuthStatus({ quiet: true });
+          if (!(state._lastDouyinAuth && state._lastDouyinAuth.logged_in)) {
+            await triggerVerifyDouyin("", { targetUrl: String(state.activeJob.target_url || "") });
+            return;
+          }
+        }
+      }
       try {
         const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(state.activeJobId)}/resume`, { method: "POST" })).json();
         renderJobReport(data.job);

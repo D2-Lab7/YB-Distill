@@ -120,7 +120,7 @@ def format_ytdlp_error(
     ):
         hint = "建议：YouTube 网络或代理连接失败。请打开右上角「设置 → 网络代理」，确认代理已启动并点击「一键读取本机代理」；若已开 TUN 全局模式或身处海外请留空代理端口。"
     elif any(k in low for k in ("sign in to confirm", "not a bot", "confirm your age", "login required", "cookies")):
-        hint = "建议：YouTube 触发了人机校验或登录验证。请在「设置 → 网络代理」中导入浏览器导出的 YouTube cookies.txt 后重试。"
+        hint = "建议：YouTube 触发了人机校验或登录验证。请点击顶栏「YouTube」胶囊打开隔离浏览器完成登录并同步（也可在高级选项手动导入 cookies.txt）后重试。"
     elif any(
         k in low
         for k in (
@@ -205,7 +205,7 @@ class YouTubeAdapter(PlatformAdapter):
             "started": False,
             "platform": "youtube",
             "action": "open_youtube_modal",
-            "message": "请打开「YouTube 连接与凭证管理」核对代理连通性或更新 cookies.txt，完成后再点击继续任务。",
+            "message": "请打开「YouTube 连接与登录管理」弹窗，点击「打开浏览器登录 YouTube」完成登录并同步（也可展开高级选项导入 cookies.txt），完成后自动续跑或点击继续。",
         }
 
     def _execute(self, cmd, timeout, cancel_event, stall=None, output=None):

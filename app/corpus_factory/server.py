@@ -201,6 +201,12 @@ def main(argv: list[str] | None = None) -> None:
         append_boot_log(boot_log_path, "server", f"服务异常退出：\n{tb}")
         raise
     finally:
+        try:
+            yt_mgr = getattr(app.state, "youtube_browser_auth", None)
+            if yt_mgr is not None and hasattr(yt_mgr, "close"):
+                yt_mgr.close(wait_timeout=3.0)
+        except Exception:
+            pass
         sock.close()
         _append_launcher_log(log_path, f"服务已停止 pid={os.getpid()}")
         if paths.instance_file_path.exists():

@@ -19,7 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -30,6 +30,7 @@ from corpus_factory import APP_ID, __version__
 from corpus_factory.adapters import IncrementalStopTracker, build_adapter_registry, detect_platform_adapter
 _ORIG_BUILD_ADAPTER_REGISTRY = build_adapter_registry
 from corpus_factory.adapters.douyin import VerificationRequiredError, build_fallback_stream_groups
+from corpus_factory.adapters.youtube.browser_auth import YouTubeBrowserAuthManager, is_safe_youtube_open_url
 from corpus_factory.config import ConfigStore, _merge_secret_update, is_masked_placeholder
 from corpus_factory.db import (StateDB, make_work_uid, ClientRequestConflictError,
                                DatabaseRecoveryRequiredError, StaleExecutionGenError)
@@ -499,6 +500,14 @@ def create_app(
 
     app.state.active_work_registry = registry
     app.state.youtube_auth_store = auth
+    yt_browser_auth = YouTubeBrowserAuthManager(
+        profile_dir=paths.youtube_browser_profile_dir,
+        user_data_dir=paths.user_data_dir,
+        auth_store=auth,
+        proxy_getter=lambda: str((config_store.get_internal().get("network") or {}).get("youtube_proxy") or ""),
+        tmp_dir=paths.tmp_dir,
+    )
+    app.state.youtube_browser_auth = yt_browser_auth
     app.state.session_token_manager = tokens
     engine_paths = replace(paths, media_archive_dir=config_store.get_media_archive_dir(),
                            model_cache_dir=config_store.get_model_cache_dir())
@@ -521,8 +530,11 @@ def create_app(
                 ad._http_transport = douyin_http_transport
             if hasattr(ad, "_resolver") and redownload_resolver is not None:
                 ad._resolver = redownload_resolver
-            if pk == "youtube" and hasattr(ad, "proxy"):
-                ad.proxy = local_proxy
+            if pk == "youtube":
+                if hasattr(ad, "proxy_url"):
+                    ad.proxy_url = local_proxy
+                if hasattr(ad, "proxy"):
+                    ad.proxy = local_proxy
 
     def _cfg_float(section: dict[str, Any] | None, key: str, default: float) -> float:
         raw = (section or {}).get(key)
@@ -790,6 +802,65 @@ def create_app(
             return _error(503, "SHUTTING_DOWN")
         return JSONResponse({"ok": True, "job": _sanitize_job_for_api(job)}, status_code=202)
 
+    def _build_target_mismatch_response(*, expected_mode: str, parsed: Any) -> JSONResponse:
+        plat = str(getattr(parsed, "platform", "") or "").lower()
+        raw_kind = str(getattr(parsed, "target_kind", "") or "").lower()
+        detected_kind = "single" if raw_kind == "single" else "creator"
+        suggested_mode = "creator" if expected_mode == "single" else "single"
+        norm_url = str(getattr(parsed, "canonical_url", "") or getattr(parsed, "raw_url", "") or "").strip()
+        if suggested_mode == "creator":
+            msg = "检测到这是博主主页或播放列表链接，请切换到「博主主页批量采集」模式。"
+        else:
+            msg = "检测到这是单条视频或图文链接，请切换到「单条视频 / 图文精拆」模式。"
+        return JSONResponse(
+            status_code=400,
+            content={
+                "ok": False,
+                "code": "TARGET_KIND_MISMATCH",
+                "error": msg,
+                "detected_platform": plat,
+                "detected_target_kind": detected_kind,
+                "raw_target_kind": raw_kind or detected_kind,
+                "normalized_url": norm_url,
+                "suggested_mode": suggested_mode,
+            },
+        )
+
+    def _find_latest_paused_youtube_job() -> tuple[dict[str, Any] | None, bool]:
+        if db is None:
+            return None, False
+        try:
+            with db.readonly_connection(timeout_sec=1.0) as con:
+                row = con.execute(
+                    "SELECT * FROM capture_jobs WHERE status='paused_auth' AND platform='youtube' AND archived=0 "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+                return (dict(row) if row else None), True
+        except (sqlite3.Error, OSError) as exc:
+            logging.warning("只读查询挂起 YouTube 批次失败：%s", type(exc).__name__)
+            return None, False
+
+    def _find_paused_youtube_open_url() -> str:
+        job, _ok = _find_latest_paused_youtube_job()
+        if job and db is not None:
+            try:
+                with db.readonly_connection(timeout_sec=1.0) as con:
+                    item_row = con.execute(
+                        "SELECT canonical_url FROM capture_job_items WHERE job_id=? AND status='paused_auth' "
+                        "ORDER BY seq_index LIMIT 1",
+                        (job["job_id"],),
+                    ).fetchone()
+                    if item_row and item_row[0]:
+                        safe = is_safe_youtube_open_url(str(item_row[0]))
+                        if safe != "https://www.youtube.com":
+                            return safe
+            except (sqlite3.Error, OSError) as exc:
+                logging.warning("只读查询挂起 YouTube 条目链接失败：%s", type(exc).__name__)
+            cand = str(job.get("target_url") or "").strip()
+            if cand:
+                return is_safe_youtube_open_url(cand)
+        return "https://www.youtube.com"
+
     def _submit_capture(payload, kind=None, item_id=""):
         if not isinstance(payload, dict):
             return _error(400, "INVALID_CAPTURE")
@@ -818,7 +889,18 @@ def create_app(
                         raise ValueError(key)
             items = None
             name = str(payload.get("creator_name") or "")
-            kind = kind or payload.get("job_kind")
+            body_kind_raw = payload.get("job_kind")
+            body_kind = ""
+            if body_kind_raw is not None:
+                if not isinstance(body_kind_raw, str):
+                    raise ValueError("非法的 job_kind 参数")
+                body_kind = body_kind_raw.strip()
+                if body_kind not in ("single_capture", "creator_harvest", "redownload_media"):
+                    raise ValueError("非法的 job_kind 参数")
+                if kind is not None and body_kind != kind:
+                    raise ValueError("请求体 job_kind 与接口模式冲突")
+            route_kind = kind
+            kind = route_kind or (body_kind if body_kind else None)
             if kind == "redownload_media":
                 record = db.get_by_item_id(payload.get("work_uid") or item_id or payload.get("item_id"))
                 if not record:
@@ -837,11 +919,28 @@ def create_app(
                 parsed = adapter.parse_target(url)
                 platform = parsed.platform
                 target = parsed.target_kind
-                kind = kind or ("single_capture" if target == "single" else "creator_harvest")
-                if (not adapter.implemented or payload.get("platform", platform) != platform
-                        or payload.get("target_kind", target) != target
-                        or kind not in ("creator_harvest", "single_capture")
-                        or (target == "single") != (kind == "single_capture")):
+                explicit_kind_raw = kind
+                explicit_target_raw = payload.get("target_kind")
+                explicit_kind = "" if explicit_kind_raw is None else str(explicit_kind_raw).strip()
+                explicit_target = "" if explicit_target_raw is None else str(explicit_target_raw).strip()
+                if explicit_kind_raw is not None and explicit_kind not in ("single_capture", "creator_harvest"):
+                    raise ValueError("非法的 job_kind 参数")
+                if explicit_target_raw is not None and explicit_target not in ("single", "creator", "playlist"):
+                    raise ValueError("非法的 target_kind 参数")
+                if not adapter.implemented or payload.get("platform", platform) != platform:
+                    raise ValueError("目标类型或平台不匹配")
+                if explicit_kind:
+                    expected_mode = "single" if explicit_kind == "single_capture" else "creator"
+                    if (expected_mode == "single" and target != "single") or (expected_mode == "creator" and target == "single"):
+                        return _build_target_mismatch_response(expected_mode=expected_mode, parsed=parsed)
+                if explicit_target:
+                    expected_mode = "single" if explicit_target == "single" else "creator"
+                    if (expected_mode == "single" and target != "single") or (expected_mode == "creator" and target == "single"):
+                        return _build_target_mismatch_response(expected_mode=expected_mode, parsed=parsed)
+                    if explicit_target != target:
+                        raise ValueError("目标类型与链接精确类型不匹配")
+                kind = explicit_kind or ("single_capture" if target == "single" else "creator_harvest")
+                if kind not in ("creator_harvest", "single_capture") or (target == "single") != (kind == "single_capture"):
                     raise ValueError("目标类型或平台不匹配")
                 slug = "_singles" if target == "single" else _derive_safe_creator_slug(
                     payload.get("creator_slug", ""), name, parsed, url)
@@ -963,7 +1062,18 @@ def create_app(
             elif action == "resume":
                 if any(op["op_id"] in (job_id, "dispatch:" + job_id) for op in registry.snapshot()):
                     return _error(409, "ACTIVE_JOB_CONFLICT")
-                result = engine.resume(job_id)
+                opts = payload or {}
+                exp_status = opts.get("expected_status")
+                exp_gen = opts.get("expected_execution_gen")
+                if exp_status is not None and (not isinstance(exp_status, str) or not exp_status.strip()):
+                    return _error(400, "INVALID_JOB_OPTIONS", "expected_status")
+                if exp_gen is not None and type(exp_gen) is not int:
+                    return _error(400, "INVALID_JOB_OPTIONS", "expected_execution_gen")
+                result = engine.resume(
+                    job_id,
+                    expected_status=(exp_status.strip() if exp_status is not None else None),
+                    expected_execution_gen=exp_gen,
+                )
             elif action == "retry_failed":
                 with batch_jobs_lock:
                     if job["domain"] in domain_mutating:
@@ -1000,8 +1110,18 @@ def create_app(
         return _job_action(job_id, "pause")
 
     @app.post("/api/jobs/{job_id}/resume")
-    def resume_job(job_id: str):
-        return _job_action(job_id, "resume")
+    async def resume_job(job_id: str, request: Request):
+        opts: dict[str, Any] | None = None
+        raw = (await request.body()).strip()
+        if raw:
+            try:
+                parsed = _json.loads(raw.decode("utf-8"))
+            except Exception:
+                return _error(400, "INVALID_JOB_OPTIONS", "invalid JSON")
+            if not isinstance(parsed, dict):
+                return _error(400, "INVALID_JOB_OPTIONS", "expected object")
+            opts = parsed
+        return _job_action(job_id, "resume", payload=opts)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, archive: bool = False):
@@ -1221,17 +1341,32 @@ def create_app(
                         updated_at = datetime.fromtimestamp(cp.stat().st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
             except OSError:
                 has_cookies = False
+        paused_yt_job, query_ok = _find_latest_paused_youtube_job()
+        browser_stat = yt_browser_auth.status()
+        has_browser_profile = bool(browser_stat.get("has_profile"))
+        browser_open = bool(browser_stat.get("browser_open"))
+        verification_required = bool(
+            health_state["platform_verification_state"] == "required"
+            or health_state["cookie_health"] == "expired"
+        )
         return {
             "platform": "youtube",
             "status": "cookies_loaded" if has_cookies else "direct",
             "cookie_health": health_state["cookie_health"],
             "platform_verification_state": health_state["platform_verification_state"],
+            "verification_required": verification_required,
             "has_cookies": has_cookies,
+            "has_browser_profile": has_browser_profile,
+            "can_clear_auth": bool(has_cookies or has_browser_profile or browser_open),
             "cookies_count": cookies_count,
             "cookies_size_bytes": size_bytes,
             "updated_at": updated_at,
             "proxy_configured": bool(proxy_raw),
             "proxy_masked": mask_proxy_url(proxy_raw),
+            "browser_open": browser_open,
+            "browser_name": str(browser_stat.get("browser_name") or ""),
+            "paused_youtube_job_id": str(paused_yt_job.get("job_id") or "") if paused_yt_job else "",
+            "paused_job_query_ok": bool(query_ok),
         }
 
     @app.get("/api/auth/youtube/status")
@@ -1306,9 +1441,58 @@ def create_app(
         return JSONResponse({"ok": True, **_youtube_auth_status_payload()})
 
     @app.delete("/api/auth/youtube/cookies")
-    def delete_youtube_cookies() -> JSONResponse:
-        auth.delete()
-        return JSONResponse({"ok": True, **_youtube_auth_status_payload()})
+    async def delete_youtube_cookies(wipe_profile: bool = False) -> JSONResponse:
+        res = await run_in_threadpool(lambda: yt_browser_auth.clear_auth(wait_timeout=3.0, wipe_profile=bool(wipe_profile)))
+        sc = 200 if res.get("ok") else 409
+        return JSONResponse(status_code=sc, content={**res, **_youtube_auth_status_payload()})
+
+    @app.get("/api/youtube/browser/status")
+    def youtube_browser_status() -> dict[str, Any]:
+        return {"ok": True, **yt_browser_auth.status(), **_youtube_auth_status_payload()}
+
+    @app.post("/api/youtube/browser/open")
+    async def youtube_browser_open(request: Request) -> JSONResponse:
+        body: dict[str, Any] = {}
+        try:
+            raw = (await request.body()).strip()
+            if raw:
+                parsed_body = _json.loads(raw.decode("utf-8"))
+                if isinstance(parsed_body, dict):
+                    body = parsed_body
+        except Exception:
+            body = {}
+        req_url = str(body.get("target_url") or "").strip()
+        target_url = is_safe_youtube_open_url(req_url) if req_url else _find_paused_youtube_open_url()
+        try:
+            res = await run_in_threadpool(lambda: yt_browser_auth.open(target_url=target_url))
+            return JSONResponse({**res, **_youtube_auth_status_payload()})
+        except (FileNotFoundError, PathTraversalError, ValueError) as exc:
+            return JSONResponse(status_code=400, content={"ok": False, "code": "BROWSER_OPEN_FAILED", "error": str(exc)})
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"ok": False, "code": "BROWSER_OPEN_FAILED", "error": str(exc)})
+
+    @app.post("/api/youtube/browser/sync")
+    async def youtube_browser_sync(request: Request) -> JSONResponse:
+        allow_guest_pass = False
+        try:
+            raw = (await request.body()).strip()
+            if raw:
+                parsed_body = _json.loads(raw.decode("utf-8"))
+                if isinstance(parsed_body, dict):
+                    allow_guest_pass = bool(parsed_body.get("allow_guest_pass", False))
+        except Exception:
+            allow_guest_pass = False
+        res = await run_in_threadpool(lambda: yt_browser_auth.sync(allow_guest_pass=allow_guest_pass))
+        if not res.get("ok"):
+            sc = int(res.pop("status_code", 400))
+            return JSONResponse(status_code=sc, content={**res, **_youtube_auth_status_payload()})
+        return JSONResponse({**res, **_youtube_auth_status_payload()})
+
+    @app.post("/api/youtube/browser/close")
+    async def youtube_browser_close() -> JSONResponse:
+        res = await run_in_threadpool(lambda: yt_browser_auth.close(wait_timeout=3.0))
+        sc = 200 if res.get("ok") else 409
+        return JSONResponse(status_code=sc, content={**res, **_youtube_auth_status_payload()})
 
     @app.post("/api/auth/youtube/test")
     async def test_youtube_connectivity(request: Request) -> JSONResponse:
@@ -3162,13 +3346,23 @@ def create_app(
                 status_code=409,
                 content={"error": "当前专题正在执行移动或删除操作，请稍后重试。", "code": "TOPIC_LOCKED"},
             )
+        raw_url = str(payload.get("url") or "").strip()
+        try:
+            reg_pre = _build_registry()
+            adapter_pre = detect_platform_adapter(raw_url, reg_pre)
+            parsed_pre = adapter_pre.parse_target(raw_url)
+        except (ValueError, PathTraversalError, NotImplementedError) as exc:
+            _release_domain_distill(domain)
+            return JSONResponse(status_code=400, content={"ok": False, "code": "INVALID_CAPTURE", "error": str(exc)})
+        if parsed_pre.target_kind != "single":
+            _release_domain_distill(domain)
+            return _build_target_mismatch_response(expected_mode="single", parsed=parsed_pre)
         task_id, task_gen = task_state.begin_task(
             "single_capture", "resolving", "正在解析链接与作品信息...", current=1, total=4
         )
         proc_manager.reset_stop()
         task_closed = False
         try:
-            raw_url = str(payload.get("url") or "").strip()
             perspective = str(payload.get("perspective") or "domain_lens").strip()
             visual_demo = bool(payload.get("visual_demo", False))
             retain_raw = bool(payload.get("retain_raw_media", False))
@@ -3324,10 +3518,14 @@ def create_app(
             if cleaned:
                 return validate_safe_slug(f"{cleaned[:32]}_{platform}_{digest}", field_name="创作者")
         if platform == "youtube" and item_id:
-            cand = item_id.lstrip("@")
-            cand = re.sub(r"[^A-Za-z0-9._-]+", "_", cand).strip("._-")
+            cand = unquote(item_id).lstrip("@")
+            cand = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", cand).strip("._ ")
             if cand:
-                return validate_safe_slug(cand[:40] if cand.startswith("yt_") else f"yt_{cand[:36]}", field_name="创作者")
+                slug_core = cand[:40] if cand.startswith("yt_") else f"yt_{cand[:36]}"
+                try:
+                    return validate_safe_slug(slug_core, field_name="创作者")
+                except PathTraversalError:
+                    pass
         if platform == "douyin" and "/user/" in canon:
             sec = canon.split("/user/", 1)[1].split("/", 1)[0].strip()
             prefix = re.sub(r"[^A-Za-z0-9]+", "", sec)[:8]
@@ -3349,13 +3547,23 @@ def create_app(
                 status_code=409,
                 content={"error": "当前专题正在执行移动或删除操作，请稍后重试。", "code": "TOPIC_LOCKED"},
             )
+        raw_url = str(payload.get("url") or "").strip()
+        try:
+            reg_pre = _build_registry()
+            adapter_pre = detect_platform_adapter(raw_url, reg_pre)
+            parsed_pre = adapter_pre.parse_target(raw_url)
+        except (ValueError, PathTraversalError, NotImplementedError) as exc:
+            _release_domain_distill(domain)
+            return JSONResponse(status_code=400, content={"ok": False, "code": "INVALID_CAPTURE", "error": str(exc)})
+        if parsed_pre.target_kind == "single":
+            _release_domain_distill(domain)
+            return _build_target_mismatch_response(expected_mode="creator", parsed=parsed_pre)
         task_id, task_gen = task_state.begin_task(
             "creator_harvest", "discovering", "正在扫描创作者主页作品...", current=0, total=0
         )
         proc_manager.reset_stop()
         task_closed = False
         try:
-            raw_url = str(payload.get("url") or "").strip()
             reg = _build_registry()
             adapter = detect_platform_adapter(raw_url, reg)
             parsed = adapter.parse_target(raw_url)

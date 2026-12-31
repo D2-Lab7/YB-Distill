@@ -363,6 +363,21 @@ class StateDB:
             con.execute("BEGIN IMMEDIATE")
             yield con
 
+    @contextmanager
+    def readonly_connection(self, timeout_sec: float = 1.0):
+        """Open a lightweight read-only SQLite connection without acquiring BEGIN IMMEDIATE write lock."""
+        eff_timeout = max(0.05, float(timeout_sec))
+        busy_ms = max(50, int(eff_timeout * 1000))
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=eff_timeout)
+        try:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only=ON")
+            con.execute(f"PRAGMA busy_timeout={busy_ms}")
+            yield con
+        finally:
+            con.close()
+
     def _backup(self, con):
         self.backups_dir.mkdir(parents=True, exist_ok=True)
         stamp = f"{time.time_ns()}_{os.getpid()}_{secrets.token_hex(2)}"

@@ -76,6 +76,10 @@ class RuntimePaths:
     def youtube_auth_health_path(self) -> Path:
         return self.tmp_dir / "youtube_auth_health.json"
 
+    @property
+    def youtube_browser_profile_dir(self) -> Path:
+        return self.profile_dir / "youtube_browser"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.user_data_dir,

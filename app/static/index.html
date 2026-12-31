@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css?v=1.1.0" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.1.0" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.1.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.1" />
 </head>
 <body>
   <header class="topbar">
@@ -130,6 +130,11 @@
               <select id="singlePerspectiveSelect"></select>
             </label>
           </div>
+          <div class="capture-auth-hint" data-i18n="capture.auth_hint_inline">双平台公开视频默认免登录直采；遇风控验证会自动暂停，按提示弹窗登录一次即可原地接续。</div>
+          <div id="singleMismatchBar" class="mismatch-bar hidden" role="status">
+            <span id="singleMismatchText"></span>
+            <button class="btn btn-secondary btn-sm" id="btnSwitchToCreatorPane" type="button" data-i18n="capture.btn_switch_to_creator">切到博主主页批量采集并填入</button>
+          </div>
           <div class="checks-row">
             <label class="check"><input id="chkVisualDemo" type="checkbox" /> <span data-i18n="capture.chk_visual_demo">截取关键画面配在文字旁（适合软件演示 / 图表录屏）</span></label>
             <label class="check"><input id="chkRetainRaw" type="checkbox" /> <span data-i18n="capture.chk_retain_raw">保存原视频到本地</span></label>
@@ -176,6 +181,11 @@
               <input id="creatorNameInput" type="text" data-i18n-placeholder="capture.creator_name_placeholder" placeholder="例如：小王聊设计（留空自动生成）" />
             </label>
           </div>
+          <div class="capture-auth-hint" data-i18n="capture.auth_hint_inline">双平台公开视频默认免登录直采；遇风控验证会自动暂停，按提示弹窗登录一次即可原地接续。</div>
+          <div id="creatorMismatchBar" class="mismatch-bar hidden" role="status">
+            <span id="creatorMismatchText"></span>
+            <button class="btn btn-secondary btn-sm" id="btnSwitchToSinglePane" type="button" data-i18n="capture.btn_switch_to_single">切到单条视频精拆并填入</button>
+          </div>
           <div class="optional-box">
             <div class="optional-box-title" data-i18n="capture.creator_opts_title">采集范围与画面设置（可选，默认只追新作品）</div>
             <div class="grid-2">
@@ -216,6 +226,7 @@
                 <span class="badge" id="batchReportStatusBadge">-</span>
               </div>
               <div class="actions-row compact">
+                <button class="btn btn-primary btn-sm hidden" id="btnJobVerifyAuth" type="button" data-i18n="batch.btn_verify_yt">去登录 / 验证 YouTube</button>
                 <button class="btn btn-secondary btn-sm hidden" id="btnJobPause" type="button" data-i18n="batch.btn_pause">暂停批次</button>
                 <button class="btn btn-primary btn-sm hidden" id="btnJobResume" type="button" data-i18n="batch.btn_resume">继续批次</button>
                 <button class="btn btn-secondary btn-sm hidden" id="btnJobRetryFailed" type="button" data-i18n="batch.btn_retry_failed">补抓失败项</button>
@@ -227,6 +238,7 @@
             </div>
             <div id="batchAlertBanner" class="banner-warn hidden" style="margin-bottom: 10px;">
               <span id="batchAlertText"></span>
+              <button class="btn btn-primary btn-sm hidden" id="btnBatchBannerVerify" type="button" data-i18n="batch.btn_verify_yt">去登录 / 验证 YouTube</button>
             </div>
             <div class="batch-kpi-grid">
               <button class="batch-kpi" type="button" data-kpi-filter="all">
@@ -751,12 +763,12 @@
     </div>
   </div>
 
-  <!-- 弹窗：YouTube 连接与凭证管理 -->
+  <!-- 弹窗：YouTube 连接与登录管理 -->
   <div id="youtubeModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ytModalTitle">
     <div class="modal-card wide">
-      <h3 id="ytModalTitle" data-i18n="modal.yt_title">YouTube 连接与凭证管理</h3>
+      <h3 id="ytModalTitle" data-i18n="modal.yt_title">YouTube 连接与登录管理</h3>
       <div class="modal-section">
-        <h4 data-i18n="modal.yt_proxy_sec">1. YouTube 代理与连通性测试</h4>
+        <h4 data-i18n="modal.yt_proxy_sec">1. 网络代理与连通性测试</h4>
         <div class="input-with-btn" style="margin-bottom: 8px;">
           <input id="ytModalProxyInput" type="text" data-i18n-placeholder="modal.yt_proxy_placeholder" placeholder="不用代理或已开 TUN 全局模式可留空，如 http://127.0.0.1:7897" />
           <button class="btn btn-secondary btn-sm" id="btnDetectProxyYtModal" type="button" data-i18n="settings.btn_detect_proxy">一键读取本机代理</button>
@@ -768,25 +780,44 @@
         </div>
       </div>
       <div class="modal-section">
-        <h4 data-i18n="modal.yt_cookies_sec">2. cookies.txt 凭证（可选）</h4>
+        <h4 data-i18n="modal.yt_browser_sec">2. 浏览器弹窗登录（推荐）</h4>
+        <p class="yt-login-lead" data-i18n="modal.yt_browser_lead">公开视频默认免登录即可抓取；仅当节点触发 YouTube 人机验证，或需抓取年龄受限/会员视频时，打开下方隔离窗口登录一次即可长期复用。</p>
         <ol class="guide-steps">
-          <li data-i18n="modal.yt_guide_1">公开视频通常配合代理免登即可抓取，无需导入 cookies.txt。</li>
-          <li data-i18n="modal.yt_guide_2">仅当提示 Sign in to confirm you're not a bot 人机校验或抓受限视频时，用浏览器扩展（如 Get cookies.txt LOCALLY）导出 Netscape 格式 cookies.txt。</li>
-          <li data-i18n="modal.yt_guide_3">点击下方按钮上传；文件仅保存在本地 user_data/.local_profile/，绝不上传或写入诊断包。</li>
+          <li data-i18n="modal.yt_browser_step1">点击「打开浏览器登录 YouTube」，在弹出的隔离窗口完成登录。</li>
+          <li data-i18n="modal.yt_browser_step2">看到右上角头像后无需手动关浏览器，回此处点击「已完成登录，同步状态」，将自动保存并收起登录窗。</li>
         </ol>
         <div class="auth-status-bar" id="ytCookiesStatusBar" style="margin-bottom: 12px;">
           <div class="auth-status-left">
             <span class="status-dot dot-info" id="ytCookiesDot"></span>
-            <span id="ytCookiesStatusText" data-i18n="modal.yt_cookies_none">凭证状态：未挂载 cookies.txt（免登直连）</span>
+            <span id="ytCookiesStatusText" data-i18n="modal.yt_cookies_none">登录状态：免登直连（未保存登录账号）</span>
           </div>
         </div>
-        <input id="ytCookiesFileInput" type="file" accept=".txt" class="hidden" />
-        <div class="actions-row compact">
-          <button class="btn btn-secondary btn-sm" id="btnUploadYtCookies" type="button" data-i18n="modal.yt_btn_upload">导入 cookies.txt</button>
-          <button class="btn btn-link-danger btn-sm" id="btnClearYtCookies" type="button" data-i18n="modal.yt_btn_clear">一键清除凭证</button>
+        <div class="actions-row compact yt-login-actions">
+          <button class="btn btn-primary btn-sm" id="btnOpenYtBrowserLogin" type="button" data-i18n="modal.yt_btn_open_browser">打开浏览器登录 YouTube</button>
+          <button class="btn btn-secondary btn-sm" id="btnSyncYtBrowserLogin" type="button" data-i18n="modal.yt_btn_sync_browser">已完成登录，同步状态</button>
+          <button class="btn btn-secondary btn-sm hidden" id="btnCloseYtBrowserLogin" type="button" data-i18n="modal.yt_btn_close_browser">关闭登录窗</button>
+        </div>
+        <div class="actions-row compact" style="margin-top: 8px;">
+          <button class="btn btn-link-subtle btn-sm hidden" id="btnYtSkipLoginRetry" type="button" data-i18n="modal.yt_btn_skip_login_retry">我已换过干净代理节点，直接免登重试</button>
+          <span class="inline-test-result muted" id="ytBrowserActionResult"></span>
         </div>
       </div>
-      <div class="actions-row right">
+      <details id="ytAdvancedDetails" class="yt-advanced-details">
+        <summary data-i18n="modal.yt_adv_summary">高级备用方式（手动导入 cookies.txt / 清除登录状态）</summary>
+        <div class="yt-advanced-body">
+          <p class="card-sub" style="margin: 0 0 8px;" data-i18n="modal.yt_adv_desc">若无法使用弹窗登录，可手动导入浏览器导出的 Netscape 格式 cookies.txt。文件仅保存在本地 user_data/.local_profile/，绝不上传或写入诊断包。</p>
+          <label class="check check-compact" style="margin-bottom: 10px;">
+            <input id="chkYtGuestPass" type="checkbox" />
+            <span data-i18n="modal.yt_chk_guest_pass">允许免登同步（仅用于纯过验证码、不登录账号场景）</span>
+          </label>
+          <input id="ytCookiesFileInput" type="file" accept=".txt" class="hidden" />
+          <div class="actions-row compact">
+            <button class="btn btn-secondary btn-sm" id="btnUploadYtCookies" type="button" data-i18n="modal.yt_btn_upload">导入 cookies.txt</button>
+            <button class="btn btn-link-danger btn-sm" id="btnClearYtCookies" type="button" data-i18n="modal.yt_btn_clear">一键清除登录状态</button>
+          </div>
+        </div>
+      </details>
+      <div class="actions-row right" style="margin-top: 12px;">
         <button class="btn btn-secondary" id="btnCloseYoutubeModal" type="button" data-i18n="common.close">关闭</button>
       </div>
     </div>
@@ -1005,7 +1036,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=1.1.0"></script>
-  <script src="/static/app.js?v=1.1.0"></script>
+  <script src="/static/i18n.js?v=1.1.1"></script>
+  <script src="/static/app.js?v=1.1.1"></script>
 </body>
 </html>

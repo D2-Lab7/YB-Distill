@@ -1,13 +1,14 @@
-# PROJECT_STATE · YB-Distill (`v1.1.0` 正式发布态)
+# PROJECT_STATE · YB-Distill (`v1.1.1` 本地热测验收态)
 
 - **项目名称**：`YB-Distill`（元宝视频知识蒸馏工坊）
 - **出品方**：`D² Lab` (`328608614+D2-Lab7@users.noreply.github.com`)
-- **发布基线**：`v1.1.0`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`main` 分支合入并发布 `Latest` Release）
-- **正式便携包**：`dist/YB-Distill-v1.1.0-win64-portable.zip`
+- **当前开发基线**：`v1.1.1`（本地分支 `feat/v1.1.1`，基于公开 `main` 节点 `71fe76e`；**暂未封包、暂未推送、未操作 Release**）
+- **上个正式发布基线**：`v1.1.0`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`Latest` Release）
+- **正式便携包（`v1.1.0` 基线；`v1.1.1` 待真机验收后封包）**：`dist/YB-Distill-v1.1.0-win64-portable.zip`
   - **体积**：`356.68 MB`（`374,004,095 bytes`，低于 `500 MB` 硬上限）
   - **SHA-256**：`a2333bd82db4921d8b31763e5aa222f8e78d6e2cf55304e118fafd27ce1e544c`
   - **增强内存扫描**：`5,542` 个条目，零 `.pyc/.pyo/__pycache__`、零 `user_data/` 残留、零宿主机绝对路径/用户名、零密钥与历史代号残留
-- **正式标准安装包（Inno Setup 6.7.4）**：`dist/YB-Distill-v1.1.0-win64-setup.exe`
+- **正式标准安装包（`v1.1.0` 基线；Inno Setup 6.7.4）**：`dist/YB-Distill-v1.1.0-win64-setup.exe`
   - **体积**：`312.47 MB`（`327,651,589 bytes`，低于 `500 MB` 硬上限）
   - **SHA-256**：`d515a132a4f63f5f57fe81cf200302591165aa1ba797a679752969d618283128`
   - **编译链**：官方签名版 `Inno Setup 6.7.4`（免提权便携提取至 `.tools/InnoSetup6/ISCC.exe`，`PrivilegesRequired=lowest`，`AppId={{8D27B110-D207-4B7A-9E11-D2LAB7YBDIST}`）
@@ -28,7 +29,15 @@
 
 ---
 
-## 2. `v1.1.0` 核心交付摘要
+## 2. `v1.1.1` 本轮核心交付摘要（本地热测验收态）
+
+1. **YouTube 原生隔离浏览器弹窗登录（`app/corpus_factory/adapters/youtube/browser_auth.py`）**：纯标准库直连回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、零 `Runtime.enable` / `Page.enable`、强制绕过系统代理并校验回环端口，零新增 pip 依赖，`portable_build_lock.json` 保持 56 包）。自动继承 `youtube_proxy`，隔离 Profile 位于 `user_data/.local_profile/youtube_browser`；同步提取 Cookie 后按 `MozillaCookieJar` / `YoutubeDLCookieJar` 双兼容规范（会话 Cookie 过期列空串 `""`）原子落盘并立即发送 `Browser.close` 自动收起窗口防后台轮换；接入桌面两阶段关窗、`server.py` 停机与一键清除凭证。
+2. **安全脱敏、只读查询与并发一致加固**：`security.py` 增补回环 WebSocket / 调试端口与 YouTube 会话 Cookie 脱敏；`StateDB.readonly_connection()` 采用 `?mode=ro` + `PRAGMA query_only=ON`；`save_verified_cookies()` 强化备份失败阻断、`_cas()` 校验与回滚 Fail-Loud；`clear_auth()` / `_wipe_profile_dir()` 与 `sync()` 通过操作锁与 `_session_gen` 串行隔离，避免并发误报与目录残留。
+3. **中文频道 URL 解码与 `TARGET_KIND_MISMATCH` 智能切页**：双平台解析器安全解码百分号编码路径并保持规范 URL 幂等（保留可读中文 `creator_slug`）；单条/主页接口严格校验 `job_kind` / `target_kind` 并返回结构化 `TARGET_KIND_MISMATCH`，前端提供一键切页带入并消除假进度条。
+4. **前端 4 处体验闭环**：重构 `#youtubeModal`（推荐弹窗登录默认展开、`cookies.txt` 折叠至 `<details>`，待验证挂起任务自动升级「同步并继续采集」）；批次战报与黄条新增平台直达按钮，弹窗冻结目标批次 `execution_gen` 并原子校验 `expected_status`；修复继续按钮 `PointerEvent` 误传；未完成条目交付形态统一显示 `—` 并隐藏无效操作按钮；同步补齐双平台免登直采预期提示。
+5. **待办边界**：本轮仅完成本地提交与桌面窗口平滑热更，供主理人真机验证 YouTube 弹窗登录；点头前严禁执行 `build_portable.ps1` / `build_installer.ps1` / `git push` / GitHub Release。
+
+### `v1.1.0` 已发布基线摘要
 
 1. **独立 Windows 桌面应用（`pywebview==6.1` + WebView2）**：`desktop.py`、`desktop_bridge.py`、`desktop_tray.py`、`window_state.py`。空白占位页初始化屏障 + 单次 `<boot_ticket>` + 内存级 `X-YB-Session-Token`；两阶段关窗状态机覆盖 6 类在途作业与 `DRAIN_BLOCKED` 守卫；WinForms STA 托盘（`<= 63` 字符）与原生选目录 / 「另存为」导出；`--headless-server` 预检前分流兼容自动化与调试。
 2. **黄金 `1400×920` DPI 居中窗口与零废滚动条桌面壳**：`window_state.py` 升级 `SCHEMA_VERSION = 3` 自动淘汰旧版偏小窗口并做 `pywebview==6.1` DIP 预补偿；固定顶栏/页签栏 + 独立 `.workspace-scroll` 滚动区与 6px 极简桌面滚动条，`tokens.css` 严格 `0 diff`。
@@ -39,15 +48,16 @@
 
 ---
 
-## 3. Stage 6 终版验证与 Gate 4 / C26 实测总表
+## 3. `v1.1.1` 本轮验证与审计汇总（及 `v1.1.0` 净室基线）
 
 | 门禁项 | 实测结果 |
 | --- | --- |
-| 静态与规范门禁（`git diff --check`、`tokens.css` `0 diff`、`node --check`、PS AST、Emoji/版本一致性、56 包清单） | `PASS`（ExitCode `0`） |
-| 宿主机全量 `pytest -q`（含零 Emoji、令牌守卫、双语词典、Playwright 无控制台错与无废滚动条） | `397 passed` + 修复本文件 1 处盘符路径后 `test_repo_generic_privacy_and_drive_path_scan` `1 passed`（总计 `398 / 398 PASS`） |
-| `.pyc / .pyo` 字节码零污染 | `app/` 与 `tests/` 下 `0` 个 |
-| 门面实拍图（`1400×900` Edge 无头实拍，逐张 `high` 目视核验） | 4 张全部更新且 SHA-256 互异、零遮挡、零 Emoji |
-| 便携包构建与增强内存扫描（`build_portable.ps1`） | `374,004,095 bytes`（`356.68 MB`），`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS` |
+| `v1.1.1` 原生 Edge CDP 回环探针 | `PASS`（`Edg/159.0.4402.78`，`MozillaCookieJar` / `yt-dlp` 解析通过，`Browser.close` 0.36s 退出，临时目录已清理） |
+| `v1.1.1` 静态门禁（`tokens.css` `0 diff`、`node --check`、版本 `1.1.1`、56 锁定包零新增） | `PASS` |
+| `v1.1.1` 宿主机全量 `pytest -q`（含新增 `test_v111_youtube_browser_and_ux.py` 与更新后的 Playwright UI 门禁） | **`425 passed` (`205.02s`, `PYTEST_RC=0`)** |
+| `v1.1.1` 字节码零污染（`app/` 与 `tests/`） | `PYC_COUNT=0` |
+| `v1.1.1` Codex 独立只读审计（Standard 1x，`medium`，2+1 三轮上限） | R1 FAIL (0/3/6/3) → R2 FAIL (0/2/4/2) → R3 收口 **`0 P0 / 0 P1 / 1 P2 / 0 P3`**（R3 唯一 P2 `_wipe_profile_dir` `FileNotFoundError` 复查根目录已补 3 行修复 + 确定性回归测试，未启动第 4 轮审计） |
+| `v1.1.0` 便携包构建与增强内存扫描（`build_portable.ps1`） | `374,004,095 bytes`（`356.68 MB`），`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS` |
 | Gate 4 桌面模式净室 + C26 真 `v1.0.2 -> v1.1.0` 升级 | **`ALL_PASS`**（报告 `20261230T213442Z`，`window_ready=true`，401 令牌防护，单实例唤醒，`ExitCode=11` 旧版拦截，`uv=2`、`integrity_check=ok`、备份 `quick_check=ok`、10 项业务文件哈希 100% 一致） |
 | Gate 4 无头模式净室 + C26 真 `v1.0.2 -> v1.1.0` 升级 | **`ALL_PASS`**（报告 `20261230T213540Z`，`/api/health` 200，CPU 降级，单实例唤醒，`ExitCode=11` 旧版拦截，`uv=2`、`integrity_check=ok`、备份 `quick_check=ok`、10 项业务文件哈希 100% 一致） |
 | Gate 5 标准安装包五步全生命周期净室（`verify_installer_cleanroom.ps1`） | **`ALL_PASS`**（报告 `2026-12-30T22:28:46Z`：Step 1 静默安装+注册表+零快捷方式+零 `.pyc`；Step 2 冷启动 `window_ready=true`+`FTS5=True`+在线防覆盖拦截 `ExitCode=7`；Step 3 覆盖升级保 `user_data` 与 `state.db`；Step 4 `/KEEPUSERDATA=1` 卸载保留数据；Step 5 重装接续+NTFS 目录联接防越界误删+`/WIPEUSERDATA=1` 彻底清除与宿主机零残留） |
