@@ -37,7 +37,7 @@ if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -ne $AuthVersion) 
     throw "拒绝通过参数覆盖与 __version__ 不一致的版本号：param=$Version auth=$AuthVersion"
 }
 $Version = $AuthVersion
-$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.3.0" }
+$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.4.0" }
 
 $LockPath = Join-Path $PSScriptRoot "portable_build_lock.json"
 if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {

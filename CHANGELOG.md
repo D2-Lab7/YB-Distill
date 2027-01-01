@@ -2,6 +2,20 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.1.4] - 2027-01-01
+
+### YouTube 两阶段字幕直通 + 失效 Cookie 无感免登回退 + 音视频分流与纯画面升级 + Whisper 阶段与超时韧性
+- **YouTube 两阶段精准单轨字幕提取（根治 `HTTP 429` 自动翻译风暴）**：
+  - Pass 1 仅拉取人工高质量字幕（`--write-subs --write-info-json`），彻底消除同时传 `--write-auto-subs` 与宽通配符触发跨语种自动翻译轨 `HTTP 429` 并丢弃已落盘主 VTT 的问题；同调用若副语种报错（`rc=1`）仍保留并按优先级逐个解析已落盘的有效主 VTT；
+  - Pass 2（仅当无人工字幕时）解析 `info.json` 严格剔除复合翻译键及含 `tlang=` 查询参数的翻译 URL，优先拉取唯一 1 条原生 `*-orig` 自动字幕（`info.json` 损坏按 Fail-Loud 返回 `parse_failed`）。
+- **失效/轮换 `cookies.txt` 隔离副本防污染与 `web_embedded` 无感免登回退**：
+  - 向 `yt-dlp` 仅传递临时隔离副本（创建失败按 `YT_COOKIE_SNAPSHOT_FAILED` Fail-Loud 拦截，严禁直传正式凭证文件），防止 `yt-dlp` 退出回写 Set-Cookie 篡改 SHA-256 而导致 `mark_expired()` 静默失效；
+  - 健康状态判定仅扫描可信 `stderr`（绝不误扫频道列表或元数据 JSON 正文）；检出浏览器轮换失效（`cookies are no longer valid` / `rotated in the browser`）时立即诚实标记 `expired` 并跳过后续失效凭证发送，同时自动以无 Cookie + `youtube:player_client=web_embedded,android_vr,ios,mweb,tv` 回退重试 1 次，免登无感捕获公开视频（实网已验证在旧凭证失效与无凭证条件下均可稳定抓取字幕与媒体流）；
+  - 独立检测 `rc=0` 软认证警告（含与 JS 运行时告警混合出现、分页空响应及媒体零产物场景），严禁误判为 `no_tracks` 而盲进 `download_media` 二次撞墙。
+- **错误摘要 `ERROR:` 优先与敏感参数脱敏增强**：重构 `_build_priority_error_summary()` 将显式 `ERROR:`、认证警告、关键警告与普通警告独立分层去重并限制单行长度，保留头部真实报错原因；`security.py` 增补 URL `pot`/`sig`/`lsig`/`signature`/`auth` 查询参数与 JSON 复数 `"cookies"` 字段脱敏规则。
+- **媒体选流分流与纯音轨 `visual_only` 自动升级视频流**：`download_media` 按需求切换 `audio_only=True`（`ba[ext=m4a]/ba/b`）与合并视频流（`bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b --merge-output-format mp4`），严格过滤 `.f137.mp4` 等中间分轨文件；当纯音轨经 Whisper 判定为低人声 `visual_only` 时，抛出 `VisualOnlyNeedsVideoError` 由任务引擎自动补下完整视频流提取关键画面帧并归档原片，杜绝空内容静默入库。
+- **Whisper 首次下载超时预算、停滞保护与实时阶段透传**：无外部硬截止时为未缓存模型额外预留 `600s` 下载窗口并按目标模型缓存目录增长动态续期，下载期停滞保护不再受限于音频时长 `> 600s`，`auto` 运行时 CUDA 回退 CPU 后自动按 CPU 预算延展推理时间；`ActiveWorkRegistry`、`/api/system/status` 与 `/api/jobs/{job_id}` 排除 `dispatch:` 占位项并透传 `active_item_stage`/`active_model_id`，前端批量进度条与 `i18n.js` 完整对称展示 `subtitle_fetch`/`media_download`/`asr_transcribe`/`visual_extract`/`whisper_downloading`/`publishing` 等实时子阶段。
+
 ## [1.1.3] - 2027-01-01
 
 ### YouTube 流解密修复（内置 Deno 与 `yt-dlp-ejs`）+ 脱敏运行日志 + 原生诊断包另存为 + CUDA 动态库自动降级保护

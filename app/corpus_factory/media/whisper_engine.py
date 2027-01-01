@@ -300,6 +300,36 @@ def process_cpu_seconds():
     return (ticks[2].value + ticks[3].value) / 10_000_000
 
 
+def _target_model_cache_dir(model_id: str, model_cache_dir: Path | None) -> Path | None:
+    if model_cache_dir is None:
+        return None
+    repo_id = _resolve_whisper_repo_id(model_id)
+    if not repo_id:
+        return Path(model_cache_dir)
+    folder_name = f"models--{repo_id.replace('/', '--')}"
+    base = Path(model_cache_dir)
+    for cand in (base / folder_name, base / "hub" / folder_name):
+        if cand.exists():
+            return cand
+    return base / "hub" / folder_name
+
+
+def _dir_size_bytes(path: Path | None) -> int:
+    if path is None or not path.exists():
+        return 0
+    total = 0
+    try:
+        for p in path.rglob("*"):
+            if p.is_file():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
 def transcribe_wav_with_vad(
     wav_path: Path,
     *,
@@ -320,10 +350,27 @@ def transcribe_wav_with_vad(
         raise InterruptedError("转写已取消")
     with wave.open(str(wav_path), "rb") as wav:
         duration = wav.getnframes() / wav.getframerate()
-    deadline = (start + max(180, min(1800, 3 * duration))
-                if observation_deadline is None else observation_deadline)
+    explicit_deadline = observation_deadline is not None
+    if not explicit_deadline:
+        model_cached = True if whisper_runner is not None else is_whisper_model_cached(model_id, model_cache_dir)
+        eff_dev = "cpu"
+        if whisper_runner is None and (device_mode or "auto").strip().lower() != "cpu":
+            if probe_compute_environment((device_mode or "auto").strip().lower()).get("effective_device") == "cuda":
+                eff_dev = "cuda"
+        download_budget = 0.0 if model_cached else 600.0
+        infer_budget = max(180.0, min(1800.0, 3.0 * duration)) if eff_dev == "cuda" else max(360.0, min(3600.0, 8.0 * duration))
+        deadline = start + download_budget + infer_budget
+    else:
+        eff_dev = "cpu"
+        deadline = observation_deadline
     aborted = threading.Event()
+    cpu_fallback_event = threading.Event()
+    cpu_budget_applied = (eff_dev == "cpu")
     last = start
+    current_stage = [""]
+    last_cache_check = start
+    watch_cache_dir = _target_model_cache_dir(model_id, model_cache_dir) if not explicit_deadline else None
+    last_cache_bytes = _dir_size_bytes(watch_cache_dir)
 
     def check():
         if aborted.is_set() or (cancel_event and cancel_event.is_set()):
@@ -332,8 +379,13 @@ def transcribe_wav_with_vad(
             raise TimeoutError("PROC_HARD_TIMEOUT")
 
     def heartbeat(stage, payload):
-        nonlocal last
+        nonlocal last, watch_cache_dir
         check()
+        current_stage[0] = str(stage or "")
+        if payload and payload.get("fallback_to_cpu"):
+            cpu_fallback_event.set()
+        if current_stage[0] == "whisper_downloading" and not explicit_deadline:
+            watch_cache_dir = _target_model_cache_dir(model_id, model_cache_dir)
         last = time.monotonic()
         if progress_cb:
             progress_cb(stage, payload)
@@ -346,12 +398,23 @@ def transcribe_wav_with_vad(
                              model_cache_dir, model_mirror, whisper_runner, heartbeat, check)
         try:
             while not wait([future], timeout=0.2).done:
+                now = time.monotonic()
+                if not explicit_deadline and not cpu_budget_applied and cpu_fallback_event.is_set():
+                    cpu_budget_applied = True
+                    cpu_infer_budget = max(360.0, min(3600.0, 8.0 * duration))
+                    deadline = max(deadline, now + cpu_infer_budget)
                 check()
                 current = process_cpu_seconds()
                 if current - cpu >= 0.02:
-                    last = time.monotonic()
+                    last = now
                     cpu = current
-                if duration > 600 and time.monotonic() - last > stall_timeout:
+                if current_stage[0] == "whisper_downloading" and now - last_cache_check >= 2.0:
+                    last_cache_check = now
+                    cur_bytes = _dir_size_bytes(watch_cache_dir)
+                    if cur_bytes > last_cache_bytes:
+                        last_cache_bytes = cur_bytes
+                        last = now
+                if (duration > 600 or current_stage[0] == "whisper_downloading") and now - last > stall_timeout:
                     raise TimeoutError("PROC_STALL_TIMEOUT")
             check()
             return future.result()
@@ -445,7 +508,8 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
 
     compute_type = (str(hw.get("cuda_compute_type") or "") or "float16") if eff_device == "cuda" else "int8"
     dl_root = str(model_cache_dir) if model_cache_dir else None
-    if not (os.environ.get("HF_ENDPOINT") or "").strip():
+    cur_hf_endpoint = (os.environ.get("HF_ENDPOINT") or "").strip()
+    if not cur_hf_endpoint or cur_hf_endpoint in MIRROR_ENDPOINTS.values():
         apply_hf_mirror_endpoint(model_mirror)
 
     try:
@@ -506,6 +570,7 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
                     "whisper_loading",
                     {
                         "model_id": model_id,
+                        "fallback_to_cpu": True,
                         "message": f"CUDA 运行库缺失，已自动切换为 CPU 模式（{model_id}）...",
                     },
                 )

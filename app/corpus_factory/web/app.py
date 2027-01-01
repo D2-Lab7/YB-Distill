@@ -1020,8 +1020,16 @@ def create_app(
             kpi = {k + "_count": job[k + "_count"] for k in ITEM_ALLOWED_TRANSITIONS}
             kpi["difference"] = job["total_discovered"] - sum(kpi.values())
             kpi["total_discovered"] = job["total_discovered"]
+            job_out = _sanitize_job_for_api(job)
+            if isinstance(job_out, dict):
+                reg_match = next(
+                    (op for op in registry.snapshot() if str(op.get("op_id") or "") == str(job_id)),
+                    None,
+                )
+                job_out["active_item_stage"] = str(reg_match.get("last_stage") or "") if reg_match else ""
+                job_out["active_model_id"] = str(reg_match.get("model_id") or "") if reg_match else ""
             return dict(
-                ok=True, job=_sanitize_job_for_api(job), kpi=kpi, items=items,
+                ok=True, job=job_out, kpi=kpi, items=items,
                 offset=offset, limit=limit, total=job["total_discovered"],
                 filtered_total=filtered_total, status_filter=clean_status or "all",
             )
@@ -1190,14 +1198,39 @@ def create_app(
             disk_info = {"free_gb": 0.0, "total_gb": 0.0, "min_free_disk_gb": min_gb, "low": True, "warning": str(exc)}
         # P2-02: Derive unified runtime task state from TaskRuntimeState + ActiveWorkRegistry + active jobs
         task_dict = task_state.to_dict()
+        reg_ops = registry.snapshot()
+        exec_ops = [op for op in reg_ops if not str(op.get("op_id") or "").startswith("dispatch:")]
+        chosen_op = exec_ops[0] if exec_ops else (reg_ops[0] if reg_ops else None)
         if task_dict.get("status") != "running":
-            reg_ops = registry.snapshot()
-            if reg_ops:
-                first_op = reg_ops[0]
+            if chosen_op is not None:
+                op_stage = str(chosen_op.get("last_stage") or "running")
                 task_dict["status"] = "running"
-                task_dict["task_kind"] = str(first_op.get("op_kind") or "capture_job")
-                task_dict["stage"] = str(first_op.get("last_stage") or "running")
-                task_dict["message"] = f"正在执行 {len(reg_ops)} 项后台任务..."
+                task_dict["task_kind"] = str(chosen_op.get("op_kind") or "capture_job")
+                task_dict["stage"] = op_stage
+                task_dict["whisper_downloading"] = (op_stage == "whisper_downloading")
+                task_dict["model_id"] = str(
+                    chosen_op.get("model_id") or (cfg.get("compute") or {}).get("whisper_model") or ""
+                )
+                task_dict["message"] = f"正在执行 {len(exec_ops) or len(reg_ops)} 项后台任务..."
+                raw_op_id = str(chosen_op.get("op_id") or "")
+                op_id = raw_op_id[len("dispatch:"):] if raw_op_id.startswith("dispatch:") else raw_op_id
+                if op_id:
+                    with db.transaction() as con:
+                        op_job = con.execute(
+                            "SELECT * FROM capture_jobs WHERE job_id=?",
+                            (op_id,),
+                        ).fetchone()
+                    if op_job:
+                        done_n = (
+                            int(op_job["succeeded_count"] or 0)
+                            + int(op_job["skipped_existing_count"] or 0)
+                            + int(op_job["skipped_permanent_count"] or 0)
+                            + int(op_job["failed_retryable_count"] or 0)
+                            + int(op_job["failed_fatal_count"] or 0)
+                            + int(op_job["cancelled_count"] or 0)
+                        )
+                        task_dict["current"] = done_n
+                        task_dict["total"] = int(op_job["total_discovered"] or 0)
             else:
                 with db.transaction() as con:
                     active_job = con.execute(

@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.1.3', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.1.4', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
