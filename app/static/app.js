@@ -276,12 +276,23 @@
   }
 
   function formatErrorReason(errCode, fallbackMsg = "") {
+    const rawDetail = String(fallbackMsg || "").replace(/\s+/g, " ").trim();
+    const cleanedDetail = errCode
+      ? rawDetail.replace(new RegExp(`^${String(errCode).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:：]?\\s*`, "i"), "").trim()
+      : rawDetail;
+    const shortDetail = cleanedDetail.length > 120 ? cleanedDetail.slice(0, 117) + "..." : cleanedDetail;
     if (errCode) {
       const key = `err.${errCode}`;
       const dict = (window.YB_I18N && window.YB_I18N[state.lang]) || {};
-      if (dict[key]) return t(key);
+      if (dict[key]) {
+        const base = t(key);
+        if (shortDetail && shortDetail.toUpperCase() !== String(errCode).toUpperCase() && !base.includes(shortDetail)) {
+          return `${base}（${shortDetail}）`;
+        }
+        return base;
+      }
     }
-    return String(fallbackMsg || errCode || "");
+    return shortDetail || String(errCode || "");
   }
 
   const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
@@ -741,12 +752,20 @@
     if (targetInput) setTimeout(() => targetInput.focus(), 180);
   }
 
+  function formatGpuShortModel(name) {
+    const raw = String(name || "").replace(/\s+/g, " ").trim();
+    if (!raw) return "";
+    const stripped = raw.replace(/^(?:NVIDIA\s+Corporation\s+|NVIDIA\s+GeForce\s+|NVIDIA\s+|GeForce\s+)/i, "").trim() || raw;
+    return stripped.length > 18 ? stripped.slice(0, 17).trimEnd() + "…" : stripped;
+  }
+
   function renderGpuChip(hw) {
     state._lastHardware = hw;
     const gpuChip = $("chipGpu");
     if (!gpuChip || !hw) return;
     if (hw.gpu_present && hw.effective_device === "cuda") {
-      gpuChip.textContent = t("topbar.gpu_cuda");
+      const shortModel = String(hw.gpu_short_name || "").trim() || formatGpuShortModel(hw.gpu_name);
+      gpuChip.textContent = shortModel ? t("topbar.gpu_cuda_model", { model: shortModel }) : t("topbar.gpu_cuda");
       gpuChip.title = t("topbar.gpu_tooltip_cuda", {
         name: hw.gpu_name || "CUDA GPU",
         free: hw.vram_free_mb || 0,
@@ -755,9 +774,15 @@
       gpuChip.className = "chip chip-ok";
     } else {
       gpuChip.textContent = t("topbar.gpu_cpu");
-      gpuChip.title = t("topbar.gpu_tooltip_cpu", {
-        detail: hw.cuda_detail || hw.gpu_name || "CPU",
-      });
+      if (hw.gpu_present && (hw.cuda_runtime_missing || /cublas|CUDA 12/i.test(String(hw.cuda_detail || hw.warning || "")))) {
+        gpuChip.title = t("topbar.gpu_tooltip_cpu_fallback", {
+          name: hw.gpu_name || "NVIDIA GPU",
+        });
+      } else {
+        gpuChip.title = t("topbar.gpu_tooltip_cpu", {
+          detail: hw.cuda_detail || hw.gpu_name || "CPU",
+        });
+      }
       gpuChip.className = "chip";
     }
   }
@@ -1768,7 +1793,7 @@
       actionHtml += `<button class="btn btn-link-danger btn-sm" data-delete-uid="${escapeHtml(it.work_uid)}" data-delete-title="${escapeHtml(it.title || it.item_id)}" type="button">${escapeHtml(t("capture.action_delete"))}</button>`;
       return `
         <tr>
-          <td><strong>${escapeHtml(it.title || it.item_id)}</strong>${it.error_code ? `<div class="muted">${escapeHtml(formatErrorReason(it.error_code, it.error_message))}</div>` : ""}</td>
+          <td><strong>${escapeHtml(it.title || it.item_id)}</strong>${(it.error_code || it.error_message) ? `<div class="muted">${escapeHtml(formatErrorReason(it.error_code, it.error_message))}</div>` : ""}</td>
           <td><span class="badge">${escapeHtml(domName)}</span></td>
           <td>${escapeHtml(pName)}</td>
           <td><span class="badge pending">${escapeHtml(cName)}</span></td>
@@ -4033,6 +4058,22 @@
     });
 
     $("btnExportDiag").addEventListener("click", async () => {
+      if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.save_export_file === "function") {
+        try {
+          const res = await window.pywebview.api.save_export_file("diagnostics", {});
+          if (res && res.cancelled) {
+            return;
+          }
+          if (res && res.ok && res.saved !== false) {
+            showToastWithReveal(t("desktop.export_saved", { name: res.filename || "yb_distill_diagnostics.zip" }), res.allowlist_id);
+          } else {
+            showToast((res && res.error) || "Export failed", true);
+          }
+        } catch (err) {
+          showToast(formatErr(err), true);
+        }
+        return;
+      }
       try {
         const resp = await apiFetch("/api/diagnostics/export", { method: "POST" });
         const blob = await resp.blob();

@@ -5,7 +5,7 @@
     1. 从 app/corpus_factory/__init__.py::__version__ 读取唯一权威版本号；
     2. 校验已发布的便携包 .zip 与 .sha256 严格一致；
     3. 解压至仓库内忽略目录 dist/_build_tmp/，复核 0 .pyc / 0 user_data 文件 /
-       BUILD_MANIFEST / 3 桥接 DLL / FFmpeg / FFprobe / 56 锁定包 / SQLite FTS5；
+       BUILD_MANIFEST / 3 桥接 DLL / FFmpeg / FFprobe / 内置 JS Runtime / 57 锁定包 / SQLite FTS5；
     4. 更新适配双形态说明的《首次使用必读（1分钟上手）.txt》（UTF-8 BOM）；
     5. 调用 ISCC.exe 编译 scripts/installer.iss 生成单文件 setup.exe 与配套 .sha256。
 #>
@@ -99,7 +99,7 @@ try {
         Remove-Item -LiteralPath $StageUserData -Recurse -Force
     }
 
-    # 复核 BUILD_MANIFEST、锁定依赖（56 包）、桥接 DLL、媒体二进制与 SQLite FTS5
+    # 复核 BUILD_MANIFEST、锁定依赖（57 包）、桥接 DLL、媒体二进制、JS Runtime 与 SQLite FTS5
     $LockPath = Join-Path $PSScriptRoot "portable_build_lock.json"
     $ManifestPath = Join-Path $AppDir "BUILD_MANIFEST.json"
     if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {
@@ -140,6 +140,35 @@ try {
     if ($FfprobeSha -ne ([string]$BuildLock.ffprobe_sha256).ToLowerInvariant() -or $FfprobeSha -ne ([string]$Manifest.ffprobe_sha256).ToLowerInvariant()) {
         throw "ffprobe.exe SHA-256 与锁定清单/BUILD_MANIFEST 不一致。"
     }
+    $JsBinName = [string]$BuildLock.js_runtime_binary
+    $JsBinPath = Join-Path $AppDir "bin\$JsBinName"
+    if (-not (Test-Path -LiteralPath $JsBinPath -PathType Leaf)) {
+        throw "缺少内置 JS Runtime：$JsBinPath"
+    }
+    $JsBinSha = (Get-FileHash -LiteralPath $JsBinPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($JsBinSha -ne ([string]$BuildLock.js_runtime_sha256).ToLowerInvariant() -or $JsBinSha -ne ([string]$Manifest.js_runtime_sha256).ToLowerInvariant()) {
+        throw "$JsBinName SHA-256 与锁定清单/BUILD_MANIFEST 不一致。"
+    }
+    $LockSha = (Get-FileHash -LiteralPath $LockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([string]$Manifest.lockfile_sha256 -ne $LockSha) {
+        throw "BUILD_MANIFEST lockfile_sha256 与当前 portable_build_lock.json 不一致。"
+    }
+    if ([string]$Manifest.js_runtime_version -ne [string]$BuildLock.js_runtime_version) {
+        throw "BUILD_MANIFEST js_runtime_version 与锁定清单不一致（manifest=$($Manifest.js_runtime_version) lock=$($BuildLock.js_runtime_version)）。"
+    }
+    if ([string]$Manifest.yt_dlp_ejs_version -ne [string]$BuildLock.yt_dlp_ejs_version) {
+        throw "BUILD_MANIFEST yt_dlp_ejs_version 与锁定清单不一致（manifest=$($Manifest.yt_dlp_ejs_version) lock=$($BuildLock.yt_dlp_ejs_version)）。"
+    }
+    if ([string]$BuildLock.js_runtime_name -eq "deno") {
+        $DenoLicPath = Join-Path $AppDir "licenses\DENO_LICENSE.txt"
+        if (-not (Test-Path -LiteralPath $DenoLicPath -PathType Leaf)) {
+            throw "缺少随包 Deno MIT 许可文本：$DenoLicPath"
+        }
+        $DenoLicSha = (Get-FileHash -LiteralPath $DenoLicPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($DenoLicSha -ne ([string]$BuildLock.js_runtime_license_sha256).ToLowerInvariant()) {
+            throw "随包 DENO_LICENSE.txt SHA-256 校验失败。"
+        }
+    }
 
     $PyExe = Join-Path $AppDir "python\python.exe"
     $PkgJson = (& $PyExe -B -c "import importlib.metadata as m, json; pkgs = sorted(((d.metadata.get('Name') or '').strip(), d.version) for d in m.distributions() if (d.metadata.get('Name') or '').strip()); print(json.dumps({k: v for k, v in pkgs}, sort_keys=True))" | Out-String).Trim()
@@ -167,7 +196,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "包内 Python SQLite FTS5 不可用：$FtsOut"
     }
-    Write-Host "[3/5] 组装源零污染与依赖完整性复核通过（$($LockedPkgs.Count) 个锁定包、3 桥接 DLL、FFmpeg/FFprobe、FTS5）"
+    Write-Host "[3/5] 组装源零污染与依赖完整性复核通过（$($LockedPkgs.Count) 个锁定包、3 桥接 DLL、FFmpeg/FFprobe、$JsBinName、FTS5）"
 
     # 写入适配双形态（标准安装版 setup.exe / 免安装便携版 portable.zip）的新手必读说明
     $FirstReadTxt = @"

@@ -13,6 +13,8 @@ its own upstream license.
 | --- | --- | --- | --- |
 | **FFmpeg / FFprobe** | Standalone CLI media stream probing, `-vn` audio extraction, and keyframe sampling (`app/bin/`) | GPLv3+ (build-dependent, standalone binary) | https://ffmpeg.org/ |
 | **yt-dlp** | YouTube channel/video metadata, subtitle fast-path, and media retrieval (`app/bin/` shim + Python package) | Unlicense | https://github.com/yt-dlp/yt-dlp |
+| **yt-dlp-ejs** | Official YouTube JS challenge solver scripts used by `yt-dlp` (`0.9.0`) | Unlicense AND MIT AND ISC | https://github.com/yt-dlp/ejs |
+| **Deno** | Bundled standalone JavaScript runtime (`app/bin/deno.exe`, `2.9.10`) for YouTube EJS `n`/`sig` challenge solving | MIT | https://github.com/denoland/deno |
 | **CPython (3.12)** | Embedded standalone Python runtime in Windows portable build (`app/python/`) | PSF License 2.0 | https://www.python.org/ |
 | **Faster-Whisper** | Local VAD-assisted multilingual ASR engine | MIT | https://github.com/SYSTRAN/faster-whisper |
 | **CTranslate2** | CPU/CUDA Transformer inference engine (zero PyTorch) | MIT | https://github.com/OpenNMT/CTranslate2 |
@@ -37,24 +39,26 @@ its own upstream license.
 | **bottle** | Lightweight internal WSGI helper required by pywebview (`0.13.5`) | MIT | https://bottlepy.org/ |
 | **proxy_tools** | Proxy object helper required by pywebview (`0.1.0`) | MIT | https://github.com/jtushman/proxy_tools |
 
-## Corresponding Source & Replacement Notice for FFmpeg
+## Bundled Licenses & Corresponding Source Notices
 
-The Windows portable archive includes prebuilt standalone `ffmpeg.exe` and
-`ffprobe.exe` binaries obtained from standard upstream FFmpeg static builds
-compiled with `--enable-gpl --enable-version3` (and without `--enable-nonfree`).
-Exact upstream build banner, commit identifier, full configure flags, binary
-SHA-256 digests, and locked versions of all bundled Python packages are recorded
-in `app/BUILD_MANIFEST.json` inside each portable release archive so every
-bundled component can be verified against its exact upstream source revision.
-Users may freely inspect, replace, or upgrade `app/bin/ffmpeg.exe` and
-`app/bin/ffprobe.exe` with any compatible upstream build. Upstream source code
-and build scripts are available at https://ffmpeg.org/download.html and
-https://github.com/BtbN/FFmpeg-Builds.
+- **Deno (`app/bin/deno.exe`, `v2.9.10`)**: The full upstream MIT License text is
+  bundled at `app/licenses/DENO_LICENSE.txt` inside every Windows release
+  package (matching upstream `https://github.com/denoland/deno/blob/v2.9.10/LICENSE.md`).
+- **FFmpeg / FFprobe (`app/bin/ffmpeg.exe`, `app/bin/ffprobe.exe`)**: Prebuilt
+  standalone static binaries compiled with `--enable-gpl --enable-version3`
+  (without `--enable-nonfree`). The exact upstream banner (`N-130592-g2f9b44c128-20261223`),
+  commit hash (`2f9b44c128`), full configure flags, and SHA-256 digests are
+  locked in `scripts/portable_build_lock.json` and recorded in
+  `app/BUILD_MANIFEST.json`. Corresponding source and build scripts are
+  published at `https://git.ffmpeg.org/gitweb/ffmpeg.git/commit/2f9b44c128` and
+  `https://github.com/BtbN/FFmpeg-Builds`. Users may freely inspect, replace, or
+  upgrade `app/bin/ffmpeg.exe` and `app/bin/ffprobe.exe` with any compatible
+  upstream build.
 
-## Complete Locked Python Dependency Inventory (56 Packages)
+## Complete Locked Python Dependency Inventory (57 Packages)
 
 The table below matches `scripts/portable_build_lock.json` (`schema_version: 2`,
-`app_version: "1.1.2"`) and `app/BUILD_MANIFEST.json` inside the Windows
+`app_version: "1.1.3"`) and `app/BUILD_MANIFEST.json` inside the Windows
 portable release archive 1:1.
 
 | # | Package | Locked Version | License |
@@ -115,3 +119,4 @@ portable release archive 1:1.
 | 54 | `typing_extensions` | `4.16.0` | PSF-2.0 |
 | 55 | `uvicorn` | `0.58.0` | BSD-3-Clause |
 | 56 | `yt-dlp` | `2026.12.12` | Unlicense |
+| 57 | `yt-dlp-ejs` | `0.9.0` | Unlicense AND MIT AND ISC |

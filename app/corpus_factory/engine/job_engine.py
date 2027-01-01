@@ -1,7 +1,9 @@
 """采集任务状态机、可恢复发现与串行消费。"""
 from __future__ import annotations
 
+import inspect
 import json
+import logging
 import threading
 import tempfile
 import time
@@ -17,6 +19,8 @@ from ..security import assert_no_reparse_point, sanitize_persisted_options, scru
 from .error_classifier import classify_error, ErrorClass
 from .recovery import (commit_payload, encode, item_fields, metadata,
                        publish_artifacts_with_journal, uid_of)
+
+_logger = logging.getLogger("corpus_factory.engine.job_engine")
 
 JOB_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "queued": frozenset({"discovering", "running", "interrupted", "cancelled"}),
@@ -784,11 +788,37 @@ class CaptureJobEngine:
             return validate_markdown_identity(md, uid) and old["status"] == "completed"
         return False
 
+    def _set_item_stage(self, token, row, stage: str) -> None:
+        clean = str(stage or "").strip()
+        if not clean:
+            return
+        self.registry.update_stage(token.job_id, clean)
+        if row.get("last_stage") == clean:
+            return
+        try:
+            updated = self.db.update_item(token.job_id, token.execution_gen, row["work_uid"], last_stage=clean)
+            if updated is not None:
+                row["last_stage"] = clean
+        except (StaleExecutionGenError, KeyError, ValueError):
+            raise
+        except Exception as exc:
+            _logger.warning("回写条目阶段失败 job=%s item=%s stage=%s err=%s", token.job_id, row.get("item_id"), clean, exc)
+
+    def _make_stage_progress_cb(self, token, row):
+        def _stage_progress_cb(stage_name: str, _info: dict | None = None) -> None:
+            st = str(stage_name or "").lower()
+            if st.startswith("whisper") or st == "asr_transcribe":
+                self._set_item_stage(token, row, "asr_transcribe")
+            elif st in ("keyframes", "visual_extract", "ocr") or st.startswith("ocr"):
+                self._set_item_stage(token, row, "visual_extract")
+        return _stage_progress_cb
+
     def _fail(self, token, row, exc, result):
         category = result.error_class
         status, work_status, stop = {
             ErrorClass.PERMANENT_UNAVAILABLE: ("skipped_permanent", "skipped_permanent", None),
             ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: ("paused_auth", "waiting_verification", "paused_auth"),
+            ErrorClass.ITEM_RETRYABLE: ("failed_retryable", "failed_retryable", None),
             ErrorClass.TRANSIENT_RETRYABLE: ("failed_retryable", "failed_retryable", None),
             ErrorClass.SYSTEM_FATAL: ("failed_fatal", "failed_fatal", "failed_fatal"),
         }[category]
@@ -805,11 +835,13 @@ class CaptureJobEngine:
             if (not old or old["status"] != "completed") and result.error_code != "IDENTITY_CONFLICT":
                 self.db.upsert_work_in_tx(con, metadata(row), status=work_status, last_job_id=token.job_id,
                     execution_gen=token.execution_gen, attempt_count=row["attempt_count"], **details)
-            if status == "failed_retryable":
+            if category == ErrorClass.TRANSIENT_RETRYABLE:
                 streak = job["consecutive_transient_failures"] + 1
                 self.db.update_job_in_tx(con, token.job_id, token.execution_gen, consecutive_transient_failures=streak)
                 if streak >= job["max_consecutive_failures"] and job["pending_count"]:
                     stop = "paused_circuit_breaker"
+            elif category == ErrorClass.ITEM_RETRYABLE and job["consecutive_transient_failures"]:
+                self.db.update_job_in_tx(con, token.job_id, token.execution_gen, consecutive_transient_failures=0)
             if stop:
                 _transition(self.db, con, token, stop, error_code=result.error_code,
                             error_class=category.value, error_summary=details["error_message"])
@@ -880,6 +912,15 @@ class CaptureJobEngine:
                             (token.job_id, uid)).fetchone():
                             raise
                     result = classify_error(exc, row["platform"])
+                    _logger.exception(
+                        "采集条目异常 job=%s item=%s platform=%s stage=%s class=%s code=%s",
+                        token.job_id,
+                        row.get("item_id"),
+                        row.get("platform"),
+                        row.get("last_stage") or "unknown",
+                        result.error_class.value,
+                        result.error_code,
+                    )
                     if result.error_class == ErrorClass.TRANSIENT_RETRYABLE and attempt + 1 < max_tries:
                         token.cancel_event.wait(self.backoff[attempt])
                         continue
@@ -1050,7 +1091,7 @@ class CaptureJobEngine:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(
             dir=self.paths.tmp_dir, prefix="redl_")))
 
-        self.registry.update_stage(token.job_id, "downloading")
+        self._set_item_stage(token, row, "media_download")
         staged_images = []
         video_file = None
         if resolved.work_type == "image" and resolved.image_urls and platform == "douyin":
@@ -1127,9 +1168,8 @@ class CaptureJobEngine:
         base = domain_dir / ("_singles" if work.harvest_scope == "single" else work.creator_slug)
         lib_stage = Path(stack.enter_context(tempfile.TemporaryDirectory(
             dir=domain_dir, prefix=f".staged.{jid}.")))
-        self.registry.update_stage(token.job_id, "transcribing")
-        result = proc_fn(
-            work,
+        self._set_item_stage(token, row, "visual_extract" if (staged_images and not video_file) else "asr_transcribe")
+        redl_kwargs = dict(
             raw_dir=base / "raw",
             keyframes_dir=base / "keyframes" / work.item_id,
             images_dir=base / "images" / work.item_id,
@@ -1148,6 +1188,13 @@ class CaptureJobEngine:
             **{k: opts[k] for k in ("min_free_disk_gb", "asr_language", "whisper_model", "device_mode",
                                     "model_mirror", "max_keyframes", "sample_fps") if k in opts},
         )
+        try:
+            sig_params = inspect.signature(proc_fn).parameters
+            if "progress_cb" in sig_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+                redl_kwargs["progress_cb"] = self._make_stage_progress_cb(token, row)
+        except (TypeError, ValueError):
+            pass
+        result = proc_fn(work, **redl_kwargs)
         fields = dict(
             content_type=result.content_type, subtitle_source=result.subtitle_source,
             vad_speech_ratio=result.vad_speech_ratio, transcript_chars=result.transcript_chars,
@@ -1207,29 +1254,40 @@ class CaptureJobEngine:
         event = token.cancel_event
         video, images = None, []
         local_media_raw = str(opts.get("local_media_path") or "").strip()
-        self.registry.update_stage(token.job_id, "downloading")
         if local_media_raw and Path(local_media_raw).is_file():
             video = Path(local_media_raw)
         elif hasattr(adapter, "fetch_subtitles_via_ytdlp"):
             if not work.subtitles and not retain:
+                self._set_item_stage(token, row, "subtitle_fetch")
                 result = _normalize_subtitle_fetch_result(_call_compatible(
                     adapter.fetch_subtitles_via_ytdlp, work.canonical_url, tmp, cancel_event=event))
                 if result.status == "auth_required":
-                    raise VerificationRequiredError(result.error_code)
+                    detail = f"{result.error_code}: {result.raw_excerpt}" if result.raw_excerpt else result.error_code
+                    raise VerificationRequiredError(detail)
                 if result.status not in ("ok", "no_tracks"):
                     if opts.get("sync_legacy_caller"):
-                        import logging as _logging
-                        _logging.warning("同步兼容模式字幕直通回退下载 item=%s code=%s", work.item_id, result.error_code)
+                        _logger.warning("同步兼容模式字幕直通回退下载 item=%s code=%s detail=%s",
+                                        work.item_id, result.error_code, scrub_sensitive_text(result.raw_excerpt or "")[:240])
                         work.subtitles = []
                     else:
-                        raise RuntimeError(result.error_code)
+                        from ..adapters.base import StructuredPlatformError
+                        detail = f"{result.error_code}: {result.raw_excerpt}" if result.raw_excerpt else result.error_code
+                        sub_cls = classify_error(result.raw_excerpt or result.error_code, row["platform"], error_code=result.error_code)
+                        raise StructuredPlatformError(
+                            detail,
+                            error_code=sub_cls.error_code,
+                            error_class=sub_cls.error_class.value,
+                            raw_excerpt=result.raw_excerpt,
+                        )
                 else:
                     work.subtitles = result.segments
             if not work.subtitles or retain or visual:
+                self._set_item_stage(token, row, "media_download")
                 video = _call_compatible(
                     adapter.download_media, work.canonical_url, tmp, item_id=work.item_id, cancel_event=event
                 )
         else:
+            self._set_item_stage(token, row, "media_download")
             if opts.get("sync_legacy_caller"):
                 legacy_kw = dict(stop_event=event, needs_url_refresh=bool(row["needs_url_refresh"]))
                 if work.work_type == "image":
@@ -1250,15 +1308,28 @@ class CaptureJobEngine:
         if not video and not images and not work.subtitles:
             raise ValueError(f"MEDIA_UNAVAILABLE: 作品 {work.item_id} 未获取到可用媒体。")
         token.check()
-        self.registry.update_stage(token.job_id, "transcribing")
-        result = proc_fn(work, raw_dir=base / "raw", keyframes_dir=base / "keyframes" / work.item_id,
+        init_proc_stage = "visual_extract" if (images and not video) else ("asr_transcribe" if (video and not work.subtitles) else "media_process")
+        self._set_item_stage(token, row, init_proc_stage)
+
+        _stage_progress_cb = self._make_stage_progress_cb(token, row)
+
+        proc_kwargs = dict(
+            raw_dir=base / "raw", keyframes_dir=base / "keyframes" / work.item_id,
             images_dir=base / "images" / work.item_id, media_archive_dir=archive, tmp_dir=tmp, staged_dir=stage,
             media_staged_dir=media_stage,
             video_path=video, image_paths=images, cancel_event=event, visual_demo=visual, retain_raw_media=retain,
             app_dir=self.paths.app_dir, model_cache_dir=self._effective_model_cache_dir(opts),
             proc_manager=self.proc_manager,
             **{k: opts[k] for k in ("min_free_disk_gb", "asr_language", "whisper_model", "device_mode",
-                                    "model_mirror", "max_keyframes", "sample_fps") if k in opts})
+                                    "model_mirror", "max_keyframes", "sample_fps") if k in opts},
+        )
+        try:
+            sig_params = inspect.signature(proc_fn).parameters
+            if "progress_cb" in sig_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+                proc_kwargs["progress_cb"] = _stage_progress_cb
+        except (TypeError, ValueError):
+            pass
+        result = proc_fn(work, **proc_kwargs)
         fields = dict(content_type=result.content_type, subtitle_source=result.subtitle_source,
                       vad_speech_ratio=result.vad_speech_ratio, transcript_chars=result.transcript_chars,
                       ocr_chars=result.ocr_chars, keyframe_count=len(result.keyframes),
@@ -1329,13 +1400,56 @@ class CaptureJobEngine:
                 return self.cancel(job_id)
         except Exception as exc:
             error = classify_error(exc, job["platform"])
+            _logger.exception(
+                "发现阶段异常 job=%s platform=%s class=%s code=%s",
+                job_id,
+                job.get("platform"),
+                error.error_class.value,
+                error.error_code,
+            )
             with db.transaction() as con:
-                if db.get_job_in_tx(con, job_id)["status"] != "discovering":
+                cur_job = db.get_job_in_tx(con, job_id)
+                if cur_job["status"] != "discovering":
                     raise
-                state = {ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "paused_auth",
-                         ErrorClass.TRANSIENT_RETRYABLE: "interrupted"}.get(error.error_class, "failed_fatal")
+                scrubbed_summary = scrub_sensitive_text(str(exc))[:500]
+                if error.error_class == ErrorClass.ITEM_RETRYABLE:
+                    if cur_job["target_kind"] == "single" and not db.list_items_in_tx(con, job_id):
+                        adapter = (self.adapters or {}).get(cur_job["platform"])
+                        item_id = ""
+                        canonical_url = cur_job["target_url"]
+                        if adapter is not None and hasattr(adapter, "parse_target"):
+                            try:
+                                parsed = adapter.parse_target(cur_job["target_url"])
+                                item_id = parsed.item_id
+                                canonical_url = parsed.canonical_url or canonical_url
+                            except Exception:
+                                pass
+                        if item_id:
+                            work = metadata({
+                                "platform": cur_job["platform"],
+                                "domain": cur_job["domain"],
+                                "harvest_scope": "single",
+                                "creator_slug": "_singles",
+                                "item_id": item_id,
+                                "canonical_url": canonical_url,
+                                "work_type": "video",
+                                "title": "",
+                            })
+                            db.create_item_in_tx(
+                                con, job_id, token.execution_gen, seq_index=1,
+                                **item_fields(work),
+                                status="failed_retryable",
+                                last_stage="discovering",
+                                error_class=error.error_class.value,
+                                error_code=error.error_code,
+                                error_message=scrubbed_summary,
+                            )
+                    state = "completed_with_issues" if cur_job["target_kind"] == "single" else "interrupted"
+                else:
+                    state = {ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "paused_auth",
+                             ErrorClass.TRANSIENT_RETRYABLE: "interrupted"}.get(error.error_class, "failed_fatal")
                 return _transition(db, con, token, state, error_class=error.error_class.value,
-                    error_code=error.error_code, error_summary=scrub_sensitive_text(str(exc))[:500])
+                    error_code=error.error_code, error_summary=scrubbed_summary)
         finally:
             with self._lock:
                 self._tokens.pop(job_id, None)

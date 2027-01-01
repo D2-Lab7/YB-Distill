@@ -5,6 +5,8 @@ from __future__ import annotations
 import getpass
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import secrets
@@ -14,6 +16,7 @@ import threading
 import time
 import sys
 import zipfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,14 +45,15 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z_-]{16,}"), "AIza****"),
     (re.compile(r"ghp_[A-Za-z0-9]{16,}"), "ghp_****"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), r"\1****"),
-    (re.compile(r"((?:https?|socks5h?)://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1****\2"),
+    (re.compile(r"((?:https?|socks4a?|socks5h?)://[^:\s/@]+:)[^@\s/]+(@)", re.IGNORECASE), r"\1****\2"),
     (re.compile(r"ws://(?:127\.0\.0\.1|localhost):\d+/devtools/[^\s'\"<>]+", re.IGNORECASE), "ws://127.0.0.1:<PORT>/devtools/****"),
+    (re.compile(r"http://(?:127\.0\.0\.1|localhost):\d+/json(?:/(?:version|list|protocol|new))?[^\s'\"<>]*", re.IGNORECASE), "http://127.0.0.1:<PORT>/json/****"),
     (re.compile(r"""(?i)(webSocketDebuggerUrl["']?\s*[:=]\s*["']?)[^"'\s,}]+"""), r"\1****"),
     (re.compile(r"(?i)(--remote-debugging-port=)\d+"), r"\1****"),
+    (re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n]+)"), r"\1****"),
     (
         re.compile(
-            r"((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID|LOGIN_INFO|HSID|SSID|APISID|(?<![A-Za-z0-9_])SID)"
-            r"\s*[:=\t]\s*['\"]?)([^'\"\s,;}\r\n]+)",
+            r"""((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID(?:TS|CC)?|LOGIN_INFO|HSID|SSID|APISID|(?<![A-Za-z0-9_])SID)["']?\s*[:=\t]\s*["']?)([^"'\s,;}\r\n]+)""",
             re.IGNORECASE,
         ),
         r"\1****",
@@ -63,8 +67,14 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"((?:api[_-]?key|secret|token|password|passwd|sessionid(?:_ss)?|sid_tt|uid_tt|cookie)"
-            r"\s*[:=]\s*['\"]?)([^'\"\s,;}\r\n]+)",
+            r"""((?:api[_-]?key|secret|token|password|passwd|sessionid(?:_ss)?|sid_tt|uid_tt)["']?\s*[:=]\s*["'])([^"'\r\n]+)(["'])""",
+            re.IGNORECASE,
+        ),
+        r"\1****\3",
+    ),
+    (
+        re.compile(
+            r"""((?:api[_-]?key|secret|token|password|passwd|sessionid(?:_ss)?|sid_tt|uid_tt)\s*[:=]\s*)(?!(?:true|false|null|none)\b)([^\s,;}"'\r\n]+)""",
             re.IGNORECASE,
         ),
         r"\1****",
@@ -209,8 +219,15 @@ def scrub_sensitive_text(text: str, extra_secrets: list[str] | None = None) -> s
     except OSError:
         pass
 
-    # Scrub Users/<name> path segments first
-    out = re.sub(r"(?i)(Users[\\/]+)([^\\/\s'\":;]+)", r"\1<USER>", out)
+    # Scrub Users/<name> path segments first (including usernames with spaces)
+    for uname in sorted(usernames, key=len, reverse=True):
+        if len(uname) >= 3:
+            out = re.sub(
+                rf"(?i)(Users[\\/]+){re.escape(uname)}(?=[\\/\r\n'\":;]|$)",
+                r"\1<USER>",
+                out,
+            )
+    out = re.sub(r"(?i)(Users[\\/]+)([^\\/\r\n'\":;]+)", r"\1<USER>", out)
     for uname in sorted(usernames, key=len, reverse=True):
         if len(uname) >= 3:
             out = re.sub(
@@ -221,6 +238,120 @@ def scrub_sensitive_text(text: str, extra_secrets: list[str] | None = None) -> s
     return out
 
 
+def _scrub_obj(val: Any, extra_secrets: list[str] | None = None) -> Any:
+    """Recursively scrub string values inside Python structures while preserving bool/int/float/None types."""
+    if isinstance(val, dict):
+        out: dict[Any, Any] = {}
+        for k, v in val.items():
+            kl = str(k).lower()
+            if isinstance(v, str) and any(tok in kl for tok in ("api_key", "apikey", "secret", "password", "passwd", "token", "cookie")):
+                out[k] = "****" if v else ""
+            else:
+                out[k] = _scrub_obj(v, extra_secrets=extra_secrets)
+        return out
+    if isinstance(val, list):
+        return [_scrub_obj(item, extra_secrets=extra_secrets) for item in val]
+    if isinstance(val, tuple):
+        return [_scrub_obj(item, extra_secrets=extra_secrets) for item in val]
+    if isinstance(val, str):
+        return scrub_sensitive_text(val, extra_secrets=extra_secrets)
+    return val
+
+
+def _collect_log_files_for_diagnostics(logs_dir: Path) -> list[Path]:
+    if not logs_dir.is_dir():
+        return []
+    priority = ("app_runtime.log", "desktop_boot.log", "launcher.log")
+    selected: list[Path] = []
+    seen: set[Path] = set()
+    for name in priority:
+        p = logs_dir / name
+        if p.is_file():
+            selected.append(p)
+            seen.add(p)
+    for p in sorted(logs_dir.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True):
+        if len(selected) >= 5:
+            break
+        if p not in seen:
+            selected.append(p)
+            seen.add(p)
+    return selected
+
+
+def export_diagnostics_zip_bytes(
+    *,
+    redacted_config: dict[str, Any],
+    env_summary: dict[str, Any],
+    db_summary: dict[str, Any],
+    logs_dir: Path,
+    failed_summary: dict[str, Any] | None = None,
+    extra_secrets: list[str] | None = None,
+    max_log_bytes: int = 128 * 1024,
+) -> bytes:
+    """Build a scrubbed diagnostic .zip archive in memory with valid JSON/YAML members."""
+    log_chunks: list[str] = []
+    runtime_log_text = ""
+    for log_file in _collect_log_files_for_diagnostics(logs_dir):
+        try:
+            raw_bytes = log_file.read_bytes()
+            truncated = len(raw_bytes) > max_log_bytes
+            if truncated:
+                raw_bytes = raw_bytes[-max_log_bytes:]
+            text = raw_bytes.decode("utf-8", errors="replace")
+            if truncated:
+                nl = text.find("\n")
+                text = text[nl + 1 :] if nl >= 0 else ""
+            log_chunks.append(f"=== {log_file.name} ===\n{text}")
+            if log_file.name == "app_runtime.log":
+                runtime_log_text = text
+        except OSError as exc:
+            log_chunks.append(f"=== {log_file.name} ===\n[read_error: {exc}]")
+
+    env_obj = _scrub_obj(
+        {
+            **env_summary,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "python_version": sys.version,
+            "platform": sys.platform,
+            "hostname": "<HOST>",
+            "local_ip_probe": "127.0.0.1",
+        },
+        extra_secrets=extra_secrets,
+    )
+    cfg_obj = _scrub_obj(redacted_config, extra_secrets=extra_secrets)
+    db_obj = _scrub_obj(db_summary, extra_secrets=extra_secrets)
+    failures_obj = _scrub_obj(
+        failed_summary if failed_summary is not None else {"failed_jobs": [], "failed_items": []},
+        extra_secrets=extra_secrets,
+    )
+
+    scrubbed_env = json.dumps(env_obj, ensure_ascii=False, indent=2)
+    scrubbed_cfg = yaml.safe_dump(cfg_obj, allow_unicode=True, sort_keys=False)
+    scrubbed_db = json.dumps(db_obj, ensure_ascii=False, indent=2)
+    scrubbed_failures = json.dumps(failures_obj, ensure_ascii=False, indent=2)
+    scrubbed_logs = scrub_sensitive_text(
+        "\n\n".join(log_chunks) if log_chunks else "(no logs yet)",
+        extra_secrets=extra_secrets,
+    )
+
+    # Self-verify structured members remain parseable JSON/YAML before sealing archive
+    json.loads(scrubbed_env)
+    yaml.safe_load(scrubbed_cfg)
+    json.loads(scrubbed_db)
+    json.loads(scrubbed_failures)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("env_summary.json", scrubbed_env.encode("utf-8"))
+        zf.writestr("config_redacted.yaml", scrubbed_cfg.encode("utf-8"))
+        zf.writestr("db_summary.json", scrubbed_db.encode("utf-8"))
+        zf.writestr("recent_failures.json", scrubbed_failures.encode("utf-8"))
+        zf.writestr("recent_logs.txt", scrubbed_logs.encode("utf-8"))
+        if runtime_log_text:
+            zf.writestr("app_runtime.log", scrub_sensitive_text(runtime_log_text, extra_secrets=extra_secrets).encode("utf-8"))
+    return buf.getvalue()
+
+
 def export_diagnostics_zip(
     *,
     output_zip_path: Path,
@@ -228,60 +359,22 @@ def export_diagnostics_zip(
     env_summary: dict[str, Any],
     db_summary: dict[str, Any],
     logs_dir: Path,
+    failed_summary: dict[str, Any] | None = None,
     extra_secrets: list[str] | None = None,
     max_log_bytes: int = 128 * 1024,
 ) -> Path:
     """Build a scrubbed diagnostic .zip archive with zero plaintext secrets or OS usernames."""
     output_zip_path.parent.mkdir(parents=True, exist_ok=True)
-
-    log_chunks: list[str] = []
-    if logs_dir.is_dir():
-        for log_file in sorted(logs_dir.glob("*.log"))[-5:]:
-            try:
-                raw_bytes = log_file.read_bytes()
-                if len(raw_bytes) > max_log_bytes:
-                    raw_bytes = raw_bytes[-max_log_bytes:]
-                text = raw_bytes.decode("utf-8", errors="replace")
-                log_chunks.append(f"=== {log_file.name} ===\n{text}")
-            except OSError as exc:
-                log_chunks.append(f"=== {log_file.name} ===\n[read_error: {exc}]")
-
-    scrubbed_env = scrub_sensitive_text(
-        json.dumps(
-            {
-                **env_summary,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "python_version": sys.version,
-                "platform": sys.platform,
-                "hostname": "<HOST>",
-                "local_ip_probe": "127.0.0.1",
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
+    data = export_diagnostics_zip_bytes(
+        redacted_config=redacted_config,
+        env_summary=env_summary,
+        db_summary=db_summary,
+        logs_dir=logs_dir,
+        failed_summary=failed_summary,
         extra_secrets=extra_secrets,
+        max_log_bytes=max_log_bytes,
     )
-    scrubbed_cfg = scrub_sensitive_text(
-        yaml.safe_dump(redacted_config, allow_unicode=True, sort_keys=False),
-        extra_secrets=extra_secrets,
-    )
-    scrubbed_db = scrub_sensitive_text(
-        json.dumps(db_summary, ensure_ascii=False, indent=2),
-        extra_secrets=extra_secrets,
-    )
-    scrubbed_logs = scrub_sensitive_text(
-        "\n\n".join(log_chunks) if log_chunks else "(no logs yet)",
-        extra_secrets=extra_secrets,
-    )
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("env_summary.json", scrubbed_env.encode("utf-8"))
-        zf.writestr("config_redacted.yaml", scrubbed_cfg.encode("utf-8"))
-        zf.writestr("db_summary.json", scrubbed_db.encode("utf-8"))
-        zf.writestr("recent_logs.txt", scrubbed_logs.encode("utf-8"))
-
-    output_zip_path.write_bytes(buf.getvalue())
+    output_zip_path.write_bytes(data)
     return output_zip_path
 
 
@@ -580,3 +673,97 @@ def build_safe_uvicorn_log_config() -> dict[str, Any]:
             "uvicorn.access": {"handlers": ["access"], "level": "WARNING", "propagate": False},
         },
     }
+
+
+_RUNTIME_HANDLER_ATTR = "_yb_runtime_file_handler"
+_RUNTIME_LOG_LOCK = threading.Lock()
+
+
+class ScrubbingLogFilter(logging.Filter):
+    """Kept for backward compatibility; scrubbing happens post-format in ScrubbingFormatter."""
+
+    def __init__(self, extra_secrets_provider: Callable[[], list[str]] | None = None) -> None:
+        super().__init__()
+        self._extra_secrets_provider = extra_secrets_provider
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return True
+
+
+class ScrubbingFormatter(logging.Formatter):
+    """Formatter scrubbing the entire rendered line (including tracebacks) without mutating LogRecord."""
+
+    def __init__(
+        self,
+        fmt: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt: str | None = "%Y-%m-%d %H:%M:%S",
+        extra_secrets_provider: Callable[[], list[str]] | None = None,
+    ) -> None:
+        super().__init__(fmt=fmt, datefmt=datefmt)
+        self._extra_secrets_provider = extra_secrets_provider
+
+    def _get_secrets(self) -> tuple[list[str], bool]:
+        if self._extra_secrets_provider is None:
+            return [], True
+        try:
+            vals = self._extra_secrets_provider()
+            return [str(v) for v in (vals or []) if v], True
+        except Exception:
+            return [], False
+
+    def format(self, record: logging.LogRecord) -> str:
+        secrets_list, ok = self._get_secrets()
+        rendered = super().format(record)
+        scrubbed = scrub_sensitive_text(rendered, extra_secrets=secrets_list)
+        if not ok:
+            return f"{scrubbed} [extra_secrets_unavailable]"
+        return scrubbed
+
+
+def close_runtime_file_logging() -> None:
+    """Detach and close any managed app_runtime.log RotatingFileHandler on the root logger."""
+    root = logging.getLogger()
+    with _RUNTIME_LOG_LOCK:
+        for h in list(root.handlers):
+            if getattr(h, _RUNTIME_HANDLER_ATTR, False):
+                root.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+
+
+def configure_runtime_file_logging(
+    paths: Any,
+    *,
+    extra_secrets_provider: Callable[[], list[str]] | None = None,
+    max_bytes: int = 5 * 1024 * 1024,
+    backup_count: int = 3,
+) -> Path:
+    """Attach a scrubbed UTF-8 RotatingFileHandler at user_data/logs/app_runtime.log."""
+    log_path = Path(paths.logs_dir) / "app_runtime.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    with _RUNTIME_LOG_LOCK:
+        for h in list(root.handlers):
+            if getattr(h, _RUNTIME_HANDLER_ATTR, False):
+                root.removeHandler(h)
+                try:
+                    h.close()
+                except Exception:
+                    pass
+        handler = RotatingFileHandler(
+            str(log_path),
+            maxBytes=int(max_bytes),
+            backupCount=int(backup_count),
+            encoding="utf-8",
+            delay=True,
+        )
+        handler.setLevel(logging.INFO)
+        handler.addFilter(ScrubbingLogFilter(extra_secrets_provider=extra_secrets_provider))
+        handler.setFormatter(ScrubbingFormatter(extra_secrets_provider=extra_secrets_provider))
+        setattr(handler, _RUNTIME_HANDLER_ATTR, True)
+        root.addHandler(handler)
+        if root.level == logging.NOTSET or root.level > logging.INFO:
+            root.setLevel(logging.INFO)
+    return log_path

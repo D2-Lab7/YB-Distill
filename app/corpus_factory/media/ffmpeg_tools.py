@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -15,13 +16,21 @@ from corpus_factory.proc_guard import ProcessTreeManager
 
 
 def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
-                 output_path=None, use_suspended=None):
+                 output_path=None, use_suspended=None, env: dict[str, str] | None = None):
     """结构化 stdout 或产物增长计作进展，stderr 警告不续期。"""
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("任务已取消")
     native = os.name == "nt" and hasattr(pm, "spawn_suspended") and use_suspended is not False
     if not native and (not hasattr(pm, "spawn") or cancel_event is None and not stall_timeout):
-        result = pm.run_managed(cmd, timeout=timeout)
+        rm_kwargs: dict = {"timeout": timeout}
+        if env is not None:
+            try:
+                sig = inspect.signature(pm.run_managed).parameters
+                if "env" in sig or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.values()):
+                    rm_kwargs["env"] = env
+            except (TypeError, ValueError):
+                rm_kwargs["env"] = env
+        result = pm.run_managed(cmd, **rm_kwargs)
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("任务已取消")
         return result
@@ -34,8 +43,8 @@ def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
         if channel == "stdout" and size:
             last = time.monotonic()
 
-    proc = (pm.spawn_suspended(cmd, progress_callback=progress) if native else
-            pm.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+    proc = (pm.spawn_suspended(cmd, progress_callback=progress, env=env) if native else
+            pm.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env))
 
     def watch():
         nonlocal last

@@ -4,7 +4,7 @@
   <p><strong>简体中文 | <a href="./README_EN.md">English</a></strong></p>
   <p><strong>把冗长的抖音、YouTube 视频和博主主页，榨成干爽好读、能直接喂给 AI Agent 的 Markdown 知识包</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.2-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.3-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-本地运行%20·%20零遥测-177A48?style=flat-square" />
@@ -77,8 +77,8 @@
 ## 4 步快速上手
 
 ### 第 1 步：启动与双平台连接
-- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.2-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
-- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.2-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
+- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.3-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
+- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.3-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。内置 `yt-dlp-ejs` 与轻量官方 `Deno` 运行时开箱支持 YouTube 视频流解密，无 CUDA 12 运行库时默认 `auto` 模式自动切换 CPU 稳妥转写。
 - **源码本地热测**：直接双击仓库根目录的 `本地热测启动.bat`，默认直接拉起独立桌面窗口（同目录已有实例在线时自动唤醒置顶）；支持 `--restart` 空闲态平滑重启加载新代码，以及 `--headless-server` 供命令行无头调试（完整保留 `user_data/` 登录态和测试数据）。
 - 顶栏右侧内置两个状态胶囊，点开即可管理：
   - **抖音胶囊**（`已登录` / `免登模式`）：单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时，点「打开隔离浏览器扫码登录」并刷新状态。

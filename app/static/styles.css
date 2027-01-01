@@ -134,6 +134,14 @@ code {
   flex-shrink: 0;
 }
 
+#chipGpu {
+  display: inline-block;
+  line-height: 28px;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .chip-ok {
   border-color: var(--cf-status-ok-border);
 }
