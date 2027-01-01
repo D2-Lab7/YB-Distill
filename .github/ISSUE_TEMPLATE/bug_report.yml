@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢帮 YB-Distill 抓虫！**提交前请先在右上角「⚙️ 设置」点击「导出脱敏诊断包 (.zip)」**，里面会自动抹掉你的 API Key、代理密码、Cookie 和电脑用户名，直接附上来就行。
+        感谢帮 YB-Distill 抓虫！**提交前请先在右上角「设置」点击「导出脱敏诊断包 (.zip)」**，里面会自动抹掉你的 API Key、代理密码、Cookie 和电脑用户名，直接附上来就行。
   - type: dropdown
     id: component
     attributes:

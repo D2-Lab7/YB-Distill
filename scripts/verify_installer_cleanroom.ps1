@@ -16,7 +16,8 @@
 param(
     [string]$SetupPath = "",
     [string]$LegacySetupPath = "",
-    [string]$ReportDir = ""
+    [string]$ReportDir = "",
+    [string]$IsolatedSandboxSuffix = ""
 )
 
 Set-StrictMode -Version Latest
@@ -48,11 +49,26 @@ if ($ActualSha -ne $ExpectedSha) {
 }
 $SetupSize = (Get-Item -LiteralPath $SetupPath).Length
 
-if ([string]::IsNullOrWhiteSpace($LegacySetupPath) -and $Version -ne "1.1.0") {
-    $DefaultLegacySetup = Join-Path $DistDir "YB-Distill-v1.1.0-win64-setup.exe"
-    if (Test-Path -LiteralPath $DefaultLegacySetup -PathType Leaf) {
-        $LegacySetupPath = $DefaultLegacySetup
+$LegacyVersion = ""
+if ([string]::IsNullOrWhiteSpace($LegacySetupPath)) {
+    $candidates = @(Get-ChildItem -LiteralPath $DistDir -Filter "YB-Distill-v*-win64-setup.exe" -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -match '^YB-Distill-v(\d+\.\d+\.\d+)-win64-setup\.exe$' -and ([version]$Matches[1] -lt [version]$Version)
+    } | Sort-Object {
+        $null = $_.Name -match '^YB-Distill-v(\d+\.\d+\.\d+)-win64-setup\.exe$'
+        [version]$Matches[1]
+    } -Descending)
+    if ($candidates.Count -gt 0) {
+        $LegacySetupPath = $candidates[0].FullName
     }
+}
+if (-not [string]::IsNullOrWhiteSpace($LegacySetupPath) -and (Split-Path $LegacySetupPath -Leaf) -match '^YB-Distill-v(\d+\.\d+\.\d+)-win64-setup\.exe$') {
+    $LegacyVersion = $Matches[1]
+    if ([version]$LegacyVersion -ge [version]$Version) {
+        throw "Step 6 跨版升级要求旧版安装包版本严格低于当前版本：legacy=$LegacyVersion current=$Version"
+    }
+}
+if ([string]::IsNullOrWhiteSpace($LegacySetupPath) -or -not (Test-Path -LiteralPath $LegacySetupPath -PathType Leaf)) {
+    throw "Gate 5 缺少旧版安装包用于 Step 6 真实跨版升级验证，拒绝将跳过跨版验收的结果汇总为 ALL_PASS。"
 }
 
 if ([string]::IsNullOrWhiteSpace($ReportDir)) {
@@ -75,11 +91,122 @@ $SentinelFile = Join-Path $SentinelDir "sentinel.txt"
 $LogDir = Join-Path $OwnedDir "_logs"
 New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 
-$RegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D27B110-D207-4B7A-9E11-D2LAB7YBDIST}_is1'
+$ProdRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D27B110-D207-4B7A-9E11-D2LAB7YBDIST}_is1'
+$SandboxMode = -not [string]::IsNullOrWhiteSpace($IsolatedSandboxSuffix)
+if ($SandboxMode) {
+    if ($IsolatedSandboxSuffix -notmatch '^[A-Z0-9]{6,20}$') {
+        throw "IsolatedSandboxSuffix 格式非法（仅允许 6-20 位大写字母/数字）：$IsolatedSandboxSuffix"
+    }
+    if ($IsolatedSandboxSuffix -eq "D2LAB7YBDIST") {
+        throw "IsolatedSandboxSuffix 禁止与生产 AppId 后缀相同。"
+    }
+    $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8D27B110-D207-4B7A-9E11-$IsolatedSandboxSuffix}_is1"
+} else {
+    $RegPath = $ProdRegPath
+}
 $MinimalPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
 
 if (Test-Path -LiteralPath $RegPath) {
     throw "安全拦截：宿主机已存在目标卸载注册表键（$RegPath），拒绝运行破坏性净室验收。"
+}
+
+$ProdSnapshot = $null
+if ($SandboxMode -and (Test-Path -LiteralPath $ProdRegPath)) {
+    $pv = Get-ItemProperty -LiteralPath $ProdRegPath
+    $ProdSnapshot = [ordered]@{
+        DisplayVersion  = [string]$pv.DisplayVersion
+        InstallLocation = [string]$pv.InstallLocation
+        UninstallString = [string]$pv.UninstallString
+        InstallDate     = [string]$pv.InstallDate
+    }
+}
+
+$RealSetupProdVer = ""
+$RealLegacyProdVer = ""
+function Assert-InstallerBinaryMeta([string]$ExeFile, [string]$ExpectedVer, [string]$Label) {
+    $fi = Get-Item -LiteralPath $ExeFile
+    if ($fi.Length -le 0 -or $fi.Length -ge 500MB) {
+        throw "$Label 体积越界：$($fi.Length) bytes"
+    }
+    $fs = [System.IO.File]::OpenRead($ExeFile)
+    try {
+        $hdr = New-Object byte[] 2
+        $readN = $fs.Read($hdr, 0, 2)
+        if ($readN -ne 2 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
+            throw "$Label PE 头非法（非 MZ 可执行文件）。"
+        }
+    } finally {
+        $fs.Dispose()
+    }
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($ExeFile)
+    $pvText = ([string]$fvi.ProductVersion).Trim()
+    if (-not $pvText.StartsWith($ExpectedVer, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "$Label ProductVersion 不匹配：expected=$ExpectedVer actual='$pvText'"
+    }
+    return $pvText
+}
+
+$ActiveSetupExe = $SetupPath
+$ActiveLegacyExe = $LegacySetupPath
+$SandboxNote = ""
+if ($SandboxMode) {
+    $RealSetupProdVer = Assert-InstallerBinaryMeta -ExeFile $SetupPath -ExpectedVer $Version -Label "正式安装包 v$Version"
+    $RealLegacyProdVer = Assert-InstallerBinaryMeta -ExeFile $LegacySetupPath -ExpectedVer $LegacyVersion -Label "正式旧版安装包 v$LegacyVersion"
+    $LegacyShaPath = "$LegacySetupPath.sha256"
+    if (Test-Path -LiteralPath $LegacyShaPath -PathType Leaf) {
+        $legExp = ((Get-Content -LiteralPath $LegacyShaPath -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+        $legAct = (Get-FileHash -LiteralPath $LegacySetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($legAct -ne $legExp) {
+            throw "正式旧版安装包 SHA-256 不一致！expected=$legExp actual=$legAct"
+        }
+    }
+    $SandboxIssDir = Join-Path $OwnedDir "_sandbox_iss"
+    New-Item -ItemType Directory -Path $SandboxIssDir -Force | Out-Null
+    $IsccExe = Join-Path $RepoRoot ".tools\InnoSetup6\ISCC.exe"
+    if (-not (Test-Path -LiteralPath $IsccExe -PathType Leaf)) {
+        throw "未找到 Inno Setup 编译器 ISCC.exe：$IsccExe"
+    }
+    $OrigIss = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "installer.iss"), [System.Text.Encoding]::UTF8)
+    $SandboxIssText = $OrigIss.Replace("D2LAB7YBDIST", $IsolatedSandboxSuffix)
+    $SandboxIssPath = Join-Path $SandboxIssDir "installer_sandbox.iss"
+    [System.IO.File]::WriteAllText($SandboxIssPath, $SandboxIssText, (New-Object System.Text.UTF8Encoding($true)))
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "installer_zh_CN.isl") -Destination (Join-Path $SandboxIssDir "installer_zh_CN.isl") -Force
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    function Build-SandboxTwinSetup([string]$ZipFile, [string]$TwinVer, [string]$OutName) {
+        if (-not (Test-Path -LiteralPath $ZipFile -PathType Leaf)) {
+            throw "沙盒孪生编译缺少对应便携包：$ZipFile"
+        }
+        $zSha = "$ZipFile.sha256"
+        if (Test-Path -LiteralPath $zSha -PathType Leaf) {
+            $ze = ((Get-Content -LiteralPath $zSha -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+            $za = (Get-FileHash -LiteralPath $ZipFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($za -ne $ze) { throw "便携包 SHA-256 校验失败：$ZipFile" }
+        }
+        $stParent = Join-Path $SandboxIssDir "stage_$TwinVer"
+        $stRoot = Join-Path $stParent "YB-Distill"
+        New-Item -ItemType Directory -Path $stParent -Force | Out-Null
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipFile, $stParent)
+        $udEmpty = Join-Path $stRoot "user_data"
+        if (Test-Path -LiteralPath $udEmpty -PathType Container) {
+            Remove-Item -LiteralPath $udEmpty -Recurse -Force
+        }
+        $outDir = Join-Path $SandboxIssDir "out_$TwinVer"
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+        $iconPath = Join-Path $RepoRoot "app\assets\yb_distill.ico"
+        $licPath = Join-Path $RepoRoot "LICENSE"
+        & $IsccExe "/Q" "/DMyAppVersion=$TwinVer" "/DSourceDir=$stRoot" "/DOutputDir=$outDir" "/DIconFile=$iconPath" "/DLicenseFile=$licPath" "/O$outDir" "/F$OutName" $SandboxIssPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "沙盒孪生安装包编译失败（v$TwinVer, ExitCode=$LASTEXITCODE）。"
+        }
+        return (Join-Path $outDir "$OutName.exe")
+    }
+
+    $ZipNew = Join-Path $DistDir "YB-Distill-v$Version-win64-portable.zip"
+    $ZipLeg = Join-Path $DistDir "YB-Distill-v$LegacyVersion-win64-portable.zip"
+    $ActiveSetupExe = Build-SandboxTwinSetup -ZipFile $ZipNew -TwinVer $Version -OutName "twin_new"
+    $ActiveLegacyExe = Build-SandboxTwinSetup -ZipFile $ZipLeg -TwinVer $LegacyVersion -OutName "twin_legacy"
+    $SandboxNote = "隔离沙盒 AppId 模式（suffix=$IsolatedSandboxSuffix），正式包 PE/SHA-256/ProductVersion($RealSetupProdVer / $RealLegacyProdVer) 已独立实核，宿主机生产安装注册表原封未动"
 }
 
 function Snapshot-Shortcuts {
@@ -111,7 +238,7 @@ function Invoke-SpecificInstallerSilent([string]$InstallerExe, [string]$TargetDi
 }
 
 function Invoke-InstallerSilent([string]$TargetDir, [string]$LogFile) {
-    return (Invoke-SpecificInstallerSilent -InstallerExe $SetupPath -TargetDir $TargetDir -LogFile $LogFile)
+    return (Invoke-SpecificInstallerSilent -InstallerExe $ActiveSetupExe -TargetDir $TargetDir -LogFile $LogFile)
 }
 
 function Invoke-UninstallerSilent([string]$UninsExe, [string]$ExtraFlag, [string]$LogFile) {
@@ -430,7 +557,7 @@ sys.exit(0 if ok else 1)
     $StepResults.Add("Step 5 (Reinstall Resume + Junction Guard + Uninstall Branch B /WIPEUSERDATA=1): PASS (ExitCode=0, install dir & registry removed, external sentinel intact)")
     Write-Host "  PASS: Step 5 重装接续、重解析点防误删与卸载分支 B（彻底清除 user_data）通过"
 
-    # ---- Step 6: 真 v1.1.0 -> v$Version 跨版覆盖安装升级 + youtube_browser 保护 ----
+    # ---- Step 6: 真 v$LegacyVersion -> v$Version 跨版覆盖安装升级 + youtube_browser 保护 ----
     $CrossDir = Join-Path $OwnedDir "YB Distill 跨版升级目录"
     if (-not [string]::IsNullOrWhiteSpace($LegacySetupPath) -and (Test-Path -LiteralPath $LegacySetupPath -PathType Leaf)) {
         $CrossExe = Join-Path $CrossDir "YB-Distill.exe"
@@ -442,14 +569,14 @@ sys.exit(0 if ok else 1)
         $CrossWake = Join-Path $CrossUd "tmp\instance_wake.key"
         $CrossDb = Join-Path $CrossUd "state.db"
 
-        $log6a = Join-Path $LogDir "step6a_install_v110.log"
-        $code6a = Invoke-SpecificInstallerSilent -InstallerExe $LegacySetupPath -TargetDir $CrossDir -LogFile $log6a
+        $log6a = Join-Path $LogDir "step6a_install_legacy.log"
+        $code6a = Invoke-SpecificInstallerSilent -InstallerExe $ActiveLegacyExe -TargetDir $CrossDir -LogFile $log6a
         if ($code6a -ne 0) {
-            throw "Step 6a 静默安装旧版 v1.1.0 失败（ExitCode=$code6a），详见日志：$log6a"
+            throw "Step 6a 静默安装旧版 v$LegacyVersion 失败（ExitCode=$code6a），详见日志：$log6a"
         }
         $reg6a = Get-ItemProperty -LiteralPath $RegPath
-        if ([string]$reg6a.DisplayVersion -ne "1.1.0") {
-            throw "Step 6a 旧版注册表 DisplayVersion 异常：expected=1.1.0 actual=$($reg6a.DisplayVersion)"
+        if ([string]$reg6a.DisplayVersion -ne $LegacyVersion) {
+            throw "Step 6a 旧版注册表 DisplayVersion 异常：expected=$LegacyVersion actual=$($reg6a.DisplayVersion)"
         }
         $null = Start-DesktopAndWait -ExePath $CrossExe -WorkDir $CrossDir -InstanceFile $CrossInst -WakeFile $CrossWake
         Stop-DesktopGracefully -InstanceFile $CrossInst -WakeFile $CrossWake
@@ -459,7 +586,7 @@ sys.exit(0 if ok else 1)
 
         $CrossNote = Join-Path $CrossUd "Corpus_Library\gate5_cross_note.md"
         New-Item -ItemType Directory -Path (Split-Path $CrossNote) -Force | Out-Null
-        [System.IO.File]::WriteAllText($CrossNote, "# Cross Upgrade v1.1.0 -> v$Version`n`nPreserve note intact.`n", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($CrossNote, "# Cross Upgrade v$LegacyVersion -> v$Version`n`nPreserve note intact.`n", (New-Object System.Text.UTF8Encoding($false)))
         $CrossNoteSha = (Get-FileHash -LiteralPath $CrossNote -Algorithm SHA256).Hash.ToLowerInvariant()
 
         $CrossYtDir = Join-Path $CrossUd ".local_profile\youtube_browser"
@@ -470,7 +597,7 @@ sys.exit(0 if ok else 1)
         Test-DbIntegrity -PyExe $CrossPy -DbPath $CrossDb
 
         $log6b = Join-Path $LogDir "step6b_upgrade_to_target.log"
-        $code6b = Invoke-SpecificInstallerSilent -InstallerExe $SetupPath -TargetDir $CrossDir -LogFile $log6b
+        $code6b = Invoke-SpecificInstallerSilent -InstallerExe $ActiveSetupExe -TargetDir $CrossDir -LogFile $log6b
         if ($code6b -ne 0) {
             throw "Step 6b 覆盖安装升级至 v$Version 失败（ExitCode=$code6b），详见日志：$log6b"
         }
@@ -516,8 +643,24 @@ sys.exit(0 if ok else 1)
             throw "Step 6c 完成后检测到残留测试进程！"
         }
         Assert-NoShortcutResidue
-        $StepResults.Add("Step 6 (Cross-version Upgrade v1.1.0 -> v$Version + youtube_browser Junction Guard + Wipe Uninstall): PASS (ExitCode=0, DisplayVersion 1.1.0->$Version, note/marker/state.db/sentinel intact, registry clean)")
-        Write-Host "  PASS: Step 6 真跨版升级（v1.1.0 -> v$Version）与 youtube_browser 重解析点防误删通过"
+        $StepResults.Add("Step 6 (Cross-version Upgrade v$LegacyVersion -> v$Version + youtube_browser Junction Guard + Wipe Uninstall): PASS (ExitCode=0, DisplayVersion $LegacyVersion->$Version, note/marker/state.db/sentinel intact, registry clean)")
+        Write-Host "  PASS: Step 6 真跨版升级（v$LegacyVersion -> v$Version）与 youtube_browser 重解析点防误删通过"
+    }
+
+    if ($SandboxMode -and $null -ne $ProdSnapshot) {
+        if (-not (Test-Path -LiteralPath $ProdRegPath)) {
+            throw "安全失败：宿主机真实生产卸载注册表项意外消失！"
+        }
+        $pvAfter = Get-ItemProperty -LiteralPath $ProdRegPath
+        if (
+            [string]$pvAfter.DisplayVersion -ne $ProdSnapshot.DisplayVersion -or
+            [string]$pvAfter.InstallLocation -ne $ProdSnapshot.InstallLocation -or
+            [string]$pvAfter.UninstallString -ne $ProdSnapshot.UninstallString -or
+            [string]$pvAfter.InstallDate -ne $ProdSnapshot.InstallDate
+        ) {
+            throw "安全失败：宿主机真实生产卸载注册表项发生意外变动！"
+        }
+        Write-Host "  PASS: 宿主机真实生产卸载项（v$($ProdSnapshot.DisplayVersion)）100% 原封未动"
     }
 
     $OverallPass = $true
@@ -556,10 +699,11 @@ $ReportLines = @(
     "- **安装包文件名**：``YB-Distill-v$Version-win64-setup.exe``",
     "- **安装包体积**：``$SetupSize bytes``（$([Math]::Round($SetupSize / 1MB, 2)) MB）",
     "- **安装包 SHA-256**：``$ActualSha``",
+    "- **运行模式**：``$(if ($SandboxMode) { 'isolated_sandbox_appid' } else { 'production_appid' })``$(if ($SandboxNote) { '（' + $SandboxNote + '）' } else { '' })",
     "- **隔离特征**：仓库忽略目录内中文与空格路径、剥离外部工具 PATH、全程 ``/NOICONS /MERGETASKS=`"!desktopicon`"``",
     "- **最终结论**：**``$StatusText``**",
     "",
-    "## 五步实测结果",
+    "## 六步实测结果",
     ""
 )
 foreach ($line in $StepResults) {
@@ -569,7 +713,8 @@ $ReportLines += @(
     "",
     "## 宿主机零残留核验",
     "",
-    "- HKCU 卸载注册表项已彻底清除（0 残留）",
+    "- HKCU 沙盒卸载注册表项已彻底清除（0 残留）",
+    "- 宿主机真实生产安装注册表项：$(if ($SandboxMode -and $null -ne $ProdSnapshot) { '100% 原封未动（v' + $ProdSnapshot.DisplayVersion + '）' } else { '不适用（无并存生产安装）' })",
     "- 宿主机桌面与开始菜单 0 新增快捷方式",
     "- 0 残留测试进程、0 残留临时净室目录"
 )

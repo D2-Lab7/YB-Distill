@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "app_version": "1.1.1",
+  "app_version": "1.1.2",
   "python_version_prefix": "3.12.",
   "python_version_locked": "3.12.16",
   "webview2_min_version": "86.0.622.0",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import logging
 import os
@@ -49,6 +50,250 @@ YOUTUBE_LOGIN_COOKIE_NAMES: frozenset[str] = frozenset(
         "LOGIN_INFO",
     }
 )
+YOUTUBE_REQUIRED_COOKIE_DOMAINS: tuple[str, ...] = ("youtube.com",)
+_MAX_IMPORT_COOKIES_BYTES = 2 * 1024 * 1024
+
+
+class CookiesImportValidationError(ValueError):
+    """Structured Fail-Loud validation error for manual cookies.txt imports."""
+
+    def __init__(self, error_code: str, message_zh: str, message_en: str) -> None:
+        super().__init__(message_zh)
+        self.error_code = str(error_code)
+        self.message_zh = str(message_zh)
+        self.message_en = str(message_en)
+
+    @property
+    def code(self) -> str:
+        return self.error_code
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_code": self.error_code,
+            "code": self.error_code,
+            "error": self.message_zh,
+            "error_en": self.message_en,
+        }
+
+
+def validate_youtube_cookies_bytes(
+    raw_bytes: bytes,
+    *,
+    require_youtube_domain: bool = True,
+    require_login_session: bool = True,
+    now_ts: float | None = None,
+) -> tuple[str, int]:
+    """Validate Netscape cookies.txt bytes with staged diagnostics and zero secret leakage."""
+    if not raw_bytes:
+        raise CookiesImportValidationError(
+            "COOKIES_EMPTY_FILE",
+            "导入的 cookies.txt 文件为空，请重新从日常浏览器导出后再试。",
+            "The selected cookies.txt file is empty. Please export it again from your browser.",
+        )
+    if len(raw_bytes) > _MAX_IMPORT_COOKIES_BYTES:
+        raise CookiesImportValidationError(
+            "COOKIES_TOO_LARGE",
+            "cookies.txt 文件过大（上限 2MB）。",
+            "cookies.txt exceeds the 2 MB size limit.",
+        )
+    if b"\x00" in raw_bytes:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件（检测到二进制内容），请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+            "Not a valid Netscape cookies.txt file (binary data detected). Please export directly using the browser extension.",
+        )
+    try:
+        text = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件（编码须为 UTF-8 / ASCII 纯文本），请直接通过浏览器插件导出。",
+            "Not a valid Netscape cookies.txt file (UTF-8 / ASCII plain text required). Please export directly using the browser extension.",
+        ) from None
+
+    if not text.strip():
+        raise CookiesImportValidationError(
+            "COOKIES_EMPTY_FILE",
+            "导入的 cookies.txt 文件为空，请重新从日常浏览器导出后再试。",
+            "The selected cookies.txt file is empty. Please export it again from your browser.",
+        )
+
+    for line in text.splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        if st[0] in "{[":
+            raise CookiesImportValidationError(
+                "COOKIES_JSON_FORMAT",
+                "检测到 JSON 格式文件（在插件中误选了 JSON 导出）。请在 Get cookies.txt LOCALLY 导出菜单中保持默认的 Netscape 格式，点击 Export 重新导出后再导入。",
+                "JSON format detected. In 'Get cookies.txt LOCALLY', keep the default Netscape format and click Export before importing again.",
+            )
+        break
+
+    valid_lines = 0
+    kept_lines: list[str] = ["# Netscape HTTP Cookie File"]
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if line.startswith("#HttpOnly_"):
+            check = line[len("#HttpOnly_"):]
+        elif line.startswith("#") or not line.strip():
+            continue
+        else:
+            check = line
+        parts = check.split("\t")
+        if len(parts) != 7:
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行不是标准的 7 列制表符格式），请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+                f"Not a valid Netscape cookies.txt file (line {idx} is not 7 tab-separated columns). Export directly using the browser extension instead of pasting manually.",
+            )
+        dom, inc_sub, path_val, secure_val, expires_at, name_val, _val = parts
+        if not dom.strip() or not name_val.strip():
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行缺少域名或 Cookie 名称），请重新通过插件导出。",
+                f"Not a valid Netscape cookies.txt file (line {idx} is missing domain or cookie name). Export again using the browser extension.",
+            )
+        if name_val != name_val.strip() or dom != dom.strip():
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行域名或 Cookie 名称含非法首尾空白），请重新通过插件导出。",
+                f"Not a valid Netscape cookies.txt file (line {idx} contains leading/trailing whitespace in domain or name). Export again using the browser extension.",
+            )
+        if inc_sub.strip().upper() not in ("TRUE", "FALSE") or secure_val.strip().upper() not in ("TRUE", "FALSE"):
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行布尔标记异常），请重新通过插件导出。",
+                f"Not a valid Netscape cookies.txt file (invalid TRUE/FALSE flag on line {idx}). Export again using the browser extension.",
+            )
+        if not path_val.strip().startswith("/"):
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行路径字段异常），请重新通过插件导出。",
+                f"Not a valid Netscape cookies.txt file (invalid path field on line {idx}). Export again using the browser extension.",
+            )
+        if expires_at != expires_at.strip() or (expires_at and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires_at)):
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                f"不是有效的 Netscape cookies.txt 文件（第 {idx} 行过期时间戳异常），请重新通过插件导出。",
+                f"Not a valid Netscape cookies.txt file (invalid expiry timestamp on line {idx}). Export again using the browser extension.",
+            )
+        valid_lines += 1
+        if _domain_matches(dom, YOUTUBE_COOKIE_DOMAINS):
+            kept_lines.append(line)
+
+    if valid_lines <= 0:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件，请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+            "Not a valid Netscape cookies.txt file. Please export directly using the browser extension instead of creating or pasting text manually.",
+        )
+
+    parsed_cookies: list[Any] = []
+    try:
+        mj = MozillaCookieJar()
+        mj._really_load(io.StringIO(text), "cookies.txt", ignore_discard=True, ignore_expires=True)
+        parsed_cookies = list(mj)
+    except Exception:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件，请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+            "Not a valid Netscape cookies.txt file. Please export directly using the browser extension instead of creating or pasting text manually.",
+        ) from None
+
+    if len(parsed_cookies) <= 0:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件，请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+            "Not a valid Netscape cookies.txt file. Please export directly using the browser extension instead of creating or pasting text manually.",
+        )
+
+    try:
+        from yt_dlp.cookies import YoutubeDLCookieJar  # type: ignore
+
+        yj = YoutubeDLCookieJar("cookies.txt")
+        yj.open = lambda _fn, *_a, **_kw: io.StringIO(text)  # type: ignore[method-assign]
+        yj.load(ignore_discard=True, ignore_expires=True)
+        if len(yj) <= 0:
+            raise CookiesImportValidationError(
+                "COOKIES_INVALID_NETSCAPE",
+                "不是有效的 Netscape cookies.txt 文件，请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+                "Not a valid Netscape cookies.txt file. Please export directly using the browser extension instead of creating or pasting text manually.",
+            )
+    except ImportError:
+        pass
+    except CookiesImportValidationError:
+        raise
+    except Exception:
+        raise CookiesImportValidationError(
+            "COOKIES_INVALID_NETSCAPE",
+            "不是有效的 Netscape cookies.txt 文件，请直接通过浏览器插件导出，切勿手工新建文本或复制粘贴内容。",
+            "Not a valid Netscape cookies.txt file. Please export directly using the browser extension instead of creating or pasting text manually.",
+        ) from None
+
+    if require_youtube_domain:
+        has_yt_domain = any(
+            _domain_matches(str(getattr(c, "domain", "") or ""), YOUTUBE_REQUIRED_COOKIE_DOMAINS)
+            for c in parsed_cookies
+        )
+        if not has_yt_domain:
+            raise CookiesImportValidationError(
+                "COOKIES_NO_YOUTUBE_DOMAIN",
+                "文件格式正确，但未包含任何 youtube.com 登录记录（常见于在扩展商店页面直接点了导出）。请先切换到已打开 https://www.youtube.com 的标签页，再点击插件图标导出。",
+                "Valid cookie file, but it contains no youtube.com records (common if exported while still on the extension store tab). Switch to an open https://www.youtube.com tab first, then click the extension icon to export.",
+            )
+
+    if require_login_session:
+        now = float(time.time() if now_ts is None else now_ts)
+        has_login = False
+        for c in parsed_cookies:
+            c_name = str(getattr(c, "name", "") or "")
+            c_val = str(getattr(c, "value", "") or "").strip()
+            c_dom = str(getattr(c, "domain", "") or "")
+            if c_name not in YOUTUBE_LOGIN_COOKIE_NAMES or not c_val:
+                continue
+            if not _domain_matches(c_dom, YOUTUBE_REQUIRED_COOKIE_DOMAINS):
+                continue
+            exp_val = getattr(c, "expires", None)
+            if exp_val is None or exp_val == 0:
+                has_login = True
+                break
+            try:
+                if float(exp_val) > now:
+                    has_login = True
+                    break
+            except (TypeError, ValueError):
+                continue
+        if not has_login:
+            raise CookiesImportValidationError(
+                "COOKIES_MISSING_LOGIN_SESSION",
+                "导入的文件未包含已登录账号（仅包含未登录游客状态，无法解除 YouTube 人机验证）。请确认日常浏览器右上角已显示 YouTube 账号头像后，再重新导出导入。",
+                "The imported file has no signed-in YouTube account session (guest cookies cannot bypass bot verification). Confirm your YouTube avatar is shown at top-right in your daily browser, then export again.",
+            )
+
+    if len(kept_lines) > 1:
+        minimized_text = "\n".join(kept_lines) + "\n"
+        minimized_count = len(kept_lines) - 1
+        return minimized_text, minimized_count
+    return text, len(parsed_cookies)
+
+
+def import_verified_youtube_cookies_bytes(
+    raw_bytes: bytes,
+    *,
+    auth_store: YouTubeAuthStateStore,
+    now_ts: float | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Validate manual cookies.txt bytes first, then atomically persist and refresh auth state."""
+    normalized_text, parsed_count = validate_youtube_cookies_bytes(
+        raw_bytes,
+        require_youtube_domain=True,
+        require_login_session=True,
+        now_ts=now_ts,
+    )
+    state = auth_store.save_verified_cookies(normalized_text)
+    logging.info("YouTube cookies.txt 手动导入成功（count=%d）", parsed_count)
+    return state, parsed_count
 
 
 def _clean_cookie_field(value: Any) -> str:

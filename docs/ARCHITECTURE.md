@@ -1,4 +1,4 @@
-# YB-Distill 系统架构与扩展契约（v1.1.1 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.1.2 · D² Lab）
 
 本文档定义 YB-Distill 的独立桌面程序壳（`pywebview==6.1` + WebView2）、三层物理隔离拓扑、异步两层批量采集与原子数据层、四大核心扩展接口契约以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 
@@ -12,6 +12,7 @@
 4. **原子数据层与全产物发布日志**：`state.db` 升级至 `PRAGMA user_version = 2`（`works` 41 列、`capture_jobs`、`capture_job_items`、`publish_journal`、`schema_migrations`），配合 Win32 挂起态 Job Object（`Win32SuspendedProcess`）进程树强杀与 4 步启动崩溃自愈。
 5. **四大远期扩展卡槽（`v1.2.0 / v1.3.0`）**：`AdapterRegistry` 插件注册表、两段式预选勾选状态与计数（`pending_selection` / `skipped_unselected`）、`DesktopBridge.pick_local_media_files` 本地文件白名单令牌，以及构建/净室 `SQLite FTS5` 编译可用性必检。
 6. **YouTube 原生隔离浏览器登录与链接防呆（`v1.1.1`）**：新增 `YouTubeBrowserAuthManager`（`app/corpus_factory/adapters/youtube/browser_auth.py`），以纯标准库直连回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、强制绕过系统代理），使用隔离目录 `user_data/.local_profile/youtube_browser` 并按 `MozillaCookieJar`/`YoutubeDLCookieJar` 双兼容规范原子落盘，同步后立即发送 `Browser.close` 自动收起登录窗；双平台解析器支持中文编码 `@频道名` 安全解码与 `TARGET_KIND_MISMATCH` 结构化防呆切页。
+7. **YouTube 双通道登录引导闭环与五级 `cookies.txt` 校验（`v1.1.2`）**：在 `browser_auth.py` 中收敛共享校验/导入函数 `validate_youtube_cookies_bytes()` 与 `import_verified_youtube_cookies_bytes()`（HTTP 与 `DesktopBridge.pick_youtube_cookies_file` 共用），按 `COOKIES_EMPTY_FILE` -> `COOKIES_TOO_LARGE` -> `COOKIES_JSON_FORMAT` -> `COOKIES_INVALID_NETSCAPE` -> `COOKIES_NO_YOUTUBE_DOMAIN` -> `COOKIES_MISSING_LOGIN_SESSION` 分级 Fail-Loud 拦截且严禁覆盖既有有效文件，校验通过后走 `save_verified_cookies()` 原子刷新 `cookie_health="valid"` 与 `platform_verification_state="clear"`；前端取消 `<details>` 折叠隐藏，改为方式一（弹窗登录 + Passkey/`g.co/sc` 动态防卡死分流条）与方式二（日常浏览器插件直达/复制 + 导入即续跑冻结 `job_id`/`execution_gen`）并列可见闭环。
 
 ---
 

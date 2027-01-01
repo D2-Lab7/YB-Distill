@@ -12,7 +12,7 @@ _HEX_COLOR_RE = re.compile(r"(?<![A-Za-z0-9_-])#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{
 _FUNC_COLOR_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(", re.IGNORECASE)
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE0F]")
 _SCANNED_SUFFIXES = frozenset({".css", ".html", ".htm", ".js", ".mjs", ".svg", ".jinja", ".jinja2", ".j2"})
-_EMOJI_SCANNED_SUFFIXES = _SCANNED_SUFFIXES | frozenset({".py", ".md"})
+_EMOJI_SCANNED_SUFFIXES = _SCANNED_SUFFIXES | frozenset({".py", ".md", ".yml", ".yaml", ".iss", ".isl", ".ps1", ".txt", ".bat"})
 
 _FORBIDDEN_COMMON_TERMS = (
     "预留小红书",
@@ -194,17 +194,28 @@ def find_emoji_violations(files: list[Path]) -> list[str]:
 
 def test_ui_zero_unicode_emojis() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    app_dir = repo_root / "app"
-    targets = sorted(p for p in app_dir.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        targets = [repo_root / rel.strip() for rel in proc.stdout.splitlines() if rel.strip()]
+    else:
+        targets = sorted(
+            p
+            for p in repo_root.rglob("*")
+            if p.is_file() and not any(part in (".git", ".venv", "__pycache__", "dist", "user_data", ".tools") for part in p.parts)
+        )
     violations = find_emoji_violations(targets)
-    assert not violations, f"Unicode emoji characters detected under app/: {violations}"
+    assert not violations, f"Unicode emoji characters detected in repository files: {violations}"
 
 
 def test_emoji_guard_catches_sample_emojis(tmp_path: Path) -> None:
     bad_html = tmp_path / "bad.html"
-    bad_html.write_text("<button>📖 Manual</button>\n", encoding="utf-8")
+    bad_html.write_text("<button>\U0001F4D6 Manual</button>\n", encoding="utf-8")
     bad_js = tmp_path / "bad.js"
-    bad_js.write_text("const msg = '✅ ok';\n", encoding="utf-8")
+    bad_js.write_text("const msg = '\u2705 ok';\n", encoding="utf-8")
     clean_js = tmp_path / "clean.js"
     clean_js.write_text("const msg = 'OK';\n", encoding="utf-8")
     hits = find_emoji_violations([bad_html, bad_js, clean_js])

@@ -30,7 +30,13 @@ from corpus_factory import APP_ID, __version__
 from corpus_factory.adapters import IncrementalStopTracker, build_adapter_registry, detect_platform_adapter
 _ORIG_BUILD_ADAPTER_REGISTRY = build_adapter_registry
 from corpus_factory.adapters.douyin import VerificationRequiredError, build_fallback_stream_groups
-from corpus_factory.adapters.youtube.browser_auth import YouTubeBrowserAuthManager, is_safe_youtube_open_url
+from corpus_factory.adapters.youtube.browser_auth import (
+    CookiesImportValidationError,
+    YouTubeBrowserAuthManager,
+    import_verified_youtube_cookies_bytes,
+    is_safe_youtube_open_url,
+    validate_youtube_cookies_bytes,
+)
 from corpus_factory.config import ConfigStore, _merge_secret_update, is_masked_placeholder
 from corpus_factory.db import (StateDB, make_work_uid, ClientRequestConflictError,
                                DatabaseRecoveryRequiredError, StaleExecutionGenError)
@@ -92,6 +98,7 @@ from corpus_factory.security import (
     export_diagnostics_zip,
     resolve_safe_subpath,
     sanitize_persisted_options,
+    scrub_sensitive_text,
     validate_safe_slug,
     validate_same_origin,
 )
@@ -1257,67 +1264,6 @@ def create_app(
             return 0
         return sum(1 for p in d_dir.rglob("*.md") if p.is_file() and p.name != "_domain_lens.md")
 
-    def _parse_and_validate_netscape_cookies(raw_text: str) -> tuple[int, str]:
-        """Validate Netscape cookies.txt strictly matching yt-dlp's YoutubeDLCookieJar rules."""
-        import io as _io
-
-        text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
-        for line in text.splitlines():
-            st = line.strip()
-            if not st:
-                continue
-            if st[0] in '[{"':
-                return 0, "检测到 JSON 格式；请导出 Netscape 纯文本格式（制表符分隔 7 列）的 cookies.txt。"
-            break
-
-        valid_count = 0
-        normalized_lines: list[str] = []
-        for idx, raw_line in enumerate(text.splitlines(), start=1):
-            line = raw_line
-            if line.startswith("#HttpOnly_"):
-                check = line[len("#HttpOnly_"):]
-            elif line.startswith("#") or not line.strip():
-                normalized_lines.append(line)
-                continue
-            else:
-                check = line
-            parts = check.split("\t")
-            if len(parts) != 7:
-                return 0, f"第 {idx} 行格式非法（需要严格制表符分隔的 7 列 Netscape 记录，实际 {len(parts)} 列）。"
-            dom, inc_sub, path_val, secure_val, expires_at, name_val, _val = parts
-            if not dom.strip() or not name_val.strip():
-                return 0, f"第 {idx} 行缺少 domain 或 cookie name 字段。"
-            if inc_sub.strip().upper() not in ("TRUE", "FALSE"):
-                return 0, f"第 {idx} 行 include_subdomains 字段必须为 TRUE/FALSE。"
-            if not path_val.strip().startswith("/"):
-                return 0, f"第 {idx} 行 path 字段必须以 / 开头。"
-            if secure_val.strip().upper() not in ("TRUE", "FALSE"):
-                return 0, f"第 {idx} 行 secure 字段必须为 TRUE/FALSE。"
-            if expires_at != expires_at.strip():
-                return 0, f"第 {idx} 行 expires 字段不能包含首尾空白字符。"
-            if expires_at and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires_at):
-                return 0, f"第 {idx} 行 expires 字段非法（必须为空或非负数字时间戳）。"
-            valid_count += 1
-            normalized_lines.append(line)
-
-        if valid_count <= 0:
-            return 0, "未识别到任何有效的 Netscape Cookie 记录。"
-
-        try:
-            from yt_dlp.cookies import YoutubeDLCookieJar  # type: ignore
-
-            jar = YoutubeDLCookieJar("cookies.txt")
-            text_payload = "\n".join(normalized_lines) + "\n"
-            jar.open = lambda _fn, *_a, **_kw: _io.StringIO(text_payload)  # type: ignore[method-assign]
-            jar.load(ignore_discard=True, ignore_expires=True)
-            if len(jar) <= 0:
-                return 0, "yt-dlp 未能解析出任何有效 Cookie 记录。"
-            return len(jar), ""
-        except ImportError:
-            return valid_count, ""
-        except Exception:
-            return 0, "Netscape Cookie 解析失败，请确认文件为标准 Netscape 7 列制表符文本格式。"
-
     def _youtube_auth_status_payload() -> dict[str, Any]:
         cfg = config_store.get_internal()
         net = cfg.get("network") or {}
@@ -1334,9 +1280,17 @@ def create_app(
             try:
                 size_bytes = int(cp.stat().st_size)
                 if size_bytes > 0:
-                    raw_txt = cp.read_text(encoding="utf-8", errors="replace")
-                    cookies_count, _err = _parse_and_validate_netscape_cookies(raw_txt)
-                    has_cookies = cookies_count > 0
+                    raw_disk = cp.read_bytes()
+                    try:
+                        _norm_txt, cookies_count = validate_youtube_cookies_bytes(
+                            raw_disk,
+                            require_youtube_domain=False,
+                            require_login_session=False,
+                        )
+                        has_cookies = cookies_count > 0
+                    except CookiesImportValidationError:
+                        cookies_count = 0
+                        has_cookies = False
                     if has_cookies:
                         updated_at = datetime.fromtimestamp(cp.stat().st_mtime, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
             except OSError:
@@ -1366,6 +1320,11 @@ def create_app(
             "browser_open": browser_open,
             "browser_name": str(browser_stat.get("browser_name") or ""),
             "paused_youtube_job_id": str(paused_yt_job.get("job_id") or "") if paused_yt_job else "",
+            "paused_youtube_execution_gen": (
+                int(paused_yt_job["execution_gen"])
+                if paused_yt_job and paused_yt_job.get("execution_gen") is not None
+                else None
+            ),
             "paused_job_query_ok": bool(query_ok),
         }
 
@@ -1373,11 +1332,11 @@ def create_app(
     def youtube_auth_status() -> dict[str, Any]:
         return _youtube_auth_status_payload()
 
-    def _extract_multipart_file_bytes(raw_body: bytes, content_type: str) -> bytes:
-        """Stdlib-only single-file multipart parser (avoids requiring python-multipart dependency)."""
+    def _extract_multipart_file_bytes(raw_body: bytes, content_type: str) -> bytes | None:
+        """Stdlib-only single-file multipart parser (returns b'' for empty file part, None if absent)."""
         m = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, re.IGNORECASE)
         if not m:
-            return b""
+            return None
         boundary = (m.group(1) or m.group(2)).encode("latin-1", errors="ignore")
         delim = b"--" + boundary
         for part in raw_body.split(delim):
@@ -1399,45 +1358,74 @@ def create_app(
             elif payload.endswith(b"\n"):
                 payload = payload[:-1]
             return payload
-        return b""
+        return None
 
     @app.post("/api/auth/youtube/cookies")
     async def upload_youtube_cookies(request: Request) -> JSONResponse:
         ctype = (request.headers.get("content-type") or "").lower()
-        raw_bytes = b""
+        raw_bytes: bytes | None = b""
         if "multipart/form-data" in ctype:
             body_bytes = await request.body()
             if len(body_bytes) > 3 * 1024 * 1024:
-                return JSONResponse(status_code=400, content={"error": "cookies.txt 文件过大（上限 2MB）。", "code": "COOKIES_TOO_LARGE"})
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error_code": "COOKIES_TOO_LARGE",
+                        "code": "COOKIES_TOO_LARGE",
+                        "error": "cookies.txt 文件过大（上限 2MB）。",
+                        "error_en": "cookies.txt exceeds the 2 MB size limit.",
+                    },
+                )
             raw_bytes = _extract_multipart_file_bytes(body_bytes, request.headers.get("content-type") or "")
-            if not raw_bytes:
-                return JSONResponse(status_code=400, content={"error": "请选择有效的 cookies.txt 文件。", "code": "COOKIES_MISSING"})
+            if raw_bytes is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error_code": "COOKIES_EMPTY_FILE",
+                        "code": "COOKIES_EMPTY_FILE",
+                        "error": "未检测到上传的 cookies.txt 文件，请重新选择后再试。",
+                        "error_en": "No cookies.txt file was provided. Please select a valid file and try again.",
+                    },
+                )
         else:
             try:
                 body = await request.json()
-                text_val = str(body.get("content") or "")
-                raw_bytes = text_val.encode("utf-8")
+                if not isinstance(body, dict):
+                    raise ValueError("body must be object")
+                text_val = body.get("content")
+                if text_val is None:
+                    text_val = ""
+                raw_bytes = str(text_val).encode("utf-8")
             except Exception:
-                return JSONResponse(status_code=400, content={"error": "请求格式无效，请上传 cookies.txt 或提交文本内容。", "code": "COOKIES_INVALID"})
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error_code": "COOKIES_INVALID_NETSCAPE",
+                        "code": "COOKIES_INVALID_NETSCAPE",
+                        "error": "请求格式无效，请上传标准 Netscape 格式的 cookies.txt 文件。",
+                        "error_en": "Invalid request payload. Please upload a valid Netscape cookies.txt file.",
+                    },
+                )
 
-        if not raw_bytes:
-            return JSONResponse(status_code=400, content={"error": "cookies.txt 内容为空。", "code": "COOKIES_EMPTY"})
-        if len(raw_bytes) > 2 * 1024 * 1024:
-            return JSONResponse(status_code=400, content={"error": "cookies.txt 文件过大（上限 2MB）。", "code": "COOKIES_TOO_LARGE"})
-        if b"\x00" in raw_bytes:
-            return JSONResponse(status_code=400, content={"error": "文件包含二进制内容，请确认上传的是 Netscape 格式的纯文本 cookies.txt。", "code": "COOKIES_INVALID"})
         try:
-            text = raw_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return JSONResponse(status_code=400, content={"error": "cookies.txt 编码必须为 UTF-8 / ASCII 纯文本。", "code": "COOKIES_INVALID"})
-
-        cnt, err_msg = _parse_and_validate_netscape_cookies(text)
-        if cnt <= 0:
+            await run_in_threadpool(lambda: import_verified_youtube_cookies_bytes(raw_bytes, auth_store=auth))
+        except CookiesImportValidationError as exc:
+            return JSONResponse(status_code=400, content=exc.to_payload())
+        except (OSError, RuntimeError) as exc:
+            logging.warning("YouTube cookies.txt 写入失败（type=%s）", type(exc).__name__)
             return JSONResponse(
-                status_code=400,
-                content={"error": err_msg or "未识别到有效的 Netscape Cookie 记录。", "code": "COOKIES_INVALID"},
+                status_code=500,
+                content={
+                    "ok": False,
+                    "error_code": "COOKIES_IMPORT_FAILED",
+                    "code": "COOKIES_IMPORT_FAILED",
+                    "error": "保存 cookies.txt 失败，请检查磁盘空间或文件权限后重试（原有登录状态未被破坏）。",
+                    "error_en": "Failed to save cookies.txt. Check disk space or file permissions and retry (existing login state was preserved).",
+                },
             )
-        auth.upload(text.replace("\r\n", "\n"))
         return JSONResponse({"ok": True, **_youtube_auth_status_payload()})
 
     @app.delete("/api/auth/youtube/cookies")

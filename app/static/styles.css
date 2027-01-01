@@ -2025,33 +2025,91 @@ textarea::-webkit-scrollbar-corner,
 .yt-login-lead {
   margin: 0 0 var(--cf-space-2);
   font-size: var(--cf-text-xs);
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--cf-text-secondary);
 }
 
 .yt-login-actions {
   flex-wrap: wrap;
   gap: var(--cf-space-2);
+  align-items: center;
 }
 
-.yt-advanced-details {
-  margin-top: var(--cf-space-3);
+.yt-method-card {
+  margin-top: var(--cf-space-2);
+  padding: var(--cf-space-3);
   border: 1px solid var(--cf-border-subtle);
   border-radius: var(--cf-radius-sm);
   background: var(--cf-bg-subtle);
 }
 
-.yt-advanced-details > summary {
-  padding: var(--cf-space-2) var(--cf-space-3);
-  font-size: var(--cf-text-xs);
+.yt-method-title {
+  margin: 0 0 var(--cf-space-2);
+  font-size: var(--cf-text-sm);
   font-weight: 600;
-  color: var(--cf-text-secondary);
-  cursor: pointer;
-  user-select: none;
+  color: var(--cf-text-primary);
 }
 
-.yt-advanced-body {
-  padding: 0 var(--cf-space-3) var(--cf-space-3);
+.yt-steps-compact {
+  margin: 0 0 var(--cf-space-2);
+  padding-left: var(--cf-space-4);
+  font-size: var(--cf-text-xs);
+  line-height: 1.5;
+  color: var(--cf-text-secondary);
+}
+
+.yt-steps-compact li {
+  margin-bottom: var(--cf-space-1);
+}
+
+.yt-ext-actions {
+  margin-top: var(--cf-space-1);
+  flex-wrap: wrap;
+  gap: var(--cf-space-2);
+  align-items: center;
+}
+
+.yt-inline-check {
+  margin: 0;
+  font-size: var(--cf-text-xs);
+  color: var(--cf-text-secondary);
+}
+
+.yt-passkey-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cf-space-2);
+  margin-top: var(--cf-space-2);
+  padding: var(--cf-space-2) var(--cf-space-3);
+  border-radius: var(--cf-radius-sm);
+  border: 1px solid var(--cf-status-warn-border);
+  background: var(--cf-status-warn-bg);
+  color: var(--cf-status-warn);
+  font-size: var(--cf-text-xs);
+  line-height: 1.45;
+}
+
+.yt-passkey-text {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.yt-action-feedback {
+  margin-top: var(--cf-space-1);
+  min-height: 0;
+}
+
+.yt-action-feedback .inline-test-result {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.45;
+}
+
+.yt-action-feedback .inline-test-result:empty {
+  display: none;
 }
 
 .btn-link-subtle {
@@ -2068,8 +2126,22 @@ textarea::-webkit-scrollbar-corner,
 }
 
 #youtubeModal .modal-card {
+  width: min(92vw, 760px);
+  max-width: 760px;
   max-height: 88vh;
+  padding: var(--cf-space-4) var(--cf-space-6);
   overflow-y: auto;
+  overflow-x: hidden;
+}
+
+#youtubeModal .modal-section {
+  margin-bottom: var(--cf-space-3);
+  padding-bottom: var(--cf-space-2);
+}
+
+#youtubeModal #ytCookiesStatusBar {
+  flex-wrap: wrap;
+  gap: var(--cf-space-2);
 }
 
 /* Indeterminate progress state (no fabricated percentage before real denominator exists) */

@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.1.1', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.1.2', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
@@ -337,14 +337,50 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert "免登直连" in page.inner_text("#youtubeCapsuleText")
             page.click("#btnYoutubeCapsule")
             page.wait_for_selector("#youtubeModal:not(.hidden)")
-            # v1.1.1: Recommended browser login section visible by default, cookies.txt collapsed
+            # v1.1.2: Dual-channel YouTube auth modal — both methods visible by default (no hidden <details>)
             assert page.locator("#btnOpenYtBrowserLogin").is_visible()
             assert page.locator("#btnSyncYtBrowserLogin").is_visible()
-            assert page.locator("#ytAdvancedDetails").evaluate("el => el.hasAttribute('open')") is False
+            assert page.locator("#btnOpenYtExtStore").is_visible()
+            assert page.locator("#btnCopyYtExtUrl").is_visible()
+            assert page.locator("#btnUploadYtCookies").is_visible()
+            assert page.locator("#ytAdvancedDetails").count() == 0
+            assert page.locator("#ytPasskeyBypassBar").is_hidden()
             _assert_no_horiz_overflow("#youtubeModal .modal-card", "youtubeModal")
-            page.locator("#ytAdvancedDetails > summary").click()
-            page.wait_for_timeout(120)
-            assert page.locator("#ytAdvancedDetails").evaluate("el => el.hasAttribute('open')") is True
+
+            # Copy extension URL button gives immediate feedback with zero console/page errors
+            page.click("#btnCopyYtExtUrl")
+            page.wait_for_timeout(150)
+            assert page.locator("#ytExtCopyResult").inner_text().strip() != ""
+
+            # Bad cookies imports show diagnostic error and never flip status to logged-in
+            # (Real HTTP 400 responses log Chromium's standard "Failed to load resource ... 400"; track & restore strict zero-error listener.)
+            prev_len = len(console_errors)
+            bad_json_file = tmp_path / "yt_bad_json.txt"
+            bad_json_file.write_text('[{"domain": ".youtube.com", "name": "SID", "value": "BAD"}]', encoding="utf-8")
+            page.set_input_files("#ytCookiesFileInput", str(bad_json_file))
+            page.wait_for_timeout(250)
+            assert "JSON" in page.inner_text("#ytCookiesActionResult")
+            assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+
+            bad_guest_file = tmp_path / "yt_bad_guest.txt"
+            bad_guest_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tGUEST\n", encoding="utf-8")
+            page.set_input_files("#ytCookiesFileInput", str(bad_guest_file))
+            page.wait_for_timeout(250)
+            assert "未包含已登录账号" in page.inner_text("#ytCookiesActionResult")
+            assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+
+            # v1.1.2 P1-03: Raw FormData upload catches invalid UTF-8 bytes inside otherwise valid Netscape record
+            bad_utf8_file = tmp_path / "yt_bad_utf8.txt"
+            bad_utf8_file.write_bytes(b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\t\xff\xfeBAD\n")
+            page.set_input_files("#ytCookiesFileInput", str(bad_utf8_file))
+            page.wait_for_timeout(250)
+            assert "Netscape" in page.inner_text("#ytCookiesActionResult")
+            assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+            bad_ck_logs = console_errors[prev_len:]
+            assert len(bad_ck_logs) == 3 and all("400 (Bad Request)" in m for m in bad_ck_logs), f"Unexpected logs during bad cookie check: {bad_ck_logs}"
+            del console_errors[prev_len:]
+
+            # Valid cookies import updates status cleanly
             cookie_file = tmp_path / "yt_test_cookies.txt"
             cookie_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tUI_TEST_COOKIE\n", encoding="utf-8")
             page.set_input_files("#ytCookiesFileInput", str(cookie_file))
@@ -353,6 +389,32 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.click("#btnClearYtCookies")
             page.wait_for_timeout(300)
             assert "免登直连" in page.inner_text("#youtubeCapsuleText")
+
+            # Opening isolated browser triggers Passkey bypass bar & close button calls /api/youtube/browser/close
+            close_calls: list[str] = []
+            def _mock_yt_open(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body='{"ok":true,"already_open":false,"browser_open":true,"has_cookies":false,"has_browser_profile":true,"can_clear_auth":true,"cookie_health":"missing","platform_verification_state":"clear"}',
+                )
+            def _mock_yt_close(route):
+                close_calls.append(route.request.url)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body='{"ok":true,"stopped":true,"browser_open":false,"has_cookies":false,"has_browser_profile":true,"can_clear_auth":true,"cookie_health":"missing","platform_verification_state":"clear"}',
+                )
+            page.route("**/api/youtube/browser/open", _mock_yt_open)
+            page.route("**/api/youtube/browser/close", _mock_yt_close)
+            page.click("#btnOpenYtBrowserLogin")
+            page.wait_for_selector("#ytPasskeyBypassBar:not(.hidden)")
+            assert page.locator("#btnCloseYtBrowserLogin").is_visible()
+            page.click("#btnCloseYtBrowserLogin")
+            page.wait_for_timeout(200)
+            assert len(close_calls) == 1
+            page.unroute("**/api/youtube/browser/open", _mock_yt_open)
+            page.unroute("**/api/youtube/browser/close", _mock_yt_close)
             page.click("#btnCloseYoutubeModal")
 
             # v1.1.1: URL mismatch quick-switch (both directions) & zero fake progress bars
@@ -514,6 +576,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             unlink_row.locator('button[data-verify-platform="youtube"]').click()
             p_ctx.wait_for_selector("#youtubeModal:not(.hidden)")
             assert "继续采集" not in p_ctx.inner_text("#btnSyncYtBrowserLogin")
+            assert "继续采集" not in p_ctx.inner_text("#btnUploadYtCookies")
             assert p_ctx.locator("#btnYtSkipLoginRetry").is_hidden()
             p_ctx.click("#btnCloseYoutubeModal")
             p_ctx.close()
@@ -907,7 +970,25 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             page.click("#btnJobVerifyAuth")
             page.wait_for_selector("#youtubeModal:not(.hidden)")
             assert "继续采集" in page.inner_text("#btnSyncYtBrowserLogin")
-            page.click("#btnCloseYoutubeModal")
+            assert "导入 cookies.txt 并继续采集" in page.inner_text("#btnUploadYtCookies")
+            # v1.1.2: importing valid cookies.txt on paused_auth closes modal and auto-resumes frozen job_id/execution_gen
+            resume_requests: list[dict] = []
+            def _mock_cookies_resume(route):
+                payload_r = route.request.post_data_json or {}
+                resume_requests.append({"url": route.request.url, "body": payload_r})
+                route.fulfill(status=200, content_type="application/json", body='{"ok":true}')
+            page.route(f"**/api/jobs/{j_ui['job_id']}/resume", _mock_cookies_resume)
+            cookie_resume_file = tmp_path / "yt_resume_cookies.txt"
+            cookie_resume_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tUI_RESUME_COOKIE\n", encoding="utf-8")
+            page.set_input_files("#ytCookiesFileInput", str(cookie_resume_file))
+            page.wait_for_selector("#youtubeModal", state="hidden")
+            page.wait_for_timeout(200)
+            assert len(resume_requests) == 1
+            assert resume_requests[0]["body"].get("expected_status") == "paused_auth"
+            assert resume_requests[0]["body"].get("expected_execution_gen") == j_ui["execution_gen"]
+            page.unroute(f"**/api/jobs/{j_ui['job_id']}/resume", _mock_cookies_resume)
+            # Clear cookies uploaded for this sub-check
+            page.request.delete(f"{base_url}/api/auth/youtube/cookies", headers={"Origin": base_url})
             # Restore job status for subsequent assertions
             with app.state.db.transaction() as con:
                 app.state.db.update_job_in_tx(
@@ -1399,6 +1480,21 @@ def test_ui_playwright_desktop_shell_zero_scrollbars(tmp_path: Path) -> None:
                         assert cap_geo["recentBottom"] <= cap_geo["wsBottom"] + 1, (
                             f"[{tag}] recent records card clipped below fold: {cap_geo}"
                         )
+                        # v1.1.2: verify #youtubeModal opens cleanly with zero horizontal overflow at key viewports
+                        if (vp["width"], vp["height"]) in ((1400, 880), (1280, 780)):
+                            page.click("#btnYoutubeCapsule")
+                            page.wait_for_selector("#youtubeModal:not(.hidden)")
+                            yt_geo = page.evaluate(
+                                """() => {
+                                    const card = document.querySelector('#youtubeModal .modal-card');
+                                    const doc = document.documentElement;
+                                    return { cardSW: card.scrollWidth, cardCW: card.clientWidth, docSW: doc.scrollWidth, docCW: doc.clientWidth };
+                                }"""
+                            )
+                            assert yt_geo["cardSW"] <= yt_geo["cardCW"] + 1, f"[{tag}] youtubeModal horiz overflow: {yt_geo}"
+                            assert yt_geo["docSW"] <= yt_geo["docCW"] + 1, f"[{tag}] page horiz overflow with youtubeModal: {yt_geo}"
+                            page.click("#btnCloseYoutubeModal")
+                            page.wait_for_selector("#youtubeModal", state="hidden")
 
             # Verify #singleNoteInput compact default height (38-42px), focus expand, blur collapse, and free_note/multiline
             page.set_viewport_size({"width": 1280, "height": 780})

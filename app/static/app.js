@@ -36,6 +36,9 @@
     _ytModalTargetUrl: "",
     _ytModalResumeCtx: null,
     _ytModalDisableAutoResume: false,
+    _ytShowPasskeyHint: false,
+    _ytModalOpenGen: 0,
+    _ytAuthBusy: false,
     _pendingMismatchCreatorUrl: "",
     _pendingMismatchSingleUrl: "",
     isDesktop: false,
@@ -805,25 +808,36 @@
     if (opts && opts.jobId) {
       const id = String(opts.jobId);
       const matchActive = state.activeJob && String(state.activeJob.job_id) === id;
-      return {
-        kind: "job",
-        id,
-        executionGen: matchActive && typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null,
-      };
+      const gen = (opts && typeof opts.executionGen === "number")
+        ? opts.executionGen
+        : (matchActive && typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null);
+      if (typeof gen !== "number") return null;
+      return { kind: "job", id, executionGen: gen };
     }
-    if (opts && opts.suspendedTaskId) return { kind: "suspended", id: String(opts.suspendedTaskId) };
+    if (opts && opts.suspendedTaskId) {
+      return { kind: "suspended", id: String(opts.suspendedTaskId) };
+    }
     if (state.activeJob && state.activeJob.status === "paused_auth" && String(state.activeJob.platform || "").toLowerCase() === "youtube") {
+      if (typeof state.activeJob.execution_gen !== "number") return null;
       return {
         kind: "job",
         id: String(state.activeJob.job_id),
-        executionGen: typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null,
+        executionGen: state.activeJob.execution_gen,
       };
     }
     if (state.currentSuspendedTask && String(state.currentSuspendedTask.platform || "").toLowerCase() === "youtube") {
       return { kind: "suspended", id: String(state.currentSuspendedTask.task_id) };
     }
-    if (state._lastYtAuth && state._lastYtAuth.paused_youtube_job_id) {
-      return { kind: "job", id: String(state._lastYtAuth.paused_youtube_job_id), executionGen: null };
+    if (
+      state._lastYtAuth &&
+      state._lastYtAuth.paused_youtube_job_id &&
+      typeof state._lastYtAuth.paused_youtube_execution_gen === "number"
+    ) {
+      return {
+        kind: "job",
+        id: String(state._lastYtAuth.paused_youtube_job_id),
+        executionGen: state._lastYtAuth.paused_youtube_execution_gen,
+      };
     }
     return null;
   }
@@ -834,6 +848,22 @@
     return Boolean(resolveYoutubeResumeContext());
   }
 
+  const YT_COOKIES_EXT_URL = "https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc";
+
+  function syncYtAuthBusyUi() {
+    const busy = Boolean(state._ytAuthBusy);
+    ["btnOpenYtBrowserLogin", "btnSyncYtBrowserLogin", "btnCloseYtBrowserLogin", "btnUploadYtCookies"].forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    });
+    const clearBtn = $("btnClearYtCookies");
+    if (clearBtn) {
+      const data = state._lastYtAuth || {};
+      const canClear = Boolean(data.has_cookies || data.has_browser_profile || data.browser_open || data.can_clear_auth);
+      clearBtn.disabled = busy || !canClear;
+    }
+  }
+
   function updateYoutubeCapsuleUi(data) {
     state._lastYtAuth = data;
     const cap = $("btnYoutubeCapsule");
@@ -841,29 +871,36 @@
     const txt = $("youtubeCapsuleText");
     const cDot = $("ytCookiesDot");
     const cTxt = $("ytCookiesStatusText");
-    const clearBtn = $("btnClearYtCookies");
     const syncBtn = $("btnSyncYtBrowserLogin");
+    const uploadBtn = $("btnUploadYtCookies");
     const closeBrowserBtn = $("btnCloseYtBrowserLogin");
+    const passkeyBar = $("ytPasskeyBypassBar");
     const skipBtn = $("btnYtSkipLoginRetry");
     const health = String((data && data.cookie_health) || "unknown");
     const verify = String((data && data.platform_verification_state) || "clear");
     const pendingResume = hasPendingYoutubeResumeContext();
-    const canClear = Boolean(data && (data.has_cookies || data.has_browser_profile || data.browser_open || data.can_clear_auth));
+    const browserOpen = Boolean(data && data.browser_open);
 
     if (syncBtn) {
       syncBtn.textContent = pendingResume
         ? t("modal.yt_btn_sync_and_resume")
         : t("modal.yt_btn_sync_browser");
     }
+    if (uploadBtn) {
+      uploadBtn.textContent = pendingResume
+        ? t("modal.yt_btn_upload_and_resume")
+        : t("modal.yt_btn_upload");
+    }
+    if (passkeyBar) {
+      passkeyBar.classList.toggle("hidden", !(browserOpen || state._ytShowPasskeyHint));
+    }
     if (closeBrowserBtn) {
-      closeBrowserBtn.classList.toggle("hidden", !(data && data.browser_open));
+      closeBrowserBtn.classList.toggle("hidden", !browserOpen);
     }
     if (skipBtn) {
       skipBtn.classList.toggle("hidden", !pendingResume);
     }
-    if (clearBtn) {
-      clearBtn.disabled = !canClear;
-    }
+    syncYtAuthBusyUi();
 
     if (health === "expired") {
       cap.classList.remove("is-ok");
@@ -2218,35 +2255,71 @@
   }
 
   async function openYoutubeModal(opts = {}) {
+    const openGen = ++state._ytModalOpenGen;
     state._ytModalTargetUrl = String((opts && opts.targetUrl) || "").trim();
     state._ytModalDisableAutoResume = Boolean(opts && opts.disableAutoResume);
-    // Freeze the resume target at modal-open time so later UI switches never redirect resume to another job (P1-02 / R2 P1-01).
-    state._ytModalResumeCtx = state._ytModalDisableAutoResume ? null : resolveYoutubeResumeContext(opts);
-    await refreshYoutubeAuthStatus();
-    if (!state._ytModalDisableAutoResume && !state._ytModalResumeCtx && !(opts && (opts.jobId || opts.suspendedTaskId))) {
-      state._ytModalResumeCtx = resolveYoutubeResumeContext({});
+    state._ytShowPasskeyHint = false;
+    state._ytPendingCookiesResumeCtx = undefined;
+    // Freeze the resume target at modal-open time with authoritative execution_gen (P1-01 / P1-02).
+    let frozenCtx = null;
+    if (!state._ytModalDisableAutoResume) {
+      if (opts && opts.jobId) {
+        const jid = String(opts.jobId);
+        const matchActive = state.activeJob && String(state.activeJob.job_id) === jid;
+        let gen = (typeof opts.executionGen === "number")
+          ? opts.executionGen
+          : (matchActive && typeof state.activeJob.execution_gen === "number" ? state.activeJob.execution_gen : null);
+        if (typeof gen !== "number") {
+          try {
+            const jRes = await (await apiFetch(`/api/jobs/${encodeURIComponent(jid)}?limit=1`)).json();
+            if (jRes && jRes.job && jRes.job.status === "paused_auth" && typeof jRes.job.execution_gen === "number") {
+              gen = jRes.job.execution_gen;
+            }
+          } catch (_) {
+            gen = null;
+          }
+        }
+        if (typeof gen === "number") {
+          frozenCtx = { kind: "job", id: jid, executionGen: gen };
+        }
+      } else {
+        frozenCtx = resolveYoutubeResumeContext(opts);
+      }
     }
+    await refreshYoutubeAuthStatus();
+    if (openGen !== state._ytModalOpenGen) return;
+    if (!state._ytModalDisableAutoResume && !frozenCtx && !(opts && (opts.jobId || opts.suspendedTaskId))) {
+      frozenCtx = resolveYoutubeResumeContext({});
+    }
+    state._ytModalResumeCtx = frozenCtx;
     updateYoutubeCapsuleUi(state._lastYtAuth || {});
     $("ytConnTestResult").textContent = "";
     if ($("ytBrowserActionResult")) $("ytBrowserActionResult").textContent = "";
-    if ($("ytAdvancedDetails")) $("ytAdvancedDetails").removeAttribute("open");
+    if ($("ytCookiesActionResult")) $("ytCookiesActionResult").textContent = "";
+    if ($("ytExtCopyResult")) $("ytExtCopyResult").textContent = "";
     $("youtubeModal").classList.remove("hidden");
   }
 
   function closeYoutubeModal() {
+    state._ytModalOpenGen += 1;
     $("youtubeModal").classList.add("hidden");
     state._ytModalResumeCtx = null;
     state._ytModalDisableAutoResume = false;
     state._ytModalTargetUrl = "";
+    state._ytShowPasskeyHint = false;
+    state._ytPendingCookiesResumeCtx = undefined;
   }
 
   async function resumePendingYoutubeOrJob(frozenCtx = null) {
     const ctx = frozenCtx || state._ytModalResumeCtx;
     if (!ctx || !ctx.id) return false;
     if (ctx.kind === "job") {
+      if (typeof ctx.executionGen !== "number") {
+        showToast(t("modal.yt_resume_state_changed"), true);
+        return false;
+      }
       try {
-        const body = { expected_status: "paused_auth" };
-        if (typeof ctx.executionGen === "number") body.expected_execution_gen = ctx.executionGen;
+        const body = { expected_status: "paused_auth", expected_execution_gen: ctx.executionGen };
         const data = await (await apiFetch(`/api/jobs/${encodeURIComponent(ctx.id)}/resume`, {
           method: "POST",
           body,
@@ -2346,14 +2419,22 @@
   async function triggerVerifySuspendedTask() {
     const sus = state.currentSuspendedTask;
     const plat = sus ? String(sus.platform || "").toLowerCase() : "douyin";
-    if (plat === "youtube") {
-      await openYoutubeModal();
-      showToast(t("capture.banner_verify_youtube", { platform: t("platform.youtube") }));
-      return;
-    }
     const cursor = (sus && sus.cursor) || {};
     const payload = (sus && sus.payload) || {};
     const targetUrl = String(cursor.canonical_url || cursor.creator_url || payload.url || "").trim();
+    if (plat === "youtube") {
+      const susJobId = String((sus && sus.job_id) || cursor.job_id || payload.job_id || "").trim();
+      const susTaskId = String(state.currentSuspendedTaskId || (sus && sus.task_id) || "").trim();
+      if (susJobId) {
+        await openYoutubeModal({ targetUrl, jobId: susJobId });
+      } else if (susTaskId) {
+        await openYoutubeModal({ targetUrl, suspendedTaskId: susTaskId });
+      } else {
+        await openYoutubeModal({ targetUrl, disableAutoResume: true });
+      }
+      showToast(t("capture.banner_verify_youtube", { platform: t("platform.youtube") }));
+      return;
+    }
     await triggerVerifyDouyin("", {
       taskId: state.currentSuspendedTaskId || "",
       targetUrl,
@@ -2544,75 +2625,219 @@
         btn.disabled = false;
       }
     });
+    const setYtCookiesFeedback = (text, toneClass = "muted") => {
+      const out = $("ytCookiesActionResult");
+      if (!out) return;
+      out.textContent = text || "";
+      out.className = `inline-test-result ${toneClass}`;
+    };
+    const handleYtCookiesImported = async (importRes, frozenCtx, opGen) => {
+      const count = (importRes && importRes.cookies_count) || 0;
+      let latestStatus = importRes || null;
+      try {
+        const stResp = await apiFetch("/api/auth/youtube/status");
+        latestStatus = await stResp.json();
+        updateYoutubeCapsuleUi(latestStatus);
+      } catch (_) {
+        const warnMsg = t("modal.yt_cookies_status_refresh_failed");
+        setYtCookiesFeedback(warnMsg, "text-warn");
+        showToast(warnMsg, true);
+        return;
+      }
+      if (opGen !== state._ytModalOpenGen) return;
+      const okMsg = t("modal.yt_cookies_import_ok", { count });
+      setYtCookiesFeedback(okMsg, "text-ok");
+      showToast(okMsg);
+      const authReady = Boolean(
+        latestStatus &&
+        latestStatus.has_cookies === true &&
+        latestStatus.cookie_health !== "expired" &&
+        latestStatus.platform_verification_state !== "required"
+      );
+      if (frozenCtx && frozenCtx.id && authReady) {
+        closeYoutubeModal();
+        await resumePendingYoutubeOrJob(frozenCtx);
+      }
+    };
+    const copyTextWithFallback = async (value) => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(value);
+          return true;
+        } catch (_) {}
+      }
+      let ta = null;
+      try {
+        ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "readonly");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.pointerEvents = "none";
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        return Boolean(document.execCommand && document.execCommand("copy"));
+      } catch (_) {
+        return false;
+      } finally {
+        if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      }
+    };
+    if ($("btnOpenYtExtStore")) {
+      $("btnOpenYtExtStore").addEventListener("click", async () => {
+        const out = $("ytExtCopyResult");
+        if (state.isDesktop && window.pywebview && window.pywebview.api && typeof window.pywebview.api.open_external_url === "function") {
+          try {
+            const res = await window.pywebview.api.open_external_url(YT_COOKIES_EXT_URL);
+            if (!res || res.ok === false || (res.opened === false && !res.suppressed_by_env)) {
+              const msg = formatErr({ message: (res && res.error) || t("modal.yt_ext_open_failed"), payload: res });
+              if (out) {
+                out.textContent = msg;
+                out.className = "inline-test-result text-danger";
+              }
+              showToast(msg, true);
+              return;
+            }
+            if (out) out.textContent = "";
+          } catch (_) {
+            const msg = t("modal.yt_ext_open_failed");
+            if (out) {
+              out.textContent = msg;
+              out.className = "inline-test-result text-danger";
+            }
+            showToast(msg, true);
+          }
+          return;
+        }
+        window.open(YT_COOKIES_EXT_URL, "_blank", "noopener,noreferrer");
+      });
+    }
+    if ($("btnCopyYtExtUrl")) {
+      $("btnCopyYtExtUrl").addEventListener("click", async () => {
+        const out = $("ytExtCopyResult");
+        const copied = await copyTextWithFallback(YT_COOKIES_EXT_URL);
+        const msg = copied ? t("modal.yt_ext_copied") : t("modal.yt_ext_copy_failed");
+        if (out) {
+          out.textContent = msg;
+          out.className = copied ? "inline-test-result text-ok" : "inline-test-result text-danger";
+        }
+        showToast(msg, !copied);
+      });
+    }
     $("btnUploadYtCookies").addEventListener("click", async () => {
+      if (state._ytAuthBusy) return;
+      const opGen = state._ytModalOpenGen;
+      const frozenCtx = state._ytModalResumeCtx ? { ...state._ytModalResumeCtx } : null;
       if (state.isDesktop && window.pywebview && window.pywebview.api) {
+        state._ytAuthBusy = true;
+        syncYtAuthBusyUi();
+        setYtCookiesFeedback("");
         try {
           const res = await window.pywebview.api.pick_youtube_cookies_file();
+          if (opGen !== state._ytModalOpenGen) return;
           if (res && res.cancelled) return;
           if (!res || res.ok === false) {
-            showToast((res && res.error) || "Import failed", true);
+            const msg = formatErr({ message: (res && res.error) || "Import failed", payload: res });
+            setYtCookiesFeedback(msg, "text-danger");
+            showToast(msg, true);
             return;
           }
-          await refreshYoutubeAuthStatus();
-          showToast(t("desktop.cookies_imported", { count: res.cookies_count || 0 }));
+          await handleYtCookiesImported(res, frozenCtx, opGen);
         } catch (err) {
-          showToast(formatErr(err), true);
+          if (opGen === state._ytModalOpenGen) {
+            const msg = formatErr(err);
+            setYtCookiesFeedback(msg, "text-danger");
+            showToast(msg, true);
+          }
+        } finally {
+          state._ytAuthBusy = false;
+          syncYtAuthBusyUi();
         }
         return;
       }
+      state._ytPendingCookiesResumeCtx = { ctx: frozenCtx, opGen };
       $("ytCookiesFileInput").click();
     });
     $("ytCookiesFileInput").addEventListener("change", async () => {
-      const file = $("ytCookiesFileInput").files && $("ytCookiesFileInput").files[0];
-      if (!file) return;
-      if (file.size > 2 * 1024 * 1024) {
-        showToast(formatErr({ message: "cookies.txt exceeds 2 MB limit.", payload: { code: "COOKIES_TOO_LARGE" } }), true);
+      if (state._ytAuthBusy) {
         $("ytCookiesFileInput").value = "";
         return;
       }
+      const file = $("ytCookiesFileInput").files && $("ytCookiesFileInput").files[0];
+      const pending = state._ytPendingCookiesResumeCtx;
+      const opGen = pending ? pending.opGen : state._ytModalOpenGen;
+      const frozenCtx = pending ? pending.ctx : (state._ytModalResumeCtx ? { ...state._ytModalResumeCtx } : null);
+      state._ytPendingCookiesResumeCtx = undefined;
+      if (!file) return;
+      if (file.size > 2 * 1024 * 1024) {
+        const msg = t("modal.yt_cookies_too_large");
+        setYtCookiesFeedback(msg, "text-danger");
+        showToast(msg, true);
+        $("ytCookiesFileInput").value = "";
+        return;
+      }
+      state._ytAuthBusy = true;
+      syncYtAuthBusyUi();
+      setYtCookiesFeedback("");
       try {
-        const text = await file.text();
+        const fd = new FormData();
+        fd.append("file", file, file.name || "cookies.txt");
         const res = await (await apiFetch("/api/auth/youtube/cookies", {
           method: "POST",
-          body: { content: text },
+          body: fd,
         })).json();
+        if (opGen !== state._ytModalOpenGen) return;
         updateYoutubeCapsuleUi(res);
-        showToast(t("topbar.youtube_cookies"));
+        await handleYtCookiesImported(res, frozenCtx, opGen);
       } catch (err) {
-        showToast(formatErr(err), true);
+        if (opGen === state._ytModalOpenGen) {
+          const msg = formatErr(err);
+          setYtCookiesFeedback(msg, "text-danger");
+          showToast(msg, true);
+        }
       } finally {
+        state._ytAuthBusy = false;
+        syncYtAuthBusyUi();
         $("ytCookiesFileInput").value = "";
       }
     });
     $("btnClearYtCookies").addEventListener("click", async () => {
-      const clearBtn = $("btnClearYtCookies");
-      const syncBtn = $("btnSyncYtBrowserLogin");
+      if (state._ytAuthBusy) return;
+      const opGen = state._ytModalOpenGen;
       const out = $("ytBrowserActionResult");
-      clearBtn.disabled = true;
-      if (syncBtn) syncBtn.disabled = true;
+      state._ytAuthBusy = true;
+      syncYtAuthBusyUi();
       try {
         const res = await (await apiFetch("/api/auth/youtube/cookies?wipe_profile=true", { method: "DELETE" })).json();
+        if (opGen !== state._ytModalOpenGen) return;
+        state._ytShowPasskeyHint = false;
         updateYoutubeCapsuleUi(res);
         if (out) out.textContent = "";
+        setYtCookiesFeedback("");
         showToast(t("topbar.youtube_direct"));
       } catch (err) {
-        if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
-        const msg = t("modal.yt_clear_failed", { msg: formatErr(err) });
-        if (out) {
-          out.textContent = msg;
-          out.className = "inline-test-result text-danger";
+        if (opGen === state._ytModalOpenGen) {
+          if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
+          const msg = t("modal.yt_clear_failed", { msg: formatErr(err) });
+          if (out) {
+            out.textContent = msg;
+            out.className = "inline-test-result text-danger";
+          }
+          showToast(msg, true);
         }
-        showToast(msg, true);
       } finally {
-        if (syncBtn) syncBtn.disabled = false;
+        state._ytAuthBusy = false;
         updateYoutubeCapsuleUi(state._lastYtAuth || {});
       }
     });
     if ($("btnOpenYtBrowserLogin")) {
       $("btnOpenYtBrowserLogin").addEventListener("click", async () => {
-        const btn = $("btnOpenYtBrowserLogin");
+        if (state._ytAuthBusy) return;
+        const opGen = state._ytModalOpenGen;
         const out = $("ytBrowserActionResult");
-        btn.disabled = true;
+        state._ytAuthBusy = true;
+        syncYtAuthBusyUi();
         if (out) {
           out.textContent = t("modal.yt_browser_opening");
           out.className = "inline-test-result muted";
@@ -2620,6 +2845,8 @@
         try {
           const payload = state._ytModalTargetUrl ? { target_url: state._ytModalTargetUrl } : {};
           const res = await (await apiFetch("/api/youtube/browser/open", { method: "POST", body: payload })).json();
+          if (opGen !== state._ytModalOpenGen) return;
+          state._ytShowPasskeyHint = true;
           updateYoutubeCapsuleUi(res);
           const msg = res.already_open ? t("modal.yt_browser_already_open") : t("modal.yt_browser_open_ok");
           if (out) {
@@ -2628,26 +2855,31 @@
           }
           showToast(msg);
         } catch (err) {
-          const msg = formatErr(err);
-          if (out) {
-            out.textContent = msg;
-            out.className = "inline-test-result text-danger";
+          if (opGen === state._ytModalOpenGen) {
+            state._ytShowPasskeyHint = true;
+            updateYoutubeCapsuleUi(state._lastYtAuth || {});
+            const msg = formatErr(err);
+            if (out) {
+              out.textContent = msg;
+              out.className = "inline-test-result text-danger";
+            }
+            showToast(msg, true);
           }
-          showToast(msg, true);
         } finally {
-          btn.disabled = false;
+          state._ytAuthBusy = false;
+          syncYtAuthBusyUi();
         }
       });
     }
     if ($("btnSyncYtBrowserLogin")) {
       $("btnSyncYtBrowserLogin").addEventListener("click", async () => {
-        const btn = $("btnSyncYtBrowserLogin");
-        const clearBtn = $("btnClearYtCookies");
+        if (state._ytAuthBusy) return;
+        const opGen = state._ytModalOpenGen;
         const out = $("ytBrowserActionResult");
         const frozenCtx = state._ytModalResumeCtx ? { ...state._ytModalResumeCtx } : null;
         const allowGuest = Boolean($("chkYtGuestPass") && $("chkYtGuestPass").checked);
-        btn.disabled = true;
-        if (clearBtn) clearBtn.disabled = true;
+        state._ytAuthBusy = true;
+        syncYtAuthBusyUi();
         if (out) {
           out.textContent = t("modal.yt_browser_syncing");
           out.className = "inline-test-result muted";
@@ -2657,6 +2889,8 @@
             method: "POST",
             body: { allow_guest_pass: allowGuest },
           })).json();
+          if (opGen !== state._ytModalOpenGen) return;
+          state._ytShowPasskeyHint = res.closed === false;
           updateYoutubeCapsuleUi(res);
           const closedOk = res.closed !== false;
           const okMsg = closedOk
@@ -2667,39 +2901,55 @@
             out.className = closedOk ? "inline-test-result text-ok" : "inline-test-result text-warn";
           }
           showToast(okMsg, !closedOk);
-          if (frozenCtx && closedOk) {
+          if (frozenCtx && closedOk && res.has_cookies === true) {
             closeYoutubeModal();
             await resumePendingYoutubeOrJob(frozenCtx);
           }
         } catch (err) {
-          const msg = formatErr(err);
-          if (err && err.payload && typeof err.payload.browser_open === "boolean") {
-            updateYoutubeCapsuleUi(err.payload);
+          if (opGen === state._ytModalOpenGen) {
+            state._ytShowPasskeyHint = true;
+            const msg = formatErr(err);
+            if (err && err.payload && typeof err.payload.browser_open === "boolean") {
+              updateYoutubeCapsuleUi(err.payload);
+            } else {
+              updateYoutubeCapsuleUi(state._lastYtAuth || {});
+            }
+            if (out) {
+              out.textContent = msg;
+              out.className = "inline-test-result text-danger";
+            }
+            showToast(msg, true);
           }
-          if (out) {
-            out.textContent = msg;
-            out.className = "inline-test-result text-danger";
-          }
-          showToast(msg, true);
         } finally {
-          btn.disabled = false;
+          state._ytAuthBusy = false;
           updateYoutubeCapsuleUi(state._lastYtAuth || {});
         }
       });
     }
     if ($("btnCloseYtBrowserLogin")) {
       $("btnCloseYtBrowserLogin").addEventListener("click", async () => {
+        if (state._ytAuthBusy) return;
+        const opGen = state._ytModalOpenGen;
         const out = $("ytBrowserActionResult");
+        state._ytAuthBusy = true;
+        syncYtAuthBusyUi();
         try {
           const res = await (await apiFetch("/api/youtube/browser/close", { method: "POST" })).json();
+          if (opGen !== state._ytModalOpenGen) return;
+          state._ytShowPasskeyHint = false;
           updateYoutubeCapsuleUi(res);
           if (out) {
             out.textContent = t("modal.yt_browser_closed_ok");
             out.className = "inline-test-result muted";
           }
         } catch (err) {
-          if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
-          showToast(formatErr(err), true);
+          if (opGen === state._ytModalOpenGen) {
+            if (err && err.payload) updateYoutubeCapsuleUi(err.payload);
+            showToast(formatErr(err), true);
+          }
+        } finally {
+          state._ytAuthBusy = false;
+          syncYtAuthBusyUi();
         }
       });
     }

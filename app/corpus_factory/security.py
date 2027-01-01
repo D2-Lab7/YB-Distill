@@ -48,8 +48,15 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(--remote-debugging-port=)\d+"), r"\1****"),
     (
         re.compile(
-            r"((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID|LOGIN_INFO|HSID|SSID|APISID)"
+            r"((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID|LOGIN_INFO|HSID|SSID|APISID|(?<![A-Za-z0-9_])SID)"
             r"\s*[:=\t]\s*['\"]?)([^'\"\s,;}\r\n]+)",
+            re.IGNORECASE,
+        ),
+        r"\1****",
+    ),
+    (
+        re.compile(
+            r"(?m)^((?:#HttpOnly_)?[^\t\r\n]+\t(?:TRUE|FALSE)\t/[^\t\r\n]*\t(?:TRUE|FALSE)\t[0-9.]*\t[^\t\r\n]+\t)([^\r\n]+)$",
             re.IGNORECASE,
         ),
         r"\1****",

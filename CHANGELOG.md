@@ -2,6 +2,15 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.1.2] - 2027-01-01
+
+### YouTube 双通道登录引导闭环（通行密钥绕过 + 插件直达 + 导入防呆与自动续跑）
+- **`cookies.txt` 五级精准诊断与坏文件防覆盖（`browser_auth.py` / `desktop_bridge.py` / `web/app.py`）**：HTTP 上传（JSON/multipart，兼容区分 0 字节文件段与缺失文件段）与桌面原生文件框统一收敛至共享入口 `validate_youtube_cookies_bytes()` / `import_verified_youtube_cookies_bytes()`，依次按 `COOKIES_EMPTY_FILE`、`COOKIES_TOO_LARGE`、`COOKIES_JSON_FORMAT`（误选 JSON 导出）、`COOKIES_INVALID_NETSCAPE`（非标准 7 列 Netscape 或二进制/非 UTF-8）、`COOKIES_NO_YOUTUBE_DOMAIN`（误在扩展商店等非 YouTube 标签页导出）、`COOKIES_MISSING_LOGIN_SESSION`（仅游客或已过期登录态，复用与 `browser_auth.py` 同源的 7 个登录态 Cookie 集合）分级 Fail-Loud 返回结构化 `error_code` / `code` 与中英双语人话指引，且校验失败绝不覆盖既有有效 `cookies.txt`。合法文件（兼容 `Get cookies.txt LOCALLY` 的 `0` 会话过期列与 `#HttpOnly_`）经 `save_verified_cookies()` 原子落盘并刷新 `cookie_health="valid"` / `verification_required=False`，日志与错误信息零 Cookie 明文泄露。
+- **重构「YouTube 连接与登录管理」弹窗（取消 `<details>` 折叠隐藏）**：默认并列展示方式一（弹窗直接登录）与方式二（从日常已登录浏览器导出），顶部一句话总说明清晰界定免登直采与按需配置边界；弹窗主体适配 `1400×920` 与 `1366×768` 等小屏并保留 `6px` 细滚动保护，主界面零横向溢出。
+- **方式一动态防卡死分流条**：打开隔离登录窗后或同步失败时自动提示 Google「通行密钥（Passkey）」/「`g.co/sc` 安全码」绕过指引，并附一键「关闭登录窗」（调用 `POST /api/youtube/browser/close`），引导用户无缝切至方式二。
+- **方式二插件直达与导入自动续跑**：内置 `Get cookies.txt LOCALLY` 官方 Chrome 应用店直达按钮（经 `open_external_url` 安全打开，注明 Edge 点「获取」即可安装）及带降级回退的「复制插件网址」按钮，并直白写明「导出后顺手关掉 YouTube 标签页（勿点退出账号）」保鲜技巧。存在 YouTube `paused_auth` 挂起批次时，主按钮自动升级为「导入 cookies.txt 并继续采集」，复用冻结 `job_id` / `execution_gen` / `expected_status` 校验，导入成功后自动关弹窗并续跑。
+- **随包与门面文档同步**：同步更新离线使用手册（`#manualDrawer` Q4）、随包 `首次使用必读（1分钟上手）.txt`、双语 `README` 与 `docs/ARCHITECTURE.md`；`tokens.css` 严格 `0 diff`，`scripts/portable_build_lock.json` 保持 56 个锁定包不变。
+
 ## [1.1.1] - 2026-12-31
 
 ### YouTube 原生隔离浏览器弹窗登录、链接防呆与体验闭环

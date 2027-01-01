@@ -54,7 +54,7 @@ https://github.com/BtbN/FFmpeg-Builds.
 ## Complete Locked Python Dependency Inventory (56 Packages)
 
 The table below matches `scripts/portable_build_lock.json` (`schema_version: 2`,
-`app_version: "1.1.1"`) and `app/BUILD_MANIFEST.json` inside the Windows
+`app_version: "1.1.2"`) and `app/BUILD_MANIFEST.json` inside the Windows
 portable release archive 1:1.
 
 | # | Package | Locked Version | License |

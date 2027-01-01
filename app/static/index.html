@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css?v=1.1.1" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.1.1" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.1.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.2" />
 </head>
 <body>
   <header class="topbar">
@@ -780,44 +780,64 @@
         </div>
       </div>
       <div class="modal-section">
-        <h4 data-i18n="modal.yt_browser_sec">2. 浏览器弹窗登录（推荐）</h4>
-        <p class="yt-login-lead" data-i18n="modal.yt_browser_lead">公开视频默认免登录即可抓取；仅当节点触发 YouTube 人机验证，或需抓取年龄受限/会员视频时，打开下方隔离窗口登录一次即可长期复用。</p>
-        <ol class="guide-steps">
-          <li data-i18n="modal.yt_browser_step1">点击「打开浏览器登录 YouTube」，在弹出的隔离窗口完成登录。</li>
-          <li data-i18n="modal.yt_browser_step2">看到右上角头像后无需手动关浏览器，回此处点击「已完成登录，同步状态」，将自动保存并收起登录窗。</li>
-        </ol>
-        <div class="auth-status-bar" id="ytCookiesStatusBar" style="margin-bottom: 12px;">
+        <h4 data-i18n="modal.yt_auth_sec">2. 获取登录通行证（二选一，配置一次长期复用）</h4>
+        <p class="yt-login-lead" data-i18n="modal.yt_auth_lead">公开视频默认免登录即可抓取；仅当代理节点触发 YouTube 人机验证，或需抓取年龄受限/会员视频时，任选以下一种方式配置一次即可长期复用。</p>
+        <div class="auth-status-bar" id="ytCookiesStatusBar" style="margin-bottom: 8px;">
           <div class="auth-status-left">
             <span class="status-dot dot-info" id="ytCookiesDot"></span>
             <span id="ytCookiesStatusText" data-i18n="modal.yt_cookies_none">登录状态：免登直连（未保存登录账号）</span>
           </div>
-        </div>
-        <div class="actions-row compact yt-login-actions">
-          <button class="btn btn-primary btn-sm" id="btnOpenYtBrowserLogin" type="button" data-i18n="modal.yt_btn_open_browser">打开浏览器登录 YouTube</button>
-          <button class="btn btn-secondary btn-sm" id="btnSyncYtBrowserLogin" type="button" data-i18n="modal.yt_btn_sync_browser">已完成登录，同步状态</button>
-          <button class="btn btn-secondary btn-sm hidden" id="btnCloseYtBrowserLogin" type="button" data-i18n="modal.yt_btn_close_browser">关闭登录窗</button>
-        </div>
-        <div class="actions-row compact" style="margin-top: 8px;">
           <button class="btn btn-link-subtle btn-sm hidden" id="btnYtSkipLoginRetry" type="button" data-i18n="modal.yt_btn_skip_login_retry">我已换过干净代理节点，直接免登重试</button>
-          <span class="inline-test-result muted" id="ytBrowserActionResult"></span>
         </div>
-      </div>
-      <details id="ytAdvancedDetails" class="yt-advanced-details">
-        <summary data-i18n="modal.yt_adv_summary">高级备用方式（手动导入 cookies.txt / 清除登录状态）</summary>
-        <div class="yt-advanced-body">
-          <p class="card-sub" style="margin: 0 0 8px;" data-i18n="modal.yt_adv_desc">若无法使用弹窗登录，可手动导入浏览器导出的 Netscape 格式 cookies.txt。文件仅保存在本地 user_data/.local_profile/，绝不上传或写入诊断包。</p>
-          <label class="check check-compact" style="margin-bottom: 10px;">
-            <input id="chkYtGuestPass" type="checkbox" />
-            <span data-i18n="modal.yt_chk_guest_pass">允许免登同步（仅用于纯过验证码、不登录账号场景）</span>
-          </label>
-          <input id="ytCookiesFileInput" type="file" accept=".txt" class="hidden" />
-          <div class="actions-row compact">
-            <button class="btn btn-secondary btn-sm" id="btnUploadYtCookies" type="button" data-i18n="modal.yt_btn_upload">导入 cookies.txt</button>
-            <button class="btn btn-link-danger btn-sm" id="btnClearYtCookies" type="button" data-i18n="modal.yt_btn_clear">一键清除登录状态</button>
+
+        <div id="ytMethodBrowserCard" class="yt-method-card">
+          <h5 class="yt-method-title" data-i18n="modal.yt_m1_title">方式一：弹窗直接登录（适合可正常输入密码 / 验证码的账号）</h5>
+          <ol class="guide-steps yt-steps-compact">
+            <li data-i18n="modal.yt_browser_step1">点击「打开浏览器登录 YouTube」，在弹出的隔离窗口完成登录。</li>
+            <li data-i18n="modal.yt_browser_step2">看到右上角头像后无需手动关浏览器，回此处点击「已完成登录，同步状态」，将自动保存并收起登录窗。</li>
+          </ol>
+          <div class="actions-row compact yt-login-actions">
+            <button class="btn btn-primary btn-sm" id="btnOpenYtBrowserLogin" type="button" data-i18n="modal.yt_btn_open_browser">打开浏览器登录 YouTube</button>
+            <button class="btn btn-secondary btn-sm" id="btnSyncYtBrowserLogin" type="button" data-i18n="modal.yt_btn_sync_browser">已完成登录，同步状态</button>
+            <label class="check check-compact yt-inline-check">
+              <input id="chkYtGuestPass" type="checkbox" />
+              <span data-i18n="modal.yt_chk_guest_pass">仅过验证码免登同步</span>
+            </label>
+          </div>
+          <div id="ytPasskeyBypassBar" class="yt-passkey-bar hidden" role="status">
+            <span class="yt-passkey-text" data-i18n="modal.yt_passkey_hint">若弹出的 Google 页面强制要求「通行密钥（Passkey）」或「g.co/sc 安全码」导致无法登录，无需死磕验证——点击右侧「关闭登录窗」，直接改用下方「方式二」即可免登录绕过。</span>
+            <button class="btn btn-secondary btn-sm" id="btnCloseYtBrowserLogin" type="button" data-i18n="modal.yt_btn_close_browser">关闭登录窗</button>
+          </div>
+          <div class="yt-action-feedback">
+            <span class="inline-test-result muted" id="ytBrowserActionResult"></span>
           </div>
         </div>
-      </details>
-      <div class="actions-row right" style="margin-top: 12px;">
+
+        <div id="ytMethodCookiesCard" class="yt-method-card">
+          <h5 class="yt-method-title" data-i18n="modal.yt_m2_title">方式二：从日常已登录浏览器导出（遇通行密钥拦截 / 风控无法新窗登录时推荐）</h5>
+          <ol class="guide-steps yt-steps-compact">
+            <li>
+              <span data-i18n="modal.yt_m2_step1">在你平时已登录 YouTube 的日常浏览器（Chrome 或 Edge）安装开源本地插件 Get cookies.txt LOCALLY（Edge 用户在商店页点击「获取」即可直接安装）：</span>
+              <div class="actions-row compact yt-ext-actions">
+                <button class="btn btn-secondary btn-sm" id="btnOpenYtExtStore" type="button" data-i18n="modal.yt_btn_open_ext">在默认浏览器打开插件安装页</button>
+                <button class="btn btn-secondary btn-sm" id="btnCopyYtExtUrl" type="button" data-i18n="modal.yt_btn_copy_ext">复制插件网址</button>
+                <span class="inline-test-result muted" id="ytExtCopyResult"></span>
+              </div>
+            </li>
+            <li data-i18n="modal.yt_m2_step2">在该日常浏览器打开 https://www.youtube.com（确认右上角已显示你的头像），点击右上角该插件图标，点击 Export 下载 .txt 文件，随后顺手关掉这个 YouTube 网页标签页（只关标签页、不要点退出账号，可减少后台刷新导致通行证过早失效）。</li>
+            <li data-i18n="modal.yt_m2_step3">点击下方按钮选入刚下载的 .txt 文件即可完成配置（仅保存在本地 user_data/.local_profile/，绝不上传或写入诊断包）。</li>
+          </ol>
+          <input id="ytCookiesFileInput" type="file" accept=".txt" class="hidden" />
+          <div class="actions-row compact yt-login-actions">
+            <button class="btn btn-primary btn-sm" id="btnUploadYtCookies" type="button" data-i18n="modal.yt_btn_upload">选择导出的 cookies.txt 导入</button>
+            <button class="btn btn-link-danger btn-sm" id="btnClearYtCookies" type="button" data-i18n="modal.yt_btn_clear">一键清除登录状态</button>
+          </div>
+          <div class="yt-action-feedback">
+            <span class="inline-test-result muted" id="ytCookiesActionResult"></span>
+          </div>
+        </div>
+      </div>
+      <div class="actions-row right" style="margin-top: 10px;">
         <button class="btn btn-secondary" id="btnCloseYoutubeModal" type="button" data-i18n="common.close">关闭</button>
       </div>
     </div>
@@ -1036,7 +1056,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=1.1.1"></script>
-  <script src="/static/app.js?v=1.1.1"></script>
+  <script src="/static/i18n.js?v=1.1.2"></script>
+  <script src="/static/app.js?v=1.1.2"></script>
 </body>
 </html>

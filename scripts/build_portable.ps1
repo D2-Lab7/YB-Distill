@@ -35,7 +35,7 @@ if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -ne $AuthVersion) 
     throw "拒绝通过参数覆盖与 __version__ 不一致的版本号：param=$Version auth=$AuthVersion"
 }
 $Version = $AuthVersion
-$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.1.0" }
+$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.2.0" }
 
 $LockPath = Join-Path $PSScriptRoot "portable_build_lock.json"
 if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {
@@ -178,7 +178,11 @@ YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品 · v$Version）
        （代理仅用于 YouTube 和外网 AI，抖音默认走本地直连，不受影响）。
        存储目录选择与文件导出均支持 Windows 原生「选择文件夹」与「另存为」对话框。
    (2) 采集素材与批量容错：抖音单条视频免登录可直接抓；批量抓博主主页建议点顶栏「抖音」胶囊扫码登录。
-       YouTube 公开视频配合代理免登即可抓取；遇人机校验或受限视频时点顶栏「YouTube」胶囊一键打开隔离浏览器人工登录，回到软件点击同步即可自动保存通行证并收起登录窗（手动导入 cookies.txt 保留在高级备用折叠区）。
+       YouTube 公开视频配合代理免登即可抓取；遇人机校验或受限视频时点顶栏「YouTube」胶囊，提供双通道任选：
+       ① 方式一（弹窗直接登录）：打开隔离浏览器登录，看到头像后无需手动关窗，回软件点同步即可自动保存并收起；
+       ② 方式二（日常浏览器导出，遇通行密钥 Passkey / g.co/sc 安全码拦截推荐）：关闭登录窗，在日常已登录
+          YouTube 的 Chrome / Edge 安装 Get cookies.txt LOCALLY（Edge 点「获取」即可安装），打开 YouTube
+          导出 Netscape 格式 .txt 后顺手关掉该标签页（不要点退出账号），回软件导入即自动校验防呆并续跑。
        批量采集中若遇到单条会员专享、年龄受限、未开播首映、已下架或超时异常，程序会自动单条跳过
        不拖死整批任务；完成后可通过 5 项 KPI 批次战报卡查看人话原因，并使用「一键补抓失败项」。
    (3) 知识蒸馏：
@@ -194,7 +198,7 @@ YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品 · v$Version）
    涵盖通用干货与随手收藏、编程开发与 AI 工程、金融投研、电商营销、软件 UI 拆解、数码硬件、职场效率、
    备考外语、美食菜谱、健身康复、人文播客；可在「专题管理」中自由重命名、置顶排序、隐藏/显示或安全删除。
 
-5. 从旧版本（v1.0.x / v1.1.0）升级到 v$Version（保留全部历史数据）
+5. 从旧版本（v1.0.x / v1.1.0 / v1.1.1）升级到 v$Version（保留全部历史数据）
    升级前务必先彻底退出正在运行的旧版程序。
    解压新版后，仅将新压缩包里的 YB-Distill.exe 与 app 文件夹覆盖到你原来的目录里，
    千万不要删除 user_data 文件夹——你的设置、采集记录、原视频和攒下来的知识库全在里面。

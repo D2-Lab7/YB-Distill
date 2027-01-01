@@ -4,7 +4,7 @@
   <p><strong>简体中文 | <a href="./README_EN.md">English</a></strong></p>
   <p><strong>把冗长的抖音、YouTube 视频和博主主页，榨成干爽好读、能直接喂给 AI Agent 的 Markdown 知识包</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.1-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.2-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-本地运行%20·%20零遥测-177A48?style=flat-square" />
@@ -77,12 +77,12 @@
 ## 4 步快速上手
 
 ### 第 1 步：启动与双平台连接
-- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.1-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
-- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.1-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
+- **标准向导安装版（推荐大多数 Windows 用户）**：前往 [Releases 最新版](https://github.com/D2-Lab7/YB-Distill/releases/latest) 下载 `YB-Distill-v1.1.2-win64-setup.exe`，双击按向导选择安装目录（免管理员权限，支持中文与空格路径），自动创建桌面与开始菜单快捷方式，并支持系统「已安装的应用」或目录内 `unins000.exe` 标准卸载。覆盖安装自动保留 `user_data/`；卸载时可选保留（默认）或彻底清除安装目录下的 `user_data/`（外部自定义知识库目录不受影响）。
+- **免安装绿色便携版（适合移动硬盘 / 多实例用户）**：下载 `YB-Distill-v1.1.2-win64-portable.zip` 后右键「全部解压缩」到普通文件夹（**不要直接在压缩包预览窗口里双击**），双击 `YB-Distill.exe` 直接打开独立桌面窗口（`pywebview + WebView2`、系统托盘后台驻留、原生「另存为」与选目录对话框；不再弹出多余浏览器标签页）。
 - **源码本地热测**：直接双击仓库根目录的 `本地热测启动.bat`，默认直接拉起独立桌面窗口（同目录已有实例在线时自动唤醒置顶）；支持 `--restart` 空闲态平滑重启加载新代码，以及 `--headless-server` 供命令行无头调试（完整保留 `user_data/` 登录态和测试数据）。
 - 顶栏右侧内置两个状态胶囊，点开即可管理：
   - **抖音胶囊**（`已登录` / `免登模式`）：单条视频通常免登录直抓；批量抓博主主页或遇频繁滑块时，点「打开隔离浏览器扫码登录」并刷新状态。
-  - **YouTube 胶囊**（`已挂凭证` / `免登直连`）：公开视频默认免登录直采；遇人机校验、年龄受限或会员视频时，推荐点 **「打开浏览器登录 YouTube」** 在隔离窗口登录一次并点击同步（自动保存并收起登录窗，长期复用）。高级备用方式保留折叠的手动导入 `cookies.txt` 与清除登录状态（仅存本地 `user_data/.local_profile/`，绝不进入诊断包）。
+  - **YouTube 胶囊**（`已挂凭证` / `免登直连`）：公开视频默认免登录直采；遇人机校验、年龄受限或会员视频时，弹窗并列提供双通道：① **方式一（弹窗直接登录）**——打开隔离窗口登录一次并点同步（遇 Google 通行密钥 Passkey / `g.co/sc` 安全码拦截时，防卡死分流条支持一键关窗切方式二）；② **方式二（日常已登录浏览器导出，推荐绕过通行密钥拦截）**——内置 `Get cookies.txt LOCALLY` 官方商店直达与网址复制按钮（Edge 点击页内「获取」即可安装），导出 Netscape 格式 `.txt` 后顺手关掉 YouTube 标签页（勿点退出账号），选入即完成五级格式防呆校验并自动续跑挂起批次（仅存本地 `user_data/.local_profile/`，绝不进入诊断包）。
 
 ### 第 2 步：采集素材与日常整理
 - **单条视频 / 图文精拆**：粘贴抖音或 YouTube 链接自动识别平台。教程录屏勾上「截取关键画面配在文字旁」；拆解重点保留 4 个高频选项，「补充备注」默认单行，切到「自定义拆解要求」才展开。
@@ -112,7 +112,7 @@
 2. **带背景音乐或停顿较多的口播视频会被误判为无声吗？**
    不会。语音判定已校准动态背景音与有效字数保护，正常口播都会完整保留；真正无人声的纯画面录屏会自动保存原视频到本地，且语音识别组件报错会直接显式提醒，绝不静默吞成无声。
 3. **YouTube 报代理失败或人机校验怎么办？**
-   点顶栏「YouTube」胶囊：代理拒绝/超时就点「一键读取本机代理」并点「测试 YouTube 连通性」（开了 TUN 全局模式或身处海外请留空代理）；提示 `Sign in to confirm you're not a bot` 时，推荐点 **「打开浏览器登录 YouTube」** 在弹出的隔离窗口登录一次（看到头像后无需手动关窗，回弹窗点同步即可自动保存并收起），也支持展开高级备用区手动导入 `cookies.txt`。
+   点顶栏「YouTube」胶囊：代理拒绝/超时就点「一键读取本机代理」并点「测试 YouTube 连通性」（开了 TUN 全局模式或身处海外请留空代理）；需要登录或解除人机校验时双通道任选：① **方式一（弹窗直接登录）**——点「打开浏览器登录 YouTube」在隔离窗口登录一次（看到头像后无需手动关窗，回弹窗点同步自动保存并收起）；② **方式二（日常浏览器导出，遇通行密钥 Passkey / `g.co/sc` 安全码拦截推荐）**——点「关闭登录窗」，在日常已登录 YouTube 的 Chrome / Edge 打开内置链接安装 `Get cookies.txt LOCALLY`（Edge 点「获取」即可），切换到 YouTube 标签页导出 Netscape `.txt` 后顺手关掉标签页（不要点退出账号），回软件导入即自动防呆校验并续跑。
 4. **升级与卸载怎么不丢数据？**
    - **标准安装版（`setup.exe`）**：升级前先彻底退出正在运行的程序（含系统托盘），再运行新版 `setup.exe` 覆盖安装到原目录，安装器自动清理旧 `app/` 并保留全部 `user_data/`。卸载时可选择保留 `user_data/`（默认按钮为「是」）或彻底清除安装目录下的 `user_data/`（不会影响设置中单独指向安装目录之外的外部知识库）。
    - **免安装便携版（`portable.zip`）及从 `v1.0.x` 升级**：升级前请先彻底退出正在运行的旧版程序，解压新版后仅将 `YB-Distill.exe` 与 `app/` 文件夹覆盖到旧目录，**保留 `user_data/` 文件夹不动**。首次启动将自动备份旧库（`user_data/backups/state_pre_v110_*.db`）并无损迁移全部历史作品、配置、登录态、原视频和知识库。

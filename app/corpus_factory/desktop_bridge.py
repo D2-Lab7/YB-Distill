@@ -15,8 +15,13 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from corpus_factory.adapters.youtube.browser_auth import (
+    CookiesImportValidationError,
+    import_verified_youtube_cookies_bytes,
+    validate_youtube_cookies_bytes,
+)
 from corpus_factory.library import export_agent_knowledge_pack, export_markdown_to_docx_bytes
-from corpus_factory.security import PathTraversalError, assert_no_reparse_point
+from corpus_factory.security import PathTraversalError, assert_no_reparse_point, scrub_sensitive_text
 
 ALLOWED_DIR_PURPOSES = frozenset({"corpus_library", "media_archive", "model_cache"})
 ALLOWED_REVEAL_KINDS = frozenset({"allowlist", "corpus_library", "media_archive"})
@@ -25,7 +30,6 @@ ALLOWED_LOCAL_MEDIA_EXTS = frozenset({
     ".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg",
     ".md", ".txt", ".pdf",
 })
-_MAX_COOKIES_BYTES = 2 * 1024 * 1024
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -56,48 +60,12 @@ def validate_external_url(url: str) -> str:
 
 
 def _validate_netscape_cookies_text(raw_bytes: bytes) -> tuple[str, int]:
-    """Validate Netscape cookies.txt (<=2MB, UTF-8, zero NUL, 7 tab-separated columns)."""
-    if not raw_bytes:
-        raise ValueError("cookies.txt 内容为空。")
-    if len(raw_bytes) > _MAX_COOKIES_BYTES:
-        raise ValueError("cookies.txt 文件过大（上限 2MB）。")
-    if b"\x00" in raw_bytes:
-        raise ValueError("文件包含二进制内容，请确认选择的是 Netscape 纯文本 cookies.txt。")
-    try:
-        text = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-    except UnicodeDecodeError as exc:
-        raise ValueError("cookies.txt 编码必须为 UTF-8 或 ASCII 纯文本。") from exc
-    for line in text.splitlines():
-        st = line.strip()
-        if not st:
-            continue
-        if st[0] in '[{"':
-            raise ValueError("检测到 JSON 格式；请导出 Netscape 7 列制表符格式的 cookies.txt。")
-        break
-    valid_count = 0
-    for idx, line in enumerate(text.splitlines(), start=1):
-        if line.startswith("#HttpOnly_"):
-            check = line[len("#HttpOnly_"):]
-        elif line.startswith("#") or not line.strip():
-            continue
-        else:
-            check = line
-        parts = check.split("\t")
-        if len(parts) != 7:
-            raise ValueError(f"第 {idx} 行格式非法（需要 7 列制表符 Netscape 记录，实际 {len(parts)} 列）。")
-        dom, inc_sub, path_val, secure_val, expires_at, name_val, _val = parts
-        if not dom.strip() or not name_val.strip():
-            raise ValueError(f"第 {idx} 行缺少 domain 或 cookie name。")
-        if inc_sub.strip().upper() not in ("TRUE", "FALSE") or secure_val.strip().upper() not in ("TRUE", "FALSE"):
-            raise ValueError(f"第 {idx} 行 TRUE/FALSE 布尔字段格式非法。")
-        if not path_val.strip().startswith("/"):
-            raise ValueError(f"第 {idx} 行 path 字段必须以 / 开头。")
-        if expires_at != expires_at.strip() or (expires_at and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires_at)):
-            raise ValueError(f"第 {idx} 行 expires 字段非法。")
-        valid_count += 1
-    if valid_count <= 0:
-        raise ValueError("未识别到有效的 Netscape Cookie 记录。")
-    return text, valid_count
+    """Validate Netscape cookies.txt via shared YouTube staged validator."""
+    return validate_youtube_cookies_bytes(
+        raw_bytes,
+        require_youtube_domain=True,
+        require_login_session=True,
+    )
 
 
 def _atomic_write_bytes(target: Path, data: bytes, *, pre_commit_check: Callable[[], None] | None = None) -> None:
@@ -288,19 +256,37 @@ class DesktopBridge:
             cookie_path = Path(selected)
             assert_no_reparse_point(cookie_path)
             raw = cookie_path.read_bytes()
-            normalized_text, count = _validate_netscape_cookies_text(raw)
             auth = self._app.state.youtube_auth_store
-            state = auth.upload(normalized_text)
+            state, count = import_verified_youtube_cookies_bytes(raw, auth_store=auth)
             return {
                 "ok": True,
                 "cancelled": False,
                 "has_cookies": True,
                 "cookies_count": count,
-                "cookie_health": state.get("cookie_health", "unknown"),
+                "cookie_health": state.get("cookie_health", "valid"),
                 "platform_verification_state": state.get("platform_verification_state", "clear"),
+                "verification_required": False,
             }
-        except (PathTraversalError, OSError, ValueError) as exc:
-            return {"ok": False, "code": "COOKIES_INVALID", "error": str(exc)}
+        except CookiesImportValidationError as exc:
+            return {"cancelled": False, **exc.to_payload()}
+        except PathTraversalError as exc:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "error_code": "REPARSE_POINT_BLOCKED",
+                "code": "REPARSE_POINT_BLOCKED",
+                "error": scrub_sensitive_text(str(exc)),
+                "error_en": "Blocked reparse point or symlink path.",
+            }
+        except (OSError, RuntimeError) as exc:
+            return {
+                "ok": False,
+                "cancelled": False,
+                "error_code": "COOKIES_IMPORT_FAILED",
+                "code": "COOKIES_IMPORT_FAILED",
+                "error": scrub_sensitive_text(str(exc)),
+                "error_en": "Failed to read or save cookies.txt.",
+            }
 
     def save_export_file(self, kind: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Prompt SaveFileDialog on STA BEFORE generating bytes (RFC G-2)."""
@@ -475,12 +461,29 @@ class DesktopBridge:
             logging.warning("拦截不安全外部链接：%s", exc)
             return {"ok": False, "code": "URL_BLOCKED", "error": str(exc)}
         if os.environ.get("CF_NO_OS_OPEN") == "1":
-            return {"ok": True, "opened": False, "url": safe_url}
+            return {"ok": True, "opened": False, "suppressed_by_env": True, "url": safe_url}
         try:
             opened = bool(webbrowser.open(safe_url))
-            return {"ok": True, "opened": opened, "url": safe_url}
+            if not opened:
+                return {
+                    "ok": False,
+                    "opened": False,
+                    "url": safe_url,
+                    "error_code": "OPEN_FAILED",
+                    "code": "OPEN_FAILED",
+                    "error": "无法打开默认浏览器，请点击「复制插件网址」手动打开。",
+                    "error_en": "Could not open the default browser. Click 'Copy Extension URL' and open it manually.",
+                }
+            return {"ok": True, "opened": True, "url": safe_url}
         except Exception as exc:
-            return {"ok": False, "code": "OPEN_FAILED", "error": str(exc)}
+            return {
+                "ok": False,
+                "opened": False,
+                "error_code": "OPEN_FAILED",
+                "code": "OPEN_FAILED",
+                "error": scrub_sensitive_text(str(exc)),
+                "error_en": "Could not open the default browser.",
+            }
 
     def pick_local_media_files(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
         """Extension slot 3 (RFC 3.7): multi-select local media files returning read-only session tokens."""
