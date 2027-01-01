@@ -4,7 +4,7 @@
   <p><strong><a href="./README.md">简体中文</a> | English</strong></p>
   <p><strong>Turn hours of Douyin &amp; YouTube videos into crisp, citation-backed Markdown knowledge packs—for fast human reading and AI Agents.</strong></p>
   <p>
-    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.2-1D74D8?style=flat-square" />
+    <img alt="Version" src="https://img.shields.io/badge/version-v1.1.3-1D74D8?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-231E1C?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2B%20Anti--Anthropic-B4690E?style=flat-square" />
     <img alt="Local-First" src="https://img.shields.io/badge/privacy-Local--First%20·%20Zero%20Telemetry-177A48?style=flat-square" />
@@ -77,8 +77,8 @@ Click **Manage** next to the topic selector to **rename** (display metadata only
 ## 4-Step Quick Start
 
 ### Step 1: Launch &amp; Platform Connections
-- **Standard installer (recommended for most Windows users)**: download `YB-Distill-v1.1.2-win64-setup.exe` from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), run the wizard to pick any writable directory (no admin prompt, supports spaces and non-ASCII paths), create Desktop and Start Menu shortcuts, and uninstall cleanly via Windows Installed Apps or `unins000.exe`. In-place upgrades preserve `user_data/`; uninstall lets you keep (default) or permanently delete `user_data/` (custom external library folders are never touched).
-- **Portable zip (USB / multi-instance)**: download `YB-Distill-v1.1.2-win64-portable.zip`, extract completely to a regular folder (do **not** double-click inside the archive preview window), and launch `YB-Distill.exe`. Both editions open a native desktop window powered by `pywebview + WebView2` with system tray background mode and native Save As / folder dialogs—no browser tab sprawl.
+- **Standard installer (recommended for most Windows users)**: download `YB-Distill-v1.1.3-win64-setup.exe` from [Releases](https://github.com/D2-Lab7/YB-Distill/releases/latest), run the wizard to pick any writable directory (no admin prompt, supports spaces and non-ASCII paths), create Desktop and Start Menu shortcuts, and uninstall cleanly via Windows Installed Apps or `unins000.exe`. In-place upgrades preserve `user_data/`; uninstall lets you keep (default) or permanently delete `user_data/` (custom external library folders are never touched).
+- **Portable zip (USB / multi-instance)**: download `YB-Distill-v1.1.3-win64-portable.zip`, extract completely to a regular folder (do **not** double-click inside the archive preview window), and launch `YB-Distill.exe`. Both editions open a native desktop window powered by `pywebview + WebView2` with system tray background mode, native Save As (including scrubbed diagnostics `.zip`) / folder dialogs, bundled `yt-dlp-ejs` + `Deno` for YouTube stream decryption out of the box, and automatic CPU fallback when CUDA 12 runtime libraries are absent.
 - **Source hot-test**: double-click `本地热测启动.bat` (or run `.\run_dev.bat`) at the repo root. It opens the standalone desktop window directly (or brings the existing instance to front). Pass `--restart` to gracefully restart when idle, or `--headless-server` for CLI/headless debugging.
 - Two status capsules sit on the top right:
   - **Douyin capsule** (`Signed in` / `Guest`): single videos usually work logged-out; use the modal to open an isolated browser for QR login when batch-harvesting channels or hitting frequent captchas.

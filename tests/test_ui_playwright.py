@@ -157,7 +157,7 @@ def test_ui_playwright_smoke_zero_errors(tmp_path: Path, monkeypatch) -> None:
             assert root_resp is not None and "no-cache" in (root_resp.headers.get("cache-control") or "").lower()
             css_cc = page.evaluate(
                 """async () => {
-                    const r = await fetch('/static/styles.css?v=1.1.2', { cache: 'reload' });
+                    const r = await fetch('/static/styles.css?v=1.1.3', { cache: 'reload' });
                     return r.headers.get('cache-control') || '';
                 }"""
             )
@@ -1576,6 +1576,235 @@ def test_ui_playwright_desktop_shell_zero_scrollbars(tmp_path: Path) -> None:
                 f"Topbar/tabs moved during scroll: {scroll_check}"
             )
             page.unroute("**/api/items*")
+
+            # v1.1.3: GPU chip short/long/fallback end-to-end via real /api/system/status reload (no manual DOM writes)
+            page.set_default_timeout(10000)
+
+            def _make_status_payload(gpu_name: str, effective_device: str, cuda_ready: bool, runtime_missing: bool) -> str:
+                return _json.dumps({
+                    "hardware": {
+                        "requested_mode": "auto",
+                        "effective_device": effective_device,
+                        "gpu_present": True,
+                        "gpu_name": gpu_name,
+                        "vram_total_mb": 16384,
+                        "vram_free_mb": 14200,
+                        "cuda_ready": cuda_ready,
+                        "cuda_runtime_missing": runtime_missing,
+                        "cuda_detail": "missing cublas64_12.dll" if runtime_missing else "ctranslate2 CUDA ready",
+                        "warning": "",
+                    },
+                    "disk": {"free_gb": 100, "total_gb": 500, "min_free_disk_gb": 2, "low": False},
+                    "task": {"status": "idle", "message": ""},
+                    "active_pids": [],
+                    "active_ops": [],
+                    "unsettled_drain_jobs": [],
+                    "db_summary": {"total_works": 0},
+                    "network_summary": {
+                        "douyin_direct_ipv4": True,
+                        "youtube_proxy_configured": False,
+                        "llm_proxy_configured": False,
+                        "model_mirror": "hf-mirror",
+                    },
+                    "vlm_enabled": False,
+                    "suspended_task": None,
+                })
+
+            for vp in ({"width": 1400, "height": 880}, {"width": 1280, "height": 780}):
+                page.set_viewport_size(vp)
+                # (a) Short model: RTX 4060 Ti
+                page.route(
+                    "**/api/system/status",
+                    lambda rt: rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_make_status_payload("NVIDIA GeForce RTX 4060 Ti", "cuda", True, False),
+                    ),
+                )
+                page.reload(wait_until="networkidle")
+                page.wait_for_function("() => document.getElementById('chipGpu').textContent.includes('RTX 4060 Ti')")
+                short_txt = page.locator("#chipGpu").inner_text()
+                short_title = page.locator("#chipGpu").get_attribute("title") or ""
+                assert "CUDA · RTX 4060 Ti" in short_txt, f"Unexpected short GPU chip: {short_txt!r}"
+                assert "NVIDIA GeForce RTX 4060 Ti" in short_title and "14200" in short_title and "16384" in short_title
+                page.unroute("**/api/system/status")
+
+                # (b) Ultra-long model: single-row zero wrap, zero overflow
+                page.route(
+                    "**/api/system/status",
+                    lambda rt: rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=_make_status_payload(
+                            "NVIDIA GeForce RTX 5090 Laptop GPU Ultra Long Edition",
+                            "cuda",
+                            True,
+                            False,
+                        ),
+                    ),
+                )
+                page.reload(wait_until="networkidle")
+                page.wait_for_function("() => document.getElementById('chipGpu').textContent.includes('RTX 5090')")
+                geo_gpu = page.evaluate(
+                    """() => {
+                        const chip = document.getElementById('chipGpu');
+                        const tb = document.querySelector('.topbar-inner');
+                        const cr = chip.getBoundingClientRect();
+                        const tr = tb.getBoundingClientRect();
+                        return {
+                            chipText: chip.textContent,
+                            chipH: cr.height,
+                            chipW: cr.width,
+                            tbScrollW: tb.scrollWidth,
+                            tbClientW: tb.clientWidth,
+                            docScrollW: document.documentElement.scrollWidth,
+                            docClientW: document.documentElement.clientWidth,
+                            chipRightInBar: cr.right <= tr.right + 1,
+                        };
+                    }"""
+                )
+                assert geo_gpu["chipH"] <= 34, f"chipGpu wrapped at {vp}: {geo_gpu}"
+                assert geo_gpu["chipW"] <= 192, f"chipGpu exceeded max-width at {vp}: {geo_gpu}"
+                assert geo_gpu["tbScrollW"] <= geo_gpu["tbClientW"] + 1, f"topbar overflow at {vp}: {geo_gpu}"
+                assert geo_gpu["docScrollW"] <= geo_gpu["docClientW"] + 1, f"doc overflow at {vp}: {geo_gpu}"
+                assert geo_gpu["chipRightInBar"], f"chipGpu clipped outside topbar at {vp}: {geo_gpu}"
+                page.unroute("**/api/system/status")
+
+            # (c) CUDA DLL missing fallback: CPU chip + CUDA 12 fallback tooltip
+            page.route(
+                "**/api/system/status",
+                lambda rt: rt.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_make_status_payload("NVIDIA GeForce RTX 4060 Ti", "cpu", False, True),
+                ),
+            )
+            page.reload(wait_until="networkidle")
+            page.wait_for_function("() => document.getElementById('chipGpu').textContent.includes('CPU')")
+            fb_txt = page.locator("#chipGpu").inner_text()
+            fb_title = page.locator("#chipGpu").get_attribute("title") or ""
+            assert "CPU" in fb_txt
+            assert "NVIDIA GeForce RTX 4060 Ti" in fb_title and "CUDA 12" in fb_title
+            page.unroute("**/api/system/status")
+
+            # v1.1.3: Chinese/English i18n keys remain 100% symmetric
+            i18n_diff = page.evaluate(
+                """() => {
+                    const zh = Object.keys(window.YB_I18N['zh-CN'] || {}).sort();
+                    const en = Object.keys(window.YB_I18N['en'] || {}).sort();
+                    return {
+                        missingInEn: zh.filter(k => !en.includes(k)),
+                        missingInZh: en.filter(k => !zh.includes(k)),
+                    };
+                }"""
+            )
+            assert i18n_diff["missingInEn"] == [] and i18n_diff["missingInZh"] == [], f"i18n asymmetry: {i18n_diff}"
+
+            # v1.1.3: Recent records & batch report detail render localized readable errors (never bare UNCLASSIFIED_ERROR)
+            page.route(
+                "**/api/items*",
+                lambda rt: rt.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_json.dumps({
+                        "items": [
+                            {
+                                "work_uid": "youtube:general:single:_singles:errdemo1",
+                                "item_id": "errdemo1",
+                                "title": "Error Demo Item",
+                                "domain": "general",
+                                "platform": "youtube",
+                                "content_type": "speech_standard",
+                                "delivery_mode": "",
+                                "status": "failed_fatal",
+                                "error_code": "UNCLASSIFIED_ERROR",
+                                "error_message": "UNCLASSIFIED_ERROR: sample diagnostic excerpt",
+                            }
+                        ]
+                    }),
+                ),
+            )
+            page.click("#btnRefreshItems")
+            page.wait_for_timeout(200)
+            err_txt = page.locator("#itemsTableBody").inner_text()
+            assert "采集处理出现异常" in err_txt, f"Expected localized error explanation, got: {err_txt!r}"
+            assert err_txt.strip() != "UNCLASSIFIED_ERROR"
+            assert "sample diagnostic excerpt" in err_txt
+            page.unroute("**/api/items*")
+
+            page.route(
+                "**/api/jobs/recent*",
+                lambda rt: rt.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_json.dumps({
+                        "job": {
+                            "job_id": "v113_err_job",
+                            "platform": "youtube",
+                            "domain": "general",
+                            "status": "completed_with_issues",
+                            "total_discovered": 3,
+                            "succeeded_count": 0,
+                            "skipped_existing_count": 0,
+                            "skipped_permanent_count": 0,
+                            "failed_retryable_count": 1,
+                            "failed_fatal_count": 2,
+                            "pending_count": 0,
+                            "running_count": 0,
+                            "paused_auth_count": 0,
+                            "interrupted_count": 0,
+                            "cancelled_count": 0,
+                            "execution_gen": 1,
+                        }
+                    }),
+                ),
+            )
+            page.route(
+                "**/api/jobs/v113_err_job*",
+                lambda rt: rt.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=_json.dumps({
+                        "job": {
+                            "job_id": "v113_err_job",
+                            "platform": "youtube",
+                            "domain": "general",
+                            "status": "completed_with_issues",
+                            "total_discovered": 3,
+                            "succeeded_count": 0,
+                            "skipped_existing_count": 0,
+                            "skipped_permanent_count": 0,
+                            "failed_retryable_count": 1,
+                            "failed_fatal_count": 2,
+                            "pending_count": 0,
+                            "running_count": 0,
+                            "paused_auth_count": 0,
+                            "interrupted_count": 0,
+                            "cancelled_count": 0,
+                            "execution_gen": 1,
+                        },
+                        "items": [
+                            {"work_uid": "u1", "item_id": "i1", "title": "FmtErr", "status": "failed_retryable", "error_code": "YT_FORMAT_UNAVAILABLE", "error_message": "Requested format is not available"},
+                            {"work_uid": "u2", "item_id": "i2", "title": "JscErr", "status": "failed_fatal", "error_code": "YT_JS_CHALLENGE_FAILED", "error_message": "n challenge solving failed"},
+                            {"work_uid": "u3", "item_id": "i3", "title": "UnclErr", "status": "failed_fatal", "error_code": "UNCLASSIFIED_ERROR", "error_message": "UNCLASSIFIED_ERROR: trace snippet"},
+                        ],
+                        "total": 3,
+                        "page": 1,
+                        "limit": 20,
+                    }),
+                ),
+            )
+            page.reload(wait_until="networkidle")
+            if page.locator("#btnBatchToggleDetail").is_visible():
+                page.click("#btnBatchToggleDetail")
+                page.wait_for_selector("#batchItemsDetailPanel:not(.hidden)")
+                batch_txt = page.locator("#batchItemsTableBody").inner_text()
+                assert "暂无法解析可用音视频流" in batch_txt, f"Missing YT_FORMAT_UNAVAILABLE text: {batch_txt!r}"
+                assert "JS 挑战求解组件未就绪" in batch_txt, f"Missing YT_JS_CHALLENGE_FAILED text: {batch_txt!r}"
+                assert "采集处理出现异常" in batch_txt, f"Missing UNCLASSIFIED_ERROR text: {batch_txt!r}"
+                assert "trace snippet" in batch_txt
+            page.unroute("**/api/jobs/recent*")
+            page.unroute("**/api/jobs/v113_err_job*")
 
             browser.close()
     finally:

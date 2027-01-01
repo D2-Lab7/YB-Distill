@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 import ctypes
+import logging
 from concurrent.futures import ThreadPoolExecutor, wait
 import re
 import threading
@@ -14,7 +15,8 @@ from typing import Any, Callable
 
 import numpy as np
 
-from corpus_factory.hardware import probe_compute_environment
+from corpus_factory.engine.error_classifier import is_cuda_runtime_dll_error as _is_cuda_runtime_dll_error
+from corpus_factory.hardware import invalidate_hardware_cache, probe_compute_environment, record_cuda_runtime_fallback
 from corpus_factory.media.base import TranscriptionResult
 from corpus_factory.models import SubtitleSegment
 
@@ -429,12 +431,19 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
         )
 
     # Real faster-whisper execution with explicit Fail-Loud diagnostics (never downgrade to visual_only)
-    hw = probe_compute_environment(device_mode)
+    mode_norm = (device_mode or "auto").strip().lower()
+    hw = probe_compute_environment(mode_norm)
     eff_device = hw["effective_device"]
-    if device_mode == "cuda" and not hw["cuda_ready"]:
-        raise RuntimeError(hw["warning"] or "CUDA 不可用，请切换为 CPU 或 auto 模式。")
+    if mode_norm == "cuda" and not hw["cuda_ready"]:
+        warn_msg = str(hw.get("warning") or "")
+        if "CUDA_RUNTIME_MISSING" in warn_msg or hw.get("cuda_runtime_missing"):
+            raise RuntimeError(
+                warn_msg
+                or "CUDA_RUNTIME_MISSING: 未检出系统 CUDA 12 运行库（cublas64_12.dll）。请将设置中的运行设备改回 auto / cpu，或安装 CUDA 12 运行库。"
+            )
+        raise RuntimeError(warn_msg or "CUDA_RUNTIME_MISSING: CUDA 不可用，请将设置中的运行设备改回 auto / cpu，或安装 CUDA 12 运行库。")
 
-    compute_type = "float16" if eff_device == "cuda" else "int8"
+    compute_type = (str(hw.get("cuda_compute_type") or "") or "float16") if eff_device == "cuda" else "int8"
     dl_root = str(model_cache_dir) if model_cache_dir else None
     if not (os.environ.get("HF_ENDPOINT") or "").strip():
         apply_hf_mirror_endpoint(model_mirror)
@@ -465,34 +474,62 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
                 "message": f"正在加载本地语音模型（{model_id}）...",
             },
         )
-    try:
-        model = WhisperModel(model_id, device=eff_device, compute_type=compute_type, download_root=dl_root)
-    except Exception as exc:
-        raise RuntimeError(
-            f"语音识别模型加载失败（model={model_id}，device={eff_device}，mirror={model_mirror}）。"
-            f"请检查模型缓存目录、网络/镜像源或显卡驱动：{exc}"
-        ) from exc
 
-    _emit_progress(
-        progress_cb,
-        "whisper_transcribing",
-        {
-            "model_id": model_id,
-            "message": f"正在执行本地语音转写（{model_id}）...",
-        },
-    )
-    try:
-        def run(audio, params):
-            stream, info = model.transcribe(audio, **params)
+    def _run_on_device(dev: str, ctype: str):
+        m = WhisperModel(model_id, device=dev, compute_type=ctype, download_root=dl_root)
+        _emit_progress(
+            progress_cb,
+            "whisper_transcribing",
+            {
+                "model_id": model_id,
+                "message": f"正在执行本地语音转写（{model_id}）...",
+            },
+        )
+
+        def _inner(audio, params):
+            stream, info = m.transcribe(audio, **params)
             return stream, getattr(info, "language", None)
 
-        segments, detected_lang = windows(run)
+        return windows(_inner)
+
+    used_device = eff_device
+    try:
+        segments, detected_lang = _run_on_device(eff_device, compute_type)
     except (InterruptedError, TimeoutError):
         raise
     except Exception as exc:
-        raise RuntimeError(
-            f"语音转写过程中发生异常（model={model_id}，device={eff_device}）：{exc}"
-        ) from exc
+        if eff_device == "cuda" and _is_cuda_runtime_dll_error(exc):
+            if mode_norm == "auto":
+                used_device = "cpu"
+                _emit_progress(
+                    progress_cb,
+                    "whisper_loading",
+                    {
+                        "model_id": model_id,
+                        "message": f"CUDA 运行库缺失，已自动切换为 CPU 模式（{model_id}）...",
+                    },
+                )
+                try:
+                    segments, detected_lang = _run_on_device("cpu", "int8")
+                except (InterruptedError, TimeoutError):
+                    raise
+                except Exception as cpu_exc:
+                    raise RuntimeError(
+                        f"语音转写自动回退 CPU 后仍失败（model={model_id}，device=cpu）：{cpu_exc}"
+                    ) from cpu_exc
+                record_cuda_runtime_fallback(str(exc))
+                logging.warning(
+                    "检测到 CUDA 12 运行库缺失（%s），auto 模式已自动降级为 CPU (int8) 完成转写。",
+                    exc,
+                )
+            else:
+                raise RuntimeError(
+                    f"CUDA_RUNTIME_MISSING: 未检出系统 CUDA 12 运行库（{exc}）。请将设置中的运行设备改回 auto / cpu，或安装 CUDA 12 运行库。"
+                ) from exc
+        else:
+            raise RuntimeError(
+                f"语音转写执行失败（model={model_id}，device={eff_device}，mirror={model_mirror}）：{exc}"
+            ) from exc
     combined_vad = compute_combined_vad_ratio(energy_ratio, segments, duration_sec)
     raw_text = "\n".join(s.text for s in segments).strip()
     is_vo = should_route_visual_only(
@@ -510,5 +547,5 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
         is_visual_only=is_vo,
         discarded_hallucination=bool(is_vo and raw_text),
         model_id=model_id,
-        device_used=eff_device,
+        device_used=used_device,
     )

@@ -65,6 +65,23 @@ class VerificationRequiredError(RuntimeError):
         self.cursor: dict[str, Any] = dict(cursor or {})
 
 
+class StructuredPlatformError(RuntimeError):
+    """Platform error preserving original classifier output across user-facing formatting."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        error_class: str,
+        raw_excerpt: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.error_code = str(error_code or "")
+        self.error_class = str(error_class or "")
+        self.raw_excerpt = str(raw_excerpt or "")
+
+
 @dataclass
 class DiscoveryResult:
     works: list[WorkMetadata]

@@ -14,6 +14,7 @@ from corpus_factory.adapters.base import (
     IncrementalStopTracker,
     ParsedTarget,
     PlatformAdapter,
+    StructuredPlatformError,
     VerificationRequiredError,
 )
 from corpus_factory.adapters.youtube.parser import (
@@ -24,7 +25,7 @@ from corpus_factory.adapters.youtube.parser import (
 from corpus_factory.engine.error_classifier import ErrorClass, classify_error, YouTubeAuthStateStore
 from corpus_factory.security import scrub_sensitive_text
 from corpus_factory.models import ChapterMarker, SubtitleSegment, WorkMetadata
-from corpus_factory.paths import resolve_binary
+from corpus_factory.paths import build_subprocess_env_with_bin, resolve_binary, resolve_js_runtime
 from corpus_factory.proc_guard import ProcessTreeManager
 
 
@@ -53,13 +54,25 @@ def _decode_ytdlp_stream(val: str | bytes | None) -> str:
     return val
 
 
+def _extract_error_excerpt(stdout: str | bytes | None, stderr: str | bytes | None, *, max_len: int = 400) -> str:
+    err_text = _decode_ytdlp_stream(stderr).strip()
+    out_text = _decode_ytdlp_stream(stdout).strip()
+    combined = "\n".join(p for p in (err_text, out_text) if p).strip()
+    if not combined:
+        return ""
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    priority = [ln for ln in lines if ln.upper().startswith(("ERROR:", "WARNING:")) or "error" in ln.lower()]
+    summary = " | ".join(priority if priority else lines)
+    return scrub_sensitive_text(summary)[:max_len]
+
+
 def is_ytdlp_verification_error(
     stdout: str | bytes | None,
     stderr: str | bytes | None,
 ) -> bool:
     """Return True only when yt-dlp output indicates a bot check or login requirement."""
-    return classify_error(_decode_ytdlp_stream(stderr) or _decode_ytdlp_stream(stdout),
-                          "youtube").error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED
+    merged = "\n".join(p for p in (_decode_ytdlp_stream(stderr), _decode_ytdlp_stream(stdout)) if p).strip()
+    return classify_error(merged, "youtube").error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED
 
 
 def format_ytdlp_error(
@@ -119,8 +132,20 @@ def format_ytdlp_error(
         )
     ):
         hint = "建议：YouTube 网络或代理连接失败。请打开右上角「设置 → 网络代理」，确认代理已启动并点击「一键读取本机代理」；若已开 TUN 全局模式或身处海外请留空代理端口。"
+    elif any(
+        k in low
+        for k in (
+            "n challenge solving failed",
+            "js challenge providers",
+            "challenge solver",
+            "yt_dlp_ejs",
+        )
+    ):
+        hint = "建议：YouTube JS 挑战求解组件未就绪。请确认随包内置的 JS 运行时与 yt-dlp-ejs 未被杀毒软件隔离，或重新解压/安装最新版后重试。"
     elif any(k in low for k in ("sign in to confirm", "not a bot", "confirm your age", "login required", "cookies")):
         hint = "建议：YouTube 触发了人机校验或登录验证。请点击顶栏「YouTube」胶囊打开隔离浏览器完成登录并同步（也可在高级选项手动导入 cookies.txt）后重试。"
+    elif any(k in low for k in ("requested format is not available", "only images are available", "no video formats found")):
+        hint = "建议：当前视频暂时无法解析出可用音视频流（仅影响本条视频，不会中断同批次后续任务）。可稍后重试或重新同步登录态后再试。"
     elif any(
         k in low
         for k in (
@@ -179,7 +204,12 @@ class YouTubeAdapter(PlatformAdapter):
         return parse_youtube_target(raw_input)
 
     def build_ytdlp_base_args(self) -> list[str]:
-        args: list[str] = ["--no-color"]
+        # Always disable implicit host runtimes (e.g. system deno) before explicitly registering bundled runtime.
+        args: list[str] = ["--no-color", "--no-js-runtimes"]
+        js_rt = resolve_js_runtime(app_dir=self.app_dir)
+        if js_rt is not None:
+            rt_name, rt_path = js_rt
+            args.extend(["--js-runtimes", f"{rt_name}:{rt_path}"])
         if self.proxy_url:
             args.extend(["--proxy", self.proxy_url])
         if self.cookies_path and self.cookies_path.is_file():
@@ -212,10 +242,13 @@ class YouTubeAdapter(PlatformAdapter):
         from corpus_factory.media.ffmpeg_tools import run_observed
 
         snapshot = self.auth_store.snapshot() if self.auth_store else None
+        sub_env = build_subprocess_env_with_bin(app_dir=self.app_dir)
         proc = run_observed(self.proc_manager, cmd, timeout=timeout, stall_timeout=stall,
-                            output_path=output, cancel_event=cancel_event, use_suspended=self.use_suspended)
+                            output_path=output, cancel_event=cancel_event, use_suspended=self.use_suspended,
+                            env=sub_env)
         if proc.returncode:
-            error = classify_error(_decode_ytdlp_stream(proc.stderr) or _decode_ytdlp_stream(proc.stdout), "youtube")
+            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            error = classify_error(merged, "youtube")
             if snapshot and error.error_code == "YT_COOKIES_EXPIRED":
                 self.auth_store.mark_expired(snapshot)
             elif snapshot and error.error_code == "YT_BOT_OR_LOGIN":
@@ -228,10 +261,18 @@ class YouTubeAdapter(PlatformAdapter):
         paged = "--dump-json" in args
         proc = self._execute(cmd, 90 if paged else 60, cancel_event, 45 if paged else None)
         if proc.returncode != 0:
+            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            cls_err = classify_error(merged, "youtube")
+            excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="获取视频信息失败")
-            if is_ytdlp_verification_error(proc.stdout, proc.stderr):
+            if cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
                 raise VerificationRequiredError(msg)
-            raise RuntimeError(msg)
+            raise StructuredPlatformError(
+                msg,
+                error_code=cls_err.error_code,
+                error_class=cls_err.error_class.value,
+                raw_excerpt=excerpt,
+            )
         if not paged:
             return json.loads(proc.stdout or "{}")
         data = _decode_ytdlp_stream(proc.stdout)
@@ -371,6 +412,7 @@ class YouTubeAdapter(PlatformAdapter):
         cmd = [
             str(ytdlp_bin),
             *self.build_ytdlp_base_args(),
+            "--ignore-no-formats-error",
             "--skip-download",
             "--write-subs",
             "--write-auto-subs",
@@ -385,13 +427,15 @@ class YouTubeAdapter(PlatformAdapter):
         try:
             proc = self._execute(cmd, 60, cancel_event, 30, tmp_dir)
         except TimeoutError as exc:
-            return SubtitleFetchResult("network_failed", error_code=classify_error(exc).error_code)
+            err_info = classify_error(exc, "youtube")
+            return SubtitleFetchResult("network_failed", error_code=err_info.error_code, raw_excerpt=scrub_sensitive_text(str(exc))[:400])
         if proc.returncode != 0:
-            raw = _decode_ytdlp_stream(proc.stderr) or _decode_ytdlp_stream(proc.stdout)
-            error = classify_error(raw, "youtube")
+            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            error = classify_error(merged, "youtube")
             status = {ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "auth_required",
                       ErrorClass.PERMANENT_UNAVAILABLE: "permanent_unavailable"}.get(error.error_class, "network_failed")
-            return SubtitleFetchResult(status, [], error.error_code, scrub_sensitive_text(raw)[:400])
+            excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
+            return SubtitleFetchResult(status, [], error.error_code, excerpt)
         vtt_files = sorted(tmp_dir.glob("sub_*.vtt"))
         if not vtt_files:
             return SubtitleFetchResult("no_tracks")
@@ -429,9 +473,17 @@ class YouTubeAdapter(PlatformAdapter):
                 result = _normalize_subtitle_fetch_result(
                     _call_compatible(self.fetch_subtitles_via_ytdlp, target.canonical_url, Path(td), **options))
                 if result.status == "auth_required":
-                    raise VerificationRequiredError(result.error_code)
+                    detail = f"{result.error_code}: {result.raw_excerpt}" if result.raw_excerpt else result.error_code
+                    raise VerificationRequiredError(detail)
                 if result.status not in ("ok", "no_tracks"):
-                    raise RuntimeError(result.error_code)
+                    detail = f"{result.error_code}: {result.raw_excerpt}" if result.raw_excerpt else result.error_code
+                    cls_err = classify_error(result.raw_excerpt or result.error_code, "youtube", error_code=result.error_code)
+                    raise StructuredPlatformError(
+                        detail,
+                        error_code=cls_err.error_code,
+                        error_class=cls_err.error_class.value,
+                        raw_excerpt=result.raw_excerpt,
+                    )
                 work.subtitles = result.segments
         return work
 
@@ -451,10 +503,18 @@ class YouTubeAdapter(PlatformAdapter):
         ]
         proc = self._execute(cmd, 420, cancel_event, 45, dest_dir)
         if proc.returncode != 0:
+            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            cls_err = classify_error(merged, "youtube")
+            excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="下载视频失败")
-            if is_ytdlp_verification_error(proc.stdout, proc.stderr):
+            if cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
                 raise VerificationRequiredError(msg, cursor={"canonical_url": canonical_url})
-            raise RuntimeError(msg)
+            raise StructuredPlatformError(
+                msg,
+                error_code=cls_err.error_code,
+                error_class=cls_err.error_class.value,
+                raw_excerpt=excerpt,
+            )
         matches = sorted(dest_dir.glob(f"{item_id}.*"))
         media_files = [m for m in matches if m.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
         if not media_files:

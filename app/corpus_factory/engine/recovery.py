@@ -435,6 +435,9 @@ def run_startup_recovery(db, paths, *, corpus_library_dir=None, media_archive_di
             if _protected(path):
                 continue
             if path.name.startswith(("harvest_", "single_", "kf_", "cf_yt_sub_")) or (
-                    path.is_file() and path.suffix.lower() in {".part", ".ytdl", ".wav", ".tmp"}):
+                    path.is_file() and (
+                        path.suffix.lower() in {".part", ".ytdl", ".wav", ".tmp"}
+                        or (path.name.startswith("diagnostics_redacted_") and path.suffix.lower() == ".zip")
+                    )):
                 if not path.is_dir() or not any(_protected(p) for p in path.rglob("*")):
                     _remove(path)

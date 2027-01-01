@@ -2,6 +2,18 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.1.3] - 2027-01-01
+
+### YouTube 流解密修复（内置 Deno 与 `yt-dlp-ejs`）+ 脱敏运行日志 + 原生诊断包另存为 + CUDA 动态库自动降级保护
+- **内置 `yt-dlp-ejs==0.9.0` 与官方 `Deno v2.9.10`（`app/bin/deno.exe` + `app/licenses/DENO_LICENSE.txt`）**：在含中文与空格的 Windows 净室路径下对比实测 `QuickJS-ng v0.19.0`（纯求解 `6.332s`，超 3s 阈值）与 `Deno v2.9.10`（纯求解 `0.747s`，零警告零截断、结果逐字符一致），最终锁定 `Deno v2.9.10`（MIT 许可）并随包交付完整许可文本。`paths.py` 新增 `resolve_js_runtime()` 与单键 canonical `PATH` 注入 `build_subprocess_env_with_bin()`；`YouTubeAdapter.build_ytdlp_base_args()` 始终显式传入 `--no-js-runtimes`（防内置运行时缺失时静默启用宿主机运行时），命中内置运行时时追加 `--js-runtimes deno:<path>`；`fetch_subtitles_via_ytdlp()` 新增 `--ignore-no-formats-error` 实现有字幕视频直通防误杀。
+- **修复三处吞错链、持久化脱敏运行日志与精细错误分类**：
+  - 新增 `configure_runtime_file_logging()`（UTF-8 `RotatingFileHandler`，`5 MB x 3` -> `user_data/logs/app_runtime.log`）与不破坏 `%s` 格式模板和共享 `LogRecord` 的 `ScrubbingFormatter`（覆盖 traceback、JSON 引号键、完整 `Cookie`/`Set-Cookie` Header、`__Secure-[13]PSIDTS/CC`、`socks4/4a/5/5h` 代理密码、HTTP/WS CDP 地址与含空格 OS 用户名）；
+  - 新增 `StructuredPlatformError`（携带 `error_code` / `error_class` / `raw_excerpt`），避免中文排障提示包装后二次错判；`job_engine.py` 在 `subtitle_fetch` / `media_download` / `asr_transcribe` / `visual_extract` 阶段同步回写 `capture_job_items.last_stage` 并在异常捕获时调用脱敏 `logger.exception`；
+  - `error_classifier.py` 新增 `ErrorClass.ITEM_RETRYABLE`、`YT_FORMAT_UNAVAILABLE`、`CUDA_RUNTIME_MISSING` 与分级 `YT_JS_CHALLENGE_FAILED`（仅在运行时/`yt-dlp-ejs` 整体缺失或全部 JSC Provider 不可用时判 `SYSTEM_FATAL`，单条视频 `n challenge` 警告或 `Requested format is not available` 仅标记单条失败并清零瞬态熔断连续计数，绝不误停同批次后续 `pending` 视频）；前端战报明细与最近采集记录均优先展示中英本地化说明与简短脱敏摘要，告别裸显 `UNCLASSIFIED_ERROR`。
+- **脱敏诊断包接入桌面原生另存为 + 内存直返零临时文件残留 + 诊断内容增强**：`DesktopBridge.save_export_file("diagnostics")` 弹出 Windows 原生 `SaveFileDialog`（取消返回 `saved=False, cancelled=True` 且前端静默不误弹 Toast，不依赖语料库目录在线），HTTP `/api/diagnostics/export` 改为纯内存 `Response` 直返（零 `tmp` 临时 zip 泄漏，且允许恢复态带鉴权导出），启动恢复同步清理历史遗留 `diagnostics_redacted_*.zip`；诊断包新增脱敏 `app_runtime.log` 与只读 `recent_failures.json`（最近 20 条失败任务/条目，含 `last_stage`、`error_class`、`error_code`），并在 Python 对象层脱敏且自检所有 JSON/YAML 成员可解析。
+- **顶栏显卡短型号直观展示与 `auto` 模式缺 CUDA 12 动态库自动回退 CPU**：`hardware.py` 新增 `format_gpu_short_name()`（如 `RTX 4060 Ti`）、`CUDA_PATH`/`cublas64_12.dll` 可信目录探测、`cuda_compute_type` 一致性校验与 `record_cuda_runtime_fallback()`（300s 短期状态记忆）；`whisper_engine.py` 复用统一的 `is_cuda_runtime_dll_error`（覆盖 `cublas(Lt)64_12`、`cudnn_ops/cnn/adv/graph/heuristic64_[89]`、`cudart64_12`、`nvrtc64_12`），`auto` 模式缺失运行库或运行时异常平滑降级至 `cpu (int8)` 完成转写，强制 `cuda` 模式按 Fail-Loud 返回 `CUDA_RUNTIME_MISSING`；顶栏 `#chipGpu` 限宽防折行防溢出，`tokens.css` 严格 `0 diff`。
+- **锁定依赖与发布门禁升级**：`scripts/portable_build_lock.json` 由 56 包有序扩至 57 包（唯一新增 `yt-dlp-ejs==0.9.0`）并新增 `Deno v2.9.10` 二进制与 `DENO_LICENSE.txt` 双重 SHA-256 及版本锁定；`verify_portable_cleanroom.ps1` 新增强制 EJS / Deno / `[jsc] available` 净室探测（异步读取防阻塞）；`build_installer.ps1` 与 `THIRD_PARTY_NOTICES.md` 同步更新并补充对应 FFmpeg 提交源码链接。经 Codex 独立只读审计（检出 0 P0 / 4 P1 / 11 P2 / 4 P3，已当轮全部修净并补齐确定性回归测试），宿主机全量 `pytest` `463 passed`（0 `.pyc`），Gate 4 双模式与 Gate 5 沙盒 6 步（含 `v1.1.2 -> v1.1.3` 跨版升级）均 `ALL_PASS`。
+
 ## [1.1.2] - 2027-01-01
 
 ### YouTube 双通道登录引导闭环（通行密钥绕过 + 插件直达 + 导入防呆与自动续跑）

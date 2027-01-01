@@ -926,6 +926,40 @@ class StateDB:
             "media_retained_count": retained,
         }
 
+    def summary_readonly(self) -> dict[str, Any]:
+        with self.readonly_connection() as con:
+            return self.summary_in_tx(con)
+
+    def recent_failed_diagnostics(self, limit: int = 20) -> dict[str, Any]:
+        """Return redacted-ready summary of recent failed capture jobs and items (read-only)."""
+        safe_limit = max(1, min(100, int(limit or 20)))
+        with self.readonly_connection() as con:
+            job_rows = con.execute(
+                """SELECT job_id, job_kind, platform, domain, status, error_class,
+                          error_code, error_summary, failed_retryable_count, failed_fatal_count,
+                          updated_at
+                   FROM capture_jobs
+                   WHERE status IN ('failed_fatal', 'completed_with_issues', 'paused_auth', 'paused_circuit_breaker', 'interrupted')
+                      OR error_code != ''
+                   ORDER BY updated_at DESC
+                   LIMIT ?""",
+                (safe_limit,),
+            ).fetchall()
+            item_rows = con.execute(
+                """SELECT job_id, item_id, platform, domain, status, last_stage,
+                          error_class, error_code, error_message, attempt_count, updated_at
+                   FROM capture_job_items
+                   WHERE status IN ('failed_retryable', 'failed_fatal', 'paused_auth', 'skipped_permanent', 'interrupted')
+                      OR error_code != ''
+                   ORDER BY updated_at DESC
+                   LIMIT ?""",
+                (safe_limit,),
+            ).fetchall()
+        return {
+            "failed_jobs": [dict(r) for r in job_rows],
+            "failed_items": [dict(r) for r in item_rows],
+        }
+
     def count_by_domain(self, domain: str) -> int:
         with closing(self._connect()) as con:
             return self.count_by_domain_in_tx(con, domain)

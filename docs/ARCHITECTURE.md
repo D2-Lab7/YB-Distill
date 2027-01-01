@@ -1,4 +1,4 @@
-# YB-Distill 系统架构与扩展契约（v1.1.2 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.1.3 · D² Lab）
 
 本文档定义 YB-Distill 的独立桌面程序壳（`pywebview==6.1` + WebView2）、三层物理隔离拓扑、异步两层批量采集与原子数据层、四大核心扩展接口契约以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 
@@ -13,6 +13,7 @@
 5. **四大远期扩展卡槽（`v1.2.0 / v1.3.0`）**：`AdapterRegistry` 插件注册表、两段式预选勾选状态与计数（`pending_selection` / `skipped_unselected`）、`DesktopBridge.pick_local_media_files` 本地文件白名单令牌，以及构建/净室 `SQLite FTS5` 编译可用性必检。
 6. **YouTube 原生隔离浏览器登录与链接防呆（`v1.1.1`）**：新增 `YouTubeBrowserAuthManager`（`app/corpus_factory/adapters/youtube/browser_auth.py`），以纯标准库直连回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、强制绕过系统代理），使用隔离目录 `user_data/.local_profile/youtube_browser` 并按 `MozillaCookieJar`/`YoutubeDLCookieJar` 双兼容规范原子落盘，同步后立即发送 `Browser.close` 自动收起登录窗；双平台解析器支持中文编码 `@频道名` 安全解码与 `TARGET_KIND_MISMATCH` 结构化防呆切页。
 7. **YouTube 双通道登录引导闭环与五级 `cookies.txt` 校验（`v1.1.2`）**：在 `browser_auth.py` 中收敛共享校验/导入函数 `validate_youtube_cookies_bytes()` 与 `import_verified_youtube_cookies_bytes()`（HTTP 与 `DesktopBridge.pick_youtube_cookies_file` 共用），按 `COOKIES_EMPTY_FILE` -> `COOKIES_TOO_LARGE` -> `COOKIES_JSON_FORMAT` -> `COOKIES_INVALID_NETSCAPE` -> `COOKIES_NO_YOUTUBE_DOMAIN` -> `COOKIES_MISSING_LOGIN_SESSION` 分级 Fail-Loud 拦截且严禁覆盖既有有效文件，校验通过后走 `save_verified_cookies()` 原子刷新 `cookie_health="valid"` 与 `platform_verification_state="clear"`；前端取消 `<details>` 折叠隐藏，改为方式一（弹窗登录 + Passkey/`g.co/sc` 动态防卡死分流条）与方式二（日常浏览器插件直达/复制 + 导入即续跑冻结 `job_id`/`execution_gen`）并列可见闭环。
+8. **YouTube EJS 求解运行时、持久化脱敏日志、原生诊断包与 CUDA 自动降级（`v1.1.3`）**：随包内置 `yt-dlp-ejs==0.9.0` 与官方 `Deno v2.9.10`（`./app/bin/deno.exe` + `./app/licenses/DENO_LICENSE.txt`），`paths.py` 提供 `resolve_js_runtime()` 与单键 canonical `PATH` 注入，`YouTubeAdapter` 始终显式传 `--no-js-runtimes` 并按需挂载 `--js-runtimes`，字幕直通附带 `--ignore-no-formats-error`；`security.py` 通过 `ScrubbingFormatter` + `RotatingFileHandler` 输出 `user_data/logs/app_runtime.log`，并以内存直返方式支持 `/api/diagnostics/export`（含脱敏 `recent_failures.json` 与 `app_runtime.log`）及 `DesktopBridge.save_export_file("diagnostics")` 原生另存为；`StructuredPlatformError` 与 `ErrorClass.ITEM_RETRYABLE` 确保单条格式不可用或单条 JS 挑战警告不误停整批任务，`hardware.py` / `whisper_engine.py` 实现顶栏短型号展示及 `cublas`/`cudnn` 缺失时 `auto` 平滑降级 CPU、`cuda` 强选 Fail-Loud 报 `CUDA_RUNTIME_MISSING`。
 
 ---
 
@@ -21,7 +22,7 @@
 ```mermaid
 flowchart TB
     subgraph L1["层 1：程序层 ./app/ （升级可直接覆盖）"]
-        BIN["./app/bin/\nffmpeg / ffprobe / yt-dlp\n优先寻址槽"]
+        BIN["./app/bin/\nffmpeg / ffprobe / yt-dlp / deno\n优先寻址槽"]
         CORE["核心底座\npaths / config / security / proc_guard / hardware / task_scheduler"]
         WEB["本地控制台\nFastAPI 127.0.0.1 + ./app/static/ 离线前端与盒中猫令牌"]
         ADAPTERS["多平台插件槽\ndouyin | youtube | xiaohongshu(槽) | tiktok(槽)"]

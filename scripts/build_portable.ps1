@@ -12,8 +12,10 @@
 param(
     [string]$Version = "",
     [string]$FfmpegDir = "",
+    [string]$JsRuntimeDir = "",
     [int]$MaxZipMB = 500,
-    [switch]$AllowCustomFfmpeg
+    [switch]$AllowCustomFfmpeg,
+    [switch]$AllowCustomJsRuntime
 )
 
 Set-StrictMode -Version Latest
@@ -35,7 +37,7 @@ if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -ne $AuthVersion) 
     throw "拒绝通过参数覆盖与 __version__ 不一致的版本号：param=$Version auth=$AuthVersion"
 }
 $Version = $AuthVersion
-$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.2.0" }
+$AsmVersion = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { "1.1.3.0" }
 
 $LockPath = Join-Path $PSScriptRoot "portable_build_lock.json"
 if (-not (Test-Path -LiteralPath $LockPath -PathType Leaf)) {
@@ -126,6 +128,59 @@ function Assert-MediaBinaryLock([string]$ExePath, [string]$Label, [string]$Expec
 }
 $PreFfmpeg = Assert-MediaBinaryLock -ExePath $FfmpegExe -Label "ffmpeg.exe" -ExpectedSha ([string]$BuildLock.ffmpeg_sha256)
 $PreFfprobe = Assert-MediaBinaryLock -ExePath $FfprobeExe -Label "ffprobe.exe" -ExpectedSha ([string]$BuildLock.ffprobe_sha256)
+
+# 定位并校验内置 JS Runtime（与 ffmpeg.exe / ffprobe.exe 同级锁定管理）
+$JsRuntimeName = [string]$BuildLock.js_runtime_name
+$JsRuntimeBinName = [string]$BuildLock.js_runtime_binary
+$JsRuntimeVerArg = [string]$BuildLock.js_runtime_version_arg
+$JsRuntimeExpectedSha = ([string]$BuildLock.js_runtime_sha256).ToLowerInvariant()
+if ([string]::IsNullOrWhiteSpace($JsRuntimeBinName) -or [string]::IsNullOrWhiteSpace($JsRuntimeName)) {
+    throw "portable_build_lock.json 缺少 js_runtime_name / js_runtime_binary 配置。"
+}
+$JsRuntimeExe = ""
+if (-not [string]::IsNullOrWhiteSpace($JsRuntimeDir)) {
+    $candJs = Join-Path $JsRuntimeDir $JsRuntimeBinName
+    if (Test-Path -LiteralPath $candJs -PathType Leaf) { $JsRuntimeExe = $candJs }
+} else {
+    foreach ($dirCand in @((Join-Path $RepoRoot ".tools\bin"), (Join-Path $RepoRoot "app\bin"))) {
+        $candJs = Join-Path $dirCand $JsRuntimeBinName
+        if (Test-Path -LiteralPath $candJs -PathType Leaf) {
+            $JsRuntimeExe = $candJs
+            break
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($JsRuntimeExe)) {
+    throw "未找到内置 JS Runtime（$JsRuntimeBinName），请放入 .tools/bin/ 或传入 -JsRuntimeDir 参数。"
+}
+$PreJsSha = (Get-FileHash -LiteralPath $JsRuntimeExe -Algorithm SHA256).Hash.ToLowerInvariant()
+if (-not $AllowCustomJsRuntime -and -not [string]::IsNullOrWhiteSpace($JsRuntimeExpectedSha) -and $PreJsSha -ne $JsRuntimeExpectedSha) {
+    throw "构建前来源拦截：$JsRuntimeBinName SHA-256 与 portable_build_lock.json 不一致（expected=$JsRuntimeExpectedSha, actual=$PreJsSha）。"
+}
+$PreJsVerRaw = ((& $JsRuntimeExe $JsRuntimeVerArg 2>&1 | Out-String) -split "\r?\n" | Select-Object -First 1).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($PreJsVerRaw)) {
+    throw "构建前校验失败：$JsRuntimeBinName 执行 $JsRuntimeVerArg 异常（ExitCode=$LASTEXITCODE）。"
+}
+$mJsVer = [regex]::Match($PreJsVerRaw, '(\d+\.\d+\.\d+)')
+if (-not $mJsVer.Success) {
+    throw "构建前校验失败：无法从 $JsRuntimeBinName 输出解析语义版本号（$PreJsVerRaw）。"
+}
+$PreJsVer = $mJsVer.Groups[1].Value
+$JsRuntimeExpectedVer = [string]$BuildLock.js_runtime_version
+if (-not $AllowCustomJsRuntime -and -not [string]::IsNullOrWhiteSpace($JsRuntimeExpectedVer) -and $PreJsVer -ne $JsRuntimeExpectedVer) {
+    throw "构建前版本拦截：$JsRuntimeBinName 版本与 portable_build_lock.json 不一致（expected=$JsRuntimeExpectedVer actual=$PreJsVer）。"
+}
+$JsLicenseSrc = Join-Path (Split-Path -Path $JsRuntimeExe -Parent) "DENO_LICENSE.txt"
+$JsLicenseExpectedSha = ([string]$BuildLock.js_runtime_license_sha256).ToLowerInvariant()
+if ($JsRuntimeName -eq "deno") {
+    if (-not (Test-Path -LiteralPath $JsLicenseSrc -PathType Leaf)) {
+        throw "缺少 Deno MIT 许可文件：$JsLicenseSrc"
+    }
+    $PreJsLicSha = (Get-FileHash -LiteralPath $JsLicenseSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    if (-not $AllowCustomJsRuntime -and -not [string]::IsNullOrWhiteSpace($JsLicenseExpectedSha) -and $PreJsLicSha -ne $JsLicenseExpectedSha) {
+        throw "DENO_LICENSE.txt SHA-256 与 portable_build_lock.json 不一致（expected=$JsLicenseExpectedSha actual=$PreJsLicSha）。"
+    }
+}
 
 Write-Host "[1/6] 创建本轮独占 GUID 构建暂存目录（绝不触碰既有 dist 目录或历史产物）..."
 if (-not (Test-Path -LiteralPath $DistDir)) {
@@ -282,11 +337,17 @@ if ($ProxyToolsCheck -ne "OK") {
     throw "依赖缺失：site-packages 中未找到 proxy_tools 模块（sdist 离线包预检失败）。"
 }
 
-Write-Host "[4/6] 打包 ffmpeg/ffprobe 与相对路径 yt-dlp.exe 转发器..."
+Write-Host "[4/6] 打包 ffmpeg/ffprobe/$JsRuntimeBinName 与相对路径 yt-dlp.exe 转发器..."
 Copy-Item -LiteralPath $FfmpegExe -Destination (Join-Path $BinOut "ffmpeg.exe") -Force
 Copy-Item -LiteralPath $FfprobeExe -Destination (Join-Path $BinOut "ffprobe.exe") -Force
+Copy-Item -LiteralPath $JsRuntimeExe -Destination (Join-Path $BinOut $JsRuntimeBinName) -Force
+if ($JsRuntimeName -eq "deno" -and (Test-Path -LiteralPath $JsLicenseSrc -PathType Leaf)) {
+    $LicOutDir = Join-Path $AppOut "licenses"
+    New-Item -ItemType Directory -Path $LicOutDir -Force | Out-Null
+    Copy-Item -LiteralPath $JsLicenseSrc -Destination (Join-Path $LicOutDir "DENO_LICENSE.txt") -Force
+}
 
-$TempBuildDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cf_build_" + [Guid]::NewGuid().ToString("N").Substring(0, 8))
+$TempBuildDir = Join-Path $BuildWorkDir "_cs_compile"
 New-Item -ItemType Directory -Path $TempBuildDir -Force | Out-Null
 try {
     $YtShimCs = Join-Path $TempBuildDir "yt_dlp_shim.cs"
@@ -438,6 +499,9 @@ internal static class YtDlpShim
         psi.EnvironmentVariables["PYTHONUTF8"] = "1";
         psi.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
         psi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1";
+        string cleanBin = binDir.TrimEnd('\\', '/');
+        string existingPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+        psi.EnvironmentVariables["PATH"] = string.IsNullOrEmpty(existingPath) ? cleanBin : (cleanBin + ";" + existingPath);
         using (var proc = Process.Start(psi))
         {
             if (proc == null)
@@ -1164,6 +1228,30 @@ if ($depMismatches.Count -gt 0) {
 
 $BinFfmpeg = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffmpeg.exe") -Label "app/bin/ffmpeg.exe" -ExpectedSha ([string]$BuildLock.ffmpeg_sha256)
 $BinFfprobe = Assert-MediaBinaryLock -ExePath (Join-Path $BinOut "ffprobe.exe") -Label "app/bin/ffprobe.exe" -ExpectedSha ([string]$BuildLock.ffprobe_sha256)
+$BinJsPath = Join-Path $BinOut $JsRuntimeBinName
+if (-not (Test-Path -LiteralPath $BinJsPath -PathType Leaf)) {
+    throw "构建门禁失败：缺少内置 JS Runtime $BinJsPath"
+}
+$BinJsSha = (Get-FileHash -LiteralPath $BinJsPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if (-not $AllowCustomJsRuntime -and -not [string]::IsNullOrWhiteSpace($JsRuntimeExpectedSha) -and $BinJsSha -ne $JsRuntimeExpectedSha) {
+    throw "构建门禁失败：app/bin/$JsRuntimeBinName SHA-256 与 portable_build_lock.json 不一致（expected=$JsRuntimeExpectedSha actual=$BinJsSha）。"
+}
+$BinJsVerRaw = ((& $BinJsPath $JsRuntimeVerArg 2>&1 | Out-String) -split "\r?\n" | Select-Object -First 1).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($BinJsVerRaw)) {
+    throw "构建门禁失败：app/bin/$JsRuntimeBinName 执行 $JsRuntimeVerArg 异常。"
+}
+$mBinJsVer = [regex]::Match($BinJsVerRaw, '(\d+\.\d+\.\d+)')
+if (-not $mBinJsVer.Success) {
+    throw "构建门禁失败：无法从 app/bin/$JsRuntimeBinName 输出解析语义版本号（$BinJsVerRaw）。"
+}
+$BinJsVer = $mBinJsVer.Groups[1].Value
+if (-not $AllowCustomJsRuntime -and -not [string]::IsNullOrWhiteSpace($JsRuntimeExpectedVer) -and $BinJsVer -ne $JsRuntimeExpectedVer) {
+    throw "构建门禁失败：app/bin/$JsRuntimeBinName 版本不匹配（expected=$JsRuntimeExpectedVer actual=$BinJsVer）。"
+}
+$EjsCheck = (& $BuiltPyExe -B -c "import yt_dlp_ejs; v = getattr(yt_dlp_ejs, 'version', ''); assert v, 'missing version'; print(v)" 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $EjsCheck -ne [string]$BuildLock.yt_dlp_ejs_version) {
+    throw "构建门禁失败：包内 yt_dlp_ejs 版本异常（expected=$($BuildLock.yt_dlp_ejs_version) actual=$EjsCheck）。"
+}
 $YtDlpVerStr = (& (Join-Path $BinOut "yt-dlp.exe") --version 2>&1 | Select-Object -First 1)
 
 # P0-02: Shared authoritative SQLite FTS5 availability probe (zero double-quote/asterisk PS escaping issues)
@@ -1207,6 +1295,11 @@ $ManifestObj = [ordered]@{
     ffprobe_sha256 = [string]$BinFfprobe.Sha256
     ffprobe_configuration = [string]$BinFfprobe.ConfigLine
     yt_dlp_version = [string]$YtDlpVerStr
+    yt_dlp_ejs_version = [string]$EjsCheck
+    js_runtime_name = $JsRuntimeName
+    js_runtime_binary = $JsRuntimeBinName
+    js_runtime_version = [string]$BinJsVer
+    js_runtime_sha256 = [string]$BinJsSha
     built_at_utc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     torch_bundled = $false
     chromium_bundled = $false

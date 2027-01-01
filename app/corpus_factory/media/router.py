@@ -248,6 +248,8 @@ def process_work_four_tracks(
             if img_stage.exists():
                 shutil.rmtree(img_stage, ignore_errors=True)
 
+        if progress_cb is not None:
+            progress_cb("visual_extract", {"message": "正在识别图文内容..."})
         ocr_pages = run_ocr_on_images(saved_imgs, ocr_fn=ocr_fn, cancel_event=cancel_event, progress_cb=progress_cb)
         total_ocr_chars = sum(p.char_count for p in ocr_pages)
         md_body = format_image_carousel_markdown(ocr_pages, md_dir=raw_dir)
@@ -362,6 +364,8 @@ def process_work_four_tracks(
         vad_ratio = 1.0
     elif has_audio:
         wav_path = tmp_dir / f"{work.item_id}.wav"
+        if progress_cb is not None:
+            progress_cb("asr_transcribe", {"message": "正在提取音频与语音转写..."})
         try:
             extract_wav_16k_mono(video_path, wav_path, app_dir=app_dir, proc_manager=pm, cancel_event=cancel_event)
             asr = transcribe_wav_with_vad(

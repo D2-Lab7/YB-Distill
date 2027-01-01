@@ -30,7 +30,7 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $InitContent = Get-Content -LiteralPath (Join-Path $RepoRoot "app\corpus_factory\__init__.py") -Raw -Encoding UTF8
 $mVer = [regex]::Match($InitContent, '__version__\s*=\s*"([^"]+)"')
-$AuthVersion = if ($mVer.Success) { $mVer.Groups[1].Value } else { "1.1.2" }
+$AuthVersion = if ($mVer.Success) { $mVer.Groups[1].Value } else { "1.1.3" }
 if ([string]::IsNullOrWhiteSpace($ZipPath)) {
     $ZipPath = Join-Path $RepoRoot "dist\YB-Distill-v$AuthVersion-win64-portable.zip"
 }
@@ -277,6 +277,37 @@ try {
     if ($actualFfprobeSha -ne ([string]$buildLock.ffprobe_sha256).ToLowerInvariant() -or $manifest.ffprobe_sha256 -ne $actualFfprobeSha) {
         throw "ffprobe.exe SHA-256 与锁定清单/BUILD_MANIFEST 不一致！"
     }
+    $jsRuntimeName = [string]$buildLock.js_runtime_name
+    $jsRuntimeBin = [string]$buildLock.js_runtime_binary
+    $jsRuntimeVerArg = [string]$buildLock.js_runtime_version_arg
+    $jsBinFull = Join-Path $AppRoot "app\bin\$jsRuntimeBin"
+    if (-not (Test-Path -LiteralPath $jsBinFull -PathType Leaf)) {
+        throw "净室缺少内置 JS Runtime：$jsBinFull"
+    }
+    $actualJsSha = (Get-FileHash -LiteralPath $jsBinFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualJsSha -ne ([string]$buildLock.js_runtime_sha256).ToLowerInvariant() -or [string]$manifest.js_runtime_sha256 -ne $actualJsSha) {
+        throw "$jsRuntimeBin SHA-256 与锁定清单/BUILD_MANIFEST 不一致！"
+    }
+    $actualLockSha = (Get-FileHash -LiteralPath $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([string]$manifest.lockfile_sha256 -ne $actualLockSha) {
+        throw "BUILD_MANIFEST lockfile_sha256 与 portable_build_lock.json 不一致！"
+    }
+    if ([string]$manifest.js_runtime_version -ne [string]$buildLock.js_runtime_version) {
+        throw "BUILD_MANIFEST js_runtime_version 与锁定清单不一致！"
+    }
+    if ([string]$manifest.yt_dlp_ejs_version -ne [string]$buildLock.yt_dlp_ejs_version) {
+        throw "BUILD_MANIFEST yt_dlp_ejs_version 与锁定清单不一致！"
+    }
+    if ($jsRuntimeName -eq "deno") {
+        $denoLicFull = Join-Path $AppRoot "app\licenses\DENO_LICENSE.txt"
+        if (-not (Test-Path -LiteralPath $denoLicFull -PathType Leaf)) {
+            throw "净室缺少随包 Deno MIT 许可文件：$denoLicFull"
+        }
+        $actualLicSha = (Get-FileHash -LiteralPath $denoLicFull -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualLicSha -ne ([string]$buildLock.js_runtime_license_sha256).ToLowerInvariant()) {
+            throw "净室 DENO_LICENSE.txt SHA-256 校验失败！"
+        }
+    }
     foreach ($binCheck in @(
         @{ Path = (Join-Path $AppRoot "app\bin\ffmpeg.exe"); Label = "ffmpeg.exe" },
         @{ Path = (Join-Path $AppRoot "app\bin\ffprobe.exe"); Label = "ffprobe.exe" }
@@ -313,7 +344,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "净室包内 Python SQLite FTS5 不可用：$fts5Out"
     }
-    Write-Host "  PASS: BUILD_MANIFEST、3 桥接 DLL、FFmpeg/FFprobe、$($lMap.Count) 个锁定包、SQLite FTS5 全部核验通过"
+    Write-Host "  PASS: BUILD_MANIFEST、3 桥接 DLL、FFmpeg/FFprobe、$jsRuntimeBin、$($lMap.Count) 个锁定包、SQLite FTS5 全部核验通过"
 
     Write-Host "[Gate 4] 2. 验证模拟压缩包临时目录拦截..."
     $FakeZipTemp = Join-Path $OwnedRunDir "Temp\7zO9999\YB-Distill"
@@ -368,12 +399,13 @@ try {
         Write-Host "  PASS: 桌面模式独立窗口就绪 + 端口令牌防护生效（401）（pid=$pid1, url=$baseUrl）"
     }
 
-    Write-Host "[Gate 4] 4. 验证空 PATH 下内置 ffmpeg / ffprobe / yt-dlp 可直接执行..."
+    Write-Host "[Gate 4] 4. 验证空 PATH 下内置 ffmpeg / ffprobe / yt-dlp / $jsRuntimeBin 与 yt-dlp-ejs [jsc] 可用..."
     $binDir = Join-Path $AppRoot "app\bin"
     foreach ($toolCheck in @(
         @{ Exe = "ffmpeg.exe"; Args = "-version" },
         @{ Exe = "ffprobe.exe"; Args = "-version" },
-        @{ Exe = "yt-dlp.exe"; Args = "--version" }
+        @{ Exe = "yt-dlp.exe"; Args = "--version" },
+        @{ Exe = $jsRuntimeBin; Args = $jsRuntimeVerArg }
     )) {
         $psiT = New-Object System.Diagnostics.ProcessStartInfo
         $psiT.FileName = Join-Path $binDir $toolCheck.Exe
@@ -387,7 +419,72 @@ try {
         $pt.WaitForExit(15000) | Out-Null
         if ($pt.ExitCode -ne 0) { throw "内置 $($toolCheck.Exe) 执行失败（ExitCode=$($pt.ExitCode)）" }
     }
-    Write-Host "  PASS: 内置 ffmpeg / ffprobe / yt-dlp 均正常"
+    $ejsVerOut = (& $pyCheckExe -B -c "import yt_dlp_ejs; v = getattr(yt_dlp_ejs, 'version', ''); assert v, 'missing version'; print(v)" 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $ejsVerOut -ne [string]$buildLock.yt_dlp_ejs_version) {
+        throw "净室包内 python.exe yt_dlp_ejs 版本不匹配（expected=$($buildLock.yt_dlp_ejs_version) actual=$ejsVerOut）"
+    }
+    $oldPathForJsc = $env:PATH
+    $env:PATH = $MinimalPath
+    try {
+        $jscProbeScript = @'
+import json, pathlib, sys
+from yt_dlp import YoutubeDL
+rt_name, rt_path = sys.argv[1], sys.argv[2]
+opts = {'quiet': True, 'no_color': True, 'js_runtimes': {rt_name: {'path': rt_path}}}
+with YoutubeDL(opts) as ydl:
+    info = ydl._js_runtimes.get(rt_name)
+    avail = bool(info and info.info and info.info.supported)
+    ie = ydl.get_info_extractor('Youtube')
+    providers = {}
+    if rt_name == 'deno':
+        from yt_dlp.extractor.youtube.jsc._builtin.deno import DenoJCP as Cls
+    else:
+        from yt_dlp.extractor.youtube.jsc._builtin.quickjs import QuickJSJCP as Cls
+    class _L:
+        def trace(self, m): pass
+        def debug(self, m): pass
+        def info(self, m): pass
+        def warning(self, m): pass
+        def error(self, m): pass
+    jcp = Cls(ie, _L(), {})
+    providers[rt_name] = bool(jcp.is_available())
+    print(json.dumps({'runtime_supported': avail, 'runtime_version': info.info.version if (info and info.info) else '', 'jsc_available': providers[rt_name]}))
+'@
+        $jscJson = ($jscProbeScript | & $pyCheckExe -B - $jsRuntimeName $jsBinFull 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "净室 [jsc] 可用性探测异常：$jscJson" }
+        $jscObj = $jscJson | ConvertFrom-Json
+        if (-not [bool]$jscObj.runtime_supported -or -not [bool]$jscObj.jsc_available) {
+            throw "净室 [jsc] 探测未通过：$jscJson"
+        }
+        $psiYt = New-Object System.Diagnostics.ProcessStartInfo
+        $psiYt.FileName = Join-Path $binDir "yt-dlp.exe"
+        $psiYt.Arguments = "--no-color --verbose --no-js-runtimes --js-runtimes `"${jsRuntimeName}:${jsBinFull}`""
+        $psiYt.UseShellExecute = $false
+        $psiYt.CreateNoWindow = $true
+        $psiYt.RedirectStandardOutput = $true
+        $psiYt.RedirectStandardError = $true
+        $psiYt.EnvironmentVariables["PATH"] = $MinimalPath
+        $pYt = [System.Diagnostics.Process]::Start($psiYt)
+        $outTask = $pYt.StandardOutput.ReadToEndAsync()
+        $errTask = $pYt.StandardError.ReadToEndAsync()
+        $exited = $pYt.WaitForExit(15000)
+        if (-not $exited) {
+            try { $pYt.Kill() } catch { }
+            throw "净室 yt-dlp.exe --verbose 探测超时（>15s）！"
+        }
+        $ytOut = $outTask.GetAwaiter().GetResult()
+        $ytErr = $errTask.GetAwaiter().GetResult()
+        if ($pYt.ExitCode -ne 2 -and $pYt.ExitCode -ne 0) {
+            throw "净室 yt-dlp.exe --verbose 返回非预期退出码（rc=$($pYt.ExitCode)）：$ytErr"
+        }
+        if ($ytErr -notmatch ('\[debug\] Optional libraries:.*yt_dlp_ejs-' + [regex]::Escape($ejsVerOut)) -or
+            $ytErr -notmatch ('\[debug\] JS runtimes:.*' + [regex]::Escape($jsRuntimeName))) {
+            throw "净室 yt-dlp.exe --verbose 未同时识别 yt_dlp_ejs 与内置 JS Runtime（rc=$($pYt.ExitCode)）：$ytErr"
+        }
+    } finally {
+        $env:PATH = $oldPathForJsc
+    }
+    Write-Host "  PASS: 内置 ffmpeg / ffprobe / yt-dlp / $jsRuntimeBin ($($jscObj.runtime_version)) + yt-dlp-ejs ($ejsVerOut) [jsc] available"
 
     Write-Host "[Gate 4] 5. 验证二次双击单实例防多开唤醒..."
     if ($HeadlessMode) {
@@ -616,6 +713,13 @@ print(json.dumps({
         used_legacy_zip = $usedLegacyZip
         package_count = $lMap.Count
         fts5_enabled = $true
+        yt_dlp_ejs_verified = $true
+        yt_dlp_ejs_version = $ejsVerOut
+        js_runtime_name = $jsRuntimeName
+        js_runtime_binary = $jsRuntimeBin
+        js_runtime_version = [string]$jscObj.runtime_version
+        js_runtime_verified = $true
+        jsc_provider_available = $true
         c26_user_version_after = [int]$c26Obj.user_version
         c26_integrity_check = [string]$c26Obj.integrity_check
         c26_works_cols_after = [int]$c26Obj.works_cols

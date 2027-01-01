@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -294,11 +295,11 @@ class DesktopBridge:
         if not ok:
             return {"ok": False, "code": code}
         clean_kind = str(kind or "").strip()
-        if clean_kind not in ("docx", "agent_pack"):
+        if clean_kind not in ("docx", "agent_pack", "diagnostics"):
             return {"ok": False, "code": "INVALID_EXPORT_KIND", "error": "不支持的导出类型。"}
         p = dict(params or {})
         cfg = self._app.state.config_store
-        lib_dir = cfg.get_corpus_library_dir()
+        lib_dir = cfg.get_corpus_library_dir() if clean_kind in ("docx", "agent_pack") else None
 
         if clean_kind == "docx":
             rel_doc = str(p.get("doc") or "").strip()
@@ -307,6 +308,10 @@ class DesktopBridge:
                 "export.docx",
             )
             filter_str = "Word Document (*.docx)|*.docx"
+        elif clean_kind == "diagnostics":
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            default_name = f"yb_distill_diagnostics_{stamp}.zip"
+            filter_str = "ZIP (*.zip)|*.zip"
         else:
             domain = str(p.get("domain") or "").strip()
             scope = str(p.get("scope") or "topic").strip()
@@ -334,7 +339,7 @@ class DesktopBridge:
             chosen = str(self._run_on_sta(_show) or "").strip()
 
         if not chosen:
-            return {"ok": True, "cancelled": True, "path": ""}
+            return {"ok": True, "saved": False, "cancelled": True, "path": ""}
 
         try:
             target = Path(chosen)
@@ -347,6 +352,11 @@ class DesktopBridge:
                     corpus_library_dir=lib_dir,
                     rel_md_path=str(p.get("doc") or "").strip(),
                 )
+            elif clean_kind == "diagnostics":
+                builder = getattr(self._app.state, "build_diagnostics_zip_bytes", None)
+                if not callable(builder):
+                    raise RuntimeError("诊断包导出服务尚未就绪。")
+                data = builder()
             else:
                 domain = str(p.get("domain") or "").strip()
                 dom_label = domain
@@ -378,6 +388,7 @@ class DesktopBridge:
                 self._revealed_allowlist[token] = target.resolve()
             return {
                 "ok": True,
+                "saved": True,
                 "cancelled": False,
                 "path": str(target.resolve()),
                 "filename": target.name,

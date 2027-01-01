@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -161,6 +162,44 @@ def apply_cache_env(paths: RuntimePaths, *, model_cache_dir: Path | None = None)
         Path(value).mkdir(parents=True, exist_ok=True)
         os.environ[key] = value
     return mapping
+
+
+def resolve_js_runtime(app_dir: Path | None = None) -> tuple[str, Path] | None:
+    """Resolve bundled JS runtime strictly inside app/bin/ or .tools/bin/ (never host node.exe)."""
+    base_app = (app_dir or (get_repo_root() / "app")).resolve()
+    search_dirs = [base_app / "bin", base_app.parent / ".tools" / "bin"]
+    candidates = (
+        ("deno", "deno.exe" if sys.platform == "win32" else "deno"),
+        ("quickjs", "qjs.exe" if sys.platform == "win32" else "qjs"),
+    )
+    for rt_name, exe_name in candidates:
+        for sdir in search_dirs:
+            cand = sdir / exe_name
+            if cand.is_file():
+                return rt_name, cand.resolve()
+    return None
+
+
+def build_subprocess_env_with_bin(
+    app_dir: Path | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return subprocess env with bundled bin dirs prepended to a single canonical PATH key."""
+    env = dict(os.environ if base_env is None else base_env)
+    existing_path = ""
+    for k in [k for k in env if k.lower() == "path"]:
+        if not existing_path and env[k]:
+            existing_path = str(env[k])
+        env.pop(k, None)
+
+    base_app = (app_dir or (get_repo_root() / "app")).resolve()
+    prepend: list[str] = []
+    for cand in (base_app / "bin", base_app.parent / ".tools" / "bin"):
+        if cand.is_dir():
+            prepend.append(str(cand.resolve()))
+    parts = prepend + ([existing_path] if existing_path else [])
+    env["PATH"] = os.pathsep.join(parts)
+    return env
 
 
 def resolve_binary(name: str, app_dir: Path | None = None) -> Path:

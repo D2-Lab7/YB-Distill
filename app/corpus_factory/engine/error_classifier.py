@@ -20,6 +20,7 @@ class ErrorClass(str, Enum):
     SYSTEM_FATAL = "SYSTEM_FATAL"
     PERMANENT_UNAVAILABLE = "PERMANENT_UNAVAILABLE"
     AUTH_OR_VERIFICATION_REQUIRED = "AUTH_OR_VERIFICATION_REQUIRED"
+    ITEM_RETRYABLE = "ITEM_RETRYABLE"
     TRANSIENT_RETRYABLE = "TRANSIENT_RETRYABLE"
 
 
@@ -30,12 +31,44 @@ class ClassifiedError:
     deferred_upcoming: bool = False
 
 
+CUDA_DLL_ERR_RE = re.compile(
+    r"CUDA_RUNTIME_MISSING|cublas(?:Lt)?64_12|cudnn(?:_(?:ops|cnn|adv|graph|heuristic|engines_[a-z_]+))?64_[89]|"
+    r"cudart64_12|nvrtc64_12|"
+    r"library\s+(?:cublas|cudnn|cudart)[^\r\n]{0,60}(?:not found|cannot be loaded|missing)|"
+    r"CUDA.*运行库.*(?:缺失|未检出)",
+    re.IGNORECASE,
+)
+
+
+def is_cuda_runtime_dll_error(value: BaseException | str) -> bool:
+    if isinstance(value, str):
+        return bool(CUDA_DLL_ERR_RE.search(value))
+    cur: BaseException | None = value
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if CUDA_DLL_ERR_RE.search(str(cur)):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _has_all_jsc_providers_unavailable(raw: str) -> bool:
+    m = re.search(r"JS Challenge Providers:\s*([^\r\n]+)", raw, re.IGNORECASE)
+    if not m:
+        return False
+    parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
+    return bool(parts) and all("(unavailable)" in p.lower() for p in parts)
+
+
 _RULES = (
     (ErrorClass.SYSTEM_FATAL, {
         "DISK_SPACE_LOW": r"DiskSpaceLowError|no space left|disk (?:is )?full|磁盘.*不足|WinError 112",
         "BINARY_MISSING": r"BinaryNotFoundError|executable not found|找不到.*可执行",
         "AV_ACCESS_DENIED": r"PermissionError|access denied|permission denied|拒绝访问|WinError 5\b",
         "DB_READONLY": r"readonly database|database is locked|database disk image|只读数据库",
+        "CUDA_RUNTIME_MISSING": CUDA_DLL_ERR_RE.pattern,
+        "YT_JS_CHALLENGE_FAILED": r"yt_dlp_ejs.*(?:missing|not found|unavailable)|no supported javascript runtime could be found|challenge solver.*(?:missing|not found)",
         "ASR_ENGINE_FATAL": r"faster.whisper.*导入失败|模型加载失败|CUDA 不可用|out of memory",
         "IDENTITY_CONFLICT": r"DOMAIN_MISSING|WORK_UID_MISMATCH|frontmatter|RefreshIdentityError",
     }),
@@ -54,6 +87,10 @@ _RULES = (
         "YT_BOT_OR_LOGIN": r"sign in|not a bot|login required|use --cookies|人机校验",
         "DY_CAPTCHA_OR_LOGIN": r"captcha|滑块|需人工验证|请登录",
     }),
+    (ErrorClass.ITEM_RETRYABLE, {
+        "YT_FORMAT_UNAVAILABLE": r"requested format is not available|only images are available(?: for download)?|no video formats found",
+        "YT_JS_CHALLENGE_FAILED": r"n challenge solving failed|challenge solver.*(?:failed|unavailable|not supported)",
+    }),
     (ErrorClass.TRANSIENT_RETRYABLE, {
         "PROC_HARD_TIMEOUT": r"hard timeout|TimeoutExpired",
         "PROC_STALL_TIMEOUT": r"stall timeout|停滞超时",
@@ -67,14 +104,30 @@ _RULES = (
 def classify_error(error="", platform="", *, error_code="", stdout="", stderr=""):
     if error in ("youtube", "douyin") and platform not in ("youtube", "douyin", ""):
         platform, error = error, platform
+    # Respect pre-classified structured platform errors so localized hints never trigger reclassification.
+    pre_cls = getattr(error, "error_class", "")
+    pre_code = getattr(error, "error_code", "")
+    if pre_cls and pre_code:
+        try:
+            cls_enum = ErrorClass(str(pre_cls))
+            return ClassifiedError(cls_enum, str(pre_code), str(pre_code) == "YT_PREMIERE_UPCOMING")
+        except ValueError:
+            pass
     if isinstance(error, OSError) and error.errno == errno.ENOSPC:
         return ClassifiedError(ErrorClass.SYSTEM_FATAL, "DISK_SPACE_LOW")
     if isinstance(error, sqlite3.Error):
         return ClassifiedError(ErrorClass.SYSTEM_FATAL, "DB_READONLY" if "readonly" in str(error) else "DB_ERROR")
     raw = f"{error_code} {getattr(error, 'code', '')} {type(error).__name__} {error} {stderr} {stdout}"
+    # If stderr explicitly reports ALL JSC providers unavailable (systemic environment gap), treat as SYSTEM_FATAL.
+    if _has_all_jsc_providers_unavailable(raw) and not re.search(
+        r"sign in|not a bot|login required|cookies?.{0,55}(?:expired|no longer valid)", raw, re.I
+    ):
+        return ClassifiedError(ErrorClass.SYSTEM_FATAL, "YT_JS_CHALLENGE_FAILED")
     for category, rules in _RULES:
         for code, pattern in rules.items():
-            if re.search(rf"\b{code}\b|{pattern}", raw, re.I):
+            # Avoid matching generic YT_JS_CHALLENGE_FAILED token inside SYSTEM_FATAL unless systemically missing.
+            token_match = (code != "YT_JS_CHALLENGE_FAILED" or category != ErrorClass.SYSTEM_FATAL)
+            if (token_match and re.search(rf"\b{code}\b", raw, re.I)) or re.search(pattern, raw, re.I):
                 if platform == "douyin" and code == "YT_BOT_OR_LOGIN":
                     code = "DY_CAPTCHA_OR_LOGIN"
                 return ClassifiedError(category, code, code == "YT_PREMIERE_UPCOMING")

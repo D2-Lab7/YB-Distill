@@ -95,7 +95,9 @@ from corpus_factory.proc_guard import DiskSpaceLowError, ProcessTreeManager, che
 from corpus_factory.security import (
     OriginBlockedError,
     PathTraversalError,
+    configure_runtime_file_logging,
     export_diagnostics_zip,
+    export_diagnostics_zip_bytes,
     resolve_safe_subpath,
     sanitize_persisted_options,
     scrub_sensitive_text,
@@ -369,6 +371,7 @@ def create_app(
     paths = runtime_paths or build_runtime_paths()
     paths.ensure_dirs()
     config_store = ConfigStore(paths)
+    configure_runtime_file_logging(paths, extra_secrets_provider=config_store.collect_extra_secrets)
     apply_cache_env(paths, model_cache_dir=config_store.get_model_cache_dir())
     apply_hf_mirror_endpoint(str((config_store.get_internal().get("network") or {}).get("model_mirror") or "hf-mirror"))
     if require_session_token and (bound_port is None or not 1 <= bound_port <= 65535):
@@ -663,9 +666,10 @@ def create_app(
             elif not (read and cookie_ok or tokens.validate_session_token(headers.get("x-yb-session-token"))):
                 return _error(401, "SESSION_TOKEN_INVALID")
         if path.startswith("/api/") and not public and not wake:
-            writing = not read or path.startswith("/api/library/export")
-            if db is None or writing and (paths.recovery_pending_path.exists() or
-                    app.state.startup_recovery_report.get("code") == "DB_RECOVERY_REQUIRED"):
+            is_diag_export = (path == "/api/diagnostics/export")
+            writing = (not read or path.startswith("/api/library/export")) and not is_diag_export
+            if not is_diag_export and (db is None or writing and (paths.recovery_pending_path.exists() or
+                    app.state.startup_recovery_report.get("code") == "DB_RECOVERY_REQUIRED")):
                 return _error(503, "DB_RECOVERY_REQUIRED")
             if writing and not registry.accepting_new_work and path != "/api/tasks/stop":
                 return _error(503, "SHUTTING_DOWN")
@@ -2549,24 +2553,45 @@ def create_app(
             task_state.set("waiting_verification", str(res.get("message") or "如页面出现滑块或登录弹窗，请完成操作后再点继续"))
         return JSONResponse(res)
 
-    @app.post("/api/diagnostics/export")
-    def export_diagnostics() -> FileResponse:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_zip = paths.tmp_dir / f"diagnostics_redacted_{stamp}.zip"
+    def _build_diagnostics_zip_bytes() -> bytes:
         cfg = config_store.get_internal()
         hw = probe_compute_environment(str((cfg.get("compute") or {}).get("device_mode") or "auto"))
-        export_diagnostics_zip(
-            output_zip_path=out_zip,
+        if db is not None:
+            try:
+                db_summary = db.summary_readonly()
+            except Exception as exc:
+                db_summary = {"total_works": 0, "db_read_error": scrub_sensitive_text(str(exc))[:300]}
+            try:
+                failed_summary = db.recent_failed_diagnostics(20)
+            except Exception as exc:
+                failed_summary = {"failed_jobs": [], "failed_items": [], "db_read_error": scrub_sensitive_text(str(exc))[:300]}
+        else:
+            db_summary = {"total_works": 0, "recovery_required": True}
+            failed_summary = {"failed_jobs": [], "failed_items": [], "recovery_required": True}
+        extra_secrets = config_store.collect_extra_secrets()
+        return export_diagnostics_zip_bytes(
             redacted_config=config_store.get_public(),
             env_summary={"hardware": hw, "app_version": __version__},
-            db_summary=db.summary(),
+            db_summary=db_summary,
             logs_dir=paths.logs_dir,
-            extra_secrets=config_store.collect_extra_secrets(),
+            failed_summary=failed_summary,
+            extra_secrets=extra_secrets,
         )
-        return FileResponse(
-            path=str(out_zip),
+
+    app.state.build_diagnostics_zip_bytes = _build_diagnostics_zip_bytes
+
+    @app.post("/api/diagnostics/export")
+    def export_diagnostics() -> Response:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        data = _build_diagnostics_zip_bytes()
+        fname = f"yb_distill_diagnostics_{stamp}.zip"
+        return Response(
+            content=data,
             media_type="application/zip",
-            filename=out_zip.name,
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.get("/api/items")
