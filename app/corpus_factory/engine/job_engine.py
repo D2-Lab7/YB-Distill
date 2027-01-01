@@ -87,20 +87,22 @@ class ActiveWorkRegistry:
         self._ops = {}
         self._accepting_new_work = True
 
-    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage=""):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage="", model_id=""):
         if op_kind not in self.kinds:
             raise ValueError(op_kind)
         with self.active_work_registry_lock:
             if not self._accepting_new_work or op_id in self._ops:
                 return False
-            self._ops[op_id] = [op_kind, domain, cancel_event, thread_ref, token, time.monotonic(), str(stage or "")]
+            self._ops[op_id] = [op_kind, domain, cancel_event, thread_ref, token, time.monotonic(), str(stage or ""), str(model_id or "")]
             return True
 
-    def update_stage(self, op_id, stage):
+    def update_stage(self, op_id, stage, *, model_id=None):
         with self.active_work_registry_lock:
             entry = self._ops.get(op_id)
             if entry is not None:
                 entry[6] = str(stage or "")
+                if model_id is not None:
+                    entry[7] = str(model_id or "")
 
     def unregister(self, op_id):
         with self.active_work_registry_lock:
@@ -125,6 +127,7 @@ class ActiveWorkRegistry:
                 cancelling=v[2].is_set(),
                 elapsed_sec=round(max(0.0, now - v[5]), 2),
                 last_stage=v[6],
+                model_id=v[7] if len(v) > 7 else "",
             )
             for k, v in self._ops.items()
         ]
@@ -788,11 +791,11 @@ class CaptureJobEngine:
             return validate_markdown_identity(md, uid) and old["status"] == "completed"
         return False
 
-    def _set_item_stage(self, token, row, stage: str) -> None:
+    def _set_item_stage(self, token, row, stage: str, *, model_id: str | None = None) -> None:
         clean = str(stage or "").strip()
         if not clean:
             return
-        self.registry.update_stage(token.job_id, clean)
+        self.registry.update_stage(token.job_id, clean, model_id=model_id)
         if row.get("last_stage") == clean:
             return
         try:
@@ -805,10 +808,15 @@ class CaptureJobEngine:
             _logger.warning("回写条目阶段失败 job=%s item=%s stage=%s err=%s", token.job_id, row.get("item_id"), clean, exc)
 
     def _make_stage_progress_cb(self, token, row):
-        def _stage_progress_cb(stage_name: str, _info: dict | None = None) -> None:
+        def _stage_progress_cb(stage_name: str, info: dict | None = None) -> None:
             st = str(stage_name or "").lower()
-            if st.startswith("whisper") or st == "asr_transcribe":
-                self._set_item_stage(token, row, "asr_transcribe")
+            model_id = str((info or {}).get("model_id") or "") or None
+            if st == "whisper_downloading":
+                self._set_item_stage(token, row, "whisper_downloading", model_id=model_id)
+            elif st == "whisper_loading":
+                self._set_item_stage(token, row, "whisper_loading", model_id=model_id)
+            elif st in ("whisper_transcribing", "whisper_segment", "whisper_window", "asr_transcribe"):
+                self._set_item_stage(token, row, "asr_transcribe", model_id=model_id)
             elif st in ("keyframes", "visual_extract", "ocr") or st.startswith("ocr"):
                 self._set_item_stage(token, row, "visual_extract")
         return _stage_progress_cb
@@ -1045,7 +1053,7 @@ class CaptureJobEngine:
         from ..adapters.base import VerificationRequiredError
         from ..adapters.youtube.adapter import _call_compatible
         from ..library.reader import write_raw_markdown_and_index
-        from ..media.router import process_work_four_tracks
+        from ..media.router import VisualOnlyNeedsVideoError, process_work_four_tracks
 
         import shutil
 
@@ -1223,7 +1231,7 @@ class CaptureJobEngine:
         from ..adapters.base import VerificationRequiredError, _normalize_subtitle_fetch_result
         from ..adapters.youtube.adapter import _call_compatible
         from ..library.reader import write_raw_markdown_and_index
-        from ..media.router import process_work_four_tracks
+        from ..media.router import VisualOnlyNeedsVideoError, process_work_four_tracks
 
         proc_fn = self.media_processor or process_work_four_tracks
         opts = self._effective_options(job)
@@ -1253,6 +1261,7 @@ class CaptureJobEngine:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.paths.tmp_dir, prefix="harvest_")))
         event = token.cancel_event
         video, images = None, []
+        audio_only_used = False
         local_media_raw = str(opts.get("local_media_path") or "").strip()
         if local_media_raw and Path(local_media_raw).is_file():
             video = Path(local_media_raw)
@@ -1283,9 +1292,18 @@ class CaptureJobEngine:
                     work.subtitles = result.segments
             if not work.subtitles or retain or visual:
                 self._set_item_stage(token, row, "media_download")
-                video = _call_compatible(
-                    adapter.download_media, work.canonical_url, tmp, item_id=work.item_id, cancel_event=event
-                )
+                dl_kwargs: dict[str, Any] = {"item_id": work.item_id, "cancel_event": event}
+                if not retain and not visual:
+                    try:
+                        dl_params = inspect.signature(adapter.download_media).parameters
+                        if "audio_only" in dl_params or any(
+                            p.kind is inspect.Parameter.VAR_KEYWORD for p in dl_params.values()
+                        ):
+                            dl_kwargs["audio_only"] = True
+                            audio_only_used = True
+                    except (TypeError, ValueError):
+                        pass
+                video = _call_compatible(adapter.download_media, work.canonical_url, tmp, **dl_kwargs)
         else:
             self._set_item_stage(token, row, "media_download")
             if opts.get("sync_legacy_caller"):
@@ -1325,11 +1343,33 @@ class CaptureJobEngine:
         )
         try:
             sig_params = inspect.signature(proc_fn).parameters
-            if "progress_cb" in sig_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+            accepts_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            if "progress_cb" in sig_params or accepts_kw:
                 proc_kwargs["progress_cb"] = _stage_progress_cb
+            if ("require_video_on_visual_only" in sig_params or accepts_kw) and audio_only_used:
+                proc_kwargs["require_video_on_visual_only"] = True
         except (TypeError, ValueError):
             pass
-        result = proc_fn(work, **proc_kwargs)
+        try:
+            result = proc_fn(work, **proc_kwargs)
+        except VisualOnlyNeedsVideoError:
+            if not audio_only_used or not hasattr(adapter, "download_media"):
+                raise
+            # Pure-audio clip had no speech: upgrade to full video stream so visual_only delivers keyframes & archive.
+            self._set_item_stage(token, row, "media_download")
+            video_full = _call_compatible(
+                adapter.download_media,
+                work.canonical_url,
+                tmp,
+                item_id=work.item_id,
+                audio_only=False,
+                cancel_event=event,
+            )
+            token.check()
+            self._set_item_stage(token, row, "visual_extract")
+            proc_kwargs["video_path"] = video_full
+            proc_kwargs["require_video_on_visual_only"] = False
+            result = proc_fn(work, **proc_kwargs)
         fields = dict(content_type=result.content_type, subtitle_source=result.subtitle_source,
                       vad_speech_ratio=result.vad_speech_ratio, transcript_chars=result.transcript_chars,
                       ocr_chars=result.ocr_chars, keyframe_count=len(result.keyframes),

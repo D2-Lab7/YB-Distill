@@ -50,17 +50,17 @@ def test_v113_version_lockfile_and_ejs_module() -> None:
     import yt_dlp_ejs
 
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "1.1.3"
+    assert __version__ == "1.1.4"
     assert getattr(yt_dlp_ejs, "version", "") == "0.9.0"
     pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.3"' in pyproj
+    assert 'version = "1.1.4"' in pyproj
     assert "yt-dlp-ejs==0.9.0" in pyproj
     index_html = (repo_root / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert index_html.count("?v=1.1.3") == 4
-    assert "?v=1.1.2" not in index_html
+    assert index_html.count("?v=1.1.4") == 4
+    assert "?v=1.1.3" not in index_html
 
     lock = json.loads((repo_root / "scripts" / "portable_build_lock.json").read_text(encoding="utf-8"))
-    assert lock["app_version"] == "1.1.3"
+    assert lock["app_version"] == "1.1.4"
     assert len(lock["packages"]) == 57
     assert lock["packages"]["yt-dlp-ejs"] == "0.9.0"
     assert lock["js_runtime_name"] in ("deno", "quickjs")

@@ -94,6 +94,10 @@ def format_visual_only_markdown(keyframes: list[KeyframeRecord], *, md_dir: Path
     return "\n".join(lines).strip() + "\n"
 
 
+class VisualOnlyNeedsVideoError(RuntimeError):
+    """Raised when an audio-only download routes to visual_only and video frames are required."""
+
+
 @dataclass
 class DeliveryResult(TrackProcessingResult):
     delivery_mode: str = ""
@@ -128,6 +132,7 @@ def process_work_four_tracks(
     cancel_event=None,
     staged_dir: Path | None = None,
     media_staged_dir: Path | None = None,
+    require_video_on_visual_only: bool = False,
 ) -> DeliveryResult:
     """Execute the four-track adaptive translation pipeline with disk guard & WinError-safe cleanup."""
     def check():
@@ -398,25 +403,33 @@ def process_work_four_tracks(
         is_visual_only = True
         subtitle_source = "skipped"
 
-    # Track 4: visual_only (auto-archive raw .mp4 on single capture!)
+    # Track 4: visual_only (auto-archive raw .mp4 on single capture when video stream exists!)
     if is_visual_only:
-        if progress_cb is not None:
-            try:
-                progress_cb("keyframes", {"message": "正在提取关键画面帧..."})
-            except Exception:
-                pass
-        keyframes = sample_video_steady_keyframes(
-            video_path,
-            keyframes_dir,
-            duration_sec=duration_sec,
-            max_frames=max_keyframes,
-            fps=sample_fps,
-            app_dir=app_dir,
-            proc_manager=pm, cancel_event=cancel_event,
-            tmp_dir=tmp_dir / f"kf_{work.item_id}",
-        )
+        has_video = "video" in info.streams
+        if not has_video and require_video_on_visual_only:
+            raise VisualOnlyNeedsVideoError(
+                f"作品 {work.item_id} 未检出有效人声，当前仅为纯音轨，需补下视频流提取关键画面帧。"
+            )
+        if has_video:
+            if progress_cb is not None:
+                try:
+                    progress_cb("keyframes", {"message": "正在提取关键画面帧..."})
+                except Exception:
+                    pass
+            keyframes = sample_video_steady_keyframes(
+                video_path,
+                keyframes_dir,
+                duration_sec=duration_sec,
+                max_frames=max_keyframes,
+                fps=sample_fps,
+                app_dir=app_dir,
+                proc_manager=pm, cancel_event=cancel_event,
+                tmp_dir=tmp_dir / f"kf_{work.item_id}",
+            )
+        else:
+            keyframes = []
         archived_path = None
-        if work.harvest_scope == "single" or retain_raw_media:
+        if (work.harvest_scope == "single" and has_video) or retain_raw_media:
             arch_dir = media_archive_dir / work.platform / work.domain / work.harvest_scope / work.item_id
             arch_dir.mkdir(parents=True, exist_ok=True)
             arch_file = arch_dir / f"{work.item_id}{video_path.suffix.lower() or '.mp4'}"

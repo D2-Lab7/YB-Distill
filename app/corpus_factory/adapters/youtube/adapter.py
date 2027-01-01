@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import inspect
+import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
 
 from corpus_factory.adapters.base import (
     SubtitleFetchResult, _normalize_subtitle_fetch_result,
@@ -54,16 +56,330 @@ def _decode_ytdlp_stream(val: str | bytes | None) -> str:
     return val
 
 
-def _extract_error_excerpt(stdout: str | bytes | None, stderr: str | bytes | None, *, max_len: int = 400) -> str:
+_NO_COOKIE_FALLBACK_CLIENTS = "web_embedded,android_vr,ios,mweb,tv"
+
+_MANUAL_SUB_LANG_QUERY = "zh-Hans,zh-Hant,zh-CN,zh-TW,zh,zh-HK,en,en-US,en-GB,ja"
+_MANUAL_SUB_PRIORITY = (
+    "zh-hans",
+    "zh-cn",
+    "zh",
+    "zh-hant",
+    "zh-tw",
+    "zh-hk",
+    "zh-sg",
+    "en-orig",
+    "en",
+    "en-us",
+    "en-gb",
+    "ja-orig",
+    "ja",
+)
+_ALLOWED_AUTO_REGIONAL = frozenset({
+    "zh",
+    "zh-hans",
+    "zh-hant",
+    "zh-cn",
+    "zh-tw",
+    "zh-hk",
+    "zh-sg",
+    "en",
+    "en-us",
+    "en-gb",
+    "en-au",
+    "en-ca",
+    "ja",
+    "ja-jp",
+})
+_AUDIO_MEDIA_EXTS = (".m4a", ".opus", ".webm", ".mp3", ".aac", ".ogg", ".flac", ".wav", ".mp4", ".mkv", ".mov")
+_VIDEO_MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".mov")
+_INTERMEDIATE_TRACK_RE = re.compile(r"\.f\d+(?:[-_][A-Za-z0-9]+)?$", re.IGNORECASE)
+_AUTH_EXPIRED_SIGNAL_RE = re.compile(
+    r"cookies?.{0,80}(?:expired|no longer valid|rotated(?: in the browser)?|已失效|过期)|invalid cookies",
+    re.IGNORECASE,
+)
+_AUTH_BOT_SIGNAL_RE = re.compile(
+    r"sign in|not a bot|login required|use --cookies|人机校验",
+    re.IGNORECASE,
+)
+_KEY_WARNING_MARKERS = (
+    "sign in",
+    "not a bot",
+    "cookies",
+    "rotated",
+    "no longer valid",
+    "only images",
+    "no video formats",
+    "requested format",
+    "challenge",
+    "429",
+    "too many requests",
+    "unable to download",
+    "private video",
+    "video unavailable",
+    "age-restrict",
+    "confirm your age",
+    "age verification",
+    "members",
+)
+_NOISE_WARNING_MARKERS = (
+    "no impersonate target is available",
+    "no title found in player responses",
+)
+
+
+def _is_trivial_ytdlp_stdout(text: str) -> bool:
+    if not text:
+        return True
+    return text.lower() in ("null", "{}", "[]", "none")
+
+
+def _has_auth_signal(text: str) -> tuple[bool, str]:
+    """Detect YouTube auth/cookie-expiry signals independently of SYSTEM_FATAL/PERMANENT classification order."""
+    if not text:
+        return False, ""
+    if _AUTH_EXPIRED_SIGNAL_RE.search(text):
+        return True, "YT_COOKIES_EXPIRED"
+    if _AUTH_BOT_SIGNAL_RE.search(text):
+        return True, "YT_BOT_OR_LOGIN"
+    return False, ""
+
+
+def _is_non_translated_caption_entry(entry_list: Any) -> bool:
+    """Return True only when a caption format list contains at least one URL without a non-empty tlang param."""
+    if not isinstance(entry_list, list) or not entry_list:
+        return False
+    has_url = False
+    for fmt in entry_list:
+        if not isinstance(fmt, dict):
+            continue
+        raw_url = str(fmt.get("url") or "").strip()
+        if not raw_url:
+            continue
+        has_url = True
+        qs = parse_qs(urlparse(raw_url).query)
+        tlang_vals = [v.strip() for v in qs.get("tlang", []) if v and v.strip()]
+        if tlang_vals:
+            return False
+    return has_url
+
+
+def _has_real_media_format(formats: Any) -> bool:
+    """Return True if yt-dlp formats include at least one real audio/video stream (ignoring storyboard/images)."""
+    if not isinstance(formats, list):
+        return False
+    for f in formats:
+        if not isinstance(f, dict):
+            continue
+        ext = str(f.get("ext") or "").lower()
+        vcodec = str(f.get("vcodec") or "").lower()
+        acodec = str(f.get("acodec") or "").lower()
+        if ext in ("mhtml", "jpg", "jpeg", "png", "webp"):
+            continue
+        if vcodec == "none" and acodec == "none":
+            continue
+        if vcodec not in ("", "none") or acodec not in ("", "none"):
+            return True
+    return False
+
+
+def _find_downloaded_media(dest_dir: Path, item_id: str, *, audio_only: bool) -> Path | None:
+    """Find final merged media file, rejecting yt-dlp intermediate split-track files like item_id.f137.mp4."""
+    allowed_exts = _AUDIO_MEDIA_EXTS if audio_only else _VIDEO_MEDIA_EXTS
+    candidates: list[Path] = []
+    for m in sorted(dest_dir.glob(f"{item_id}.*")):
+        if not m.is_file() or m.stat().st_size <= 0:
+            continue
+        if m.suffix.lower() not in allowed_exts:
+            continue
+        if _INTERMEDIATE_TRACK_RE.search(m.stem):
+            continue
+        candidates.append(m)
+    if not candidates:
+        return None
+    exact = [m for m in candidates if m.stem == item_id]
+    pool = exact if exact else candidates
+    if not audio_only:
+        video_pref = (".mp4", ".mkv", ".webm", ".mov")
+        pool.sort(key=lambda m: (0 if m.suffix.lower() in video_pref else 1, m.name))
+    return pool[0]
+
+
+def _build_priority_error_summary(
+    stdout: str | bytes | None,
+    stderr: str | bytes | None,
+    *,
+    max_len: int = 400,
+) -> str:
+    """Deduplicate yt-dlp output lines and prioritize explicit ERROR lines ahead of WARNING noise."""
     err_text = _decode_ytdlp_stream(stderr).strip()
     out_text = _decode_ytdlp_stream(stdout).strip()
-    combined = "\n".join(p for p in (err_text, out_text) if p).strip()
+    parts: list[str] = []
+    if err_text:
+        parts.append(err_text)
+    if out_text and not _is_trivial_ytdlp_stdout(out_text):
+        if not out_text.lstrip().startswith("{"):
+            parts.append(out_text)
+    combined = "\n".join(parts).strip()
     if not combined:
         return ""
-    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    priority = [ln for ln in lines if ln.upper().startswith(("ERROR:", "WARNING:")) or "error" in ln.lower()]
-    summary = " | ".join(priority if priority else lines)
-    return scrub_sensitive_text(summary)[:max_len]
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in combined.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        key = ln.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(ln)
+
+    b_err: list[str] = []
+    b_auth_warn: list[str] = []
+    b_key_warn: list[str] = []
+    b_warn: list[str] = []
+    b_noise: list[str] = []
+    b_other: list[str] = []
+    for ln in deduped:
+        up = ln.upper()
+        low = ln.lower()
+        if up.startswith("ERROR:") or "http error 429" in low or "http error 5" in low:
+            b_err.append(ln)
+        elif _has_auth_signal(ln)[0]:
+            b_auth_warn.append(ln)
+        elif up.startswith("WARNING:"):
+            if any(m in low for m in _KEY_WARNING_MARKERS):
+                b_key_warn.append(ln)
+            elif any(m in low for m in _NOISE_WARNING_MARKERS):
+                b_noise.append(ln)
+            else:
+                b_warn.append(ln)
+        elif "error" in low:
+            b_err.append(ln)
+        else:
+            b_other.append(ln)
+
+    ordered = b_err + b_auth_warn + b_key_warn + b_warn + b_noise
+    if not ordered:
+        ordered = b_other
+    # Cap individual lines when multiple priority entries exist so verbose warnings never crowd out real ERRORs.
+    scrubbed_lines = [scrub_sensitive_text(ln) for ln in ordered]
+    if len(scrubbed_lines) > 1:
+        line_cap = max(120, max_len // 2)
+        scrubbed_lines = [
+            (ln[: line_cap - 3] + "...") if len(ln) > line_cap else ln
+            for ln in scrubbed_lines
+        ]
+    summary = " | ".join(scrubbed_lines)
+    if len(summary) <= max_len:
+        return summary
+    return summary[: max_len - 3] + "..."
+
+
+def _extract_error_excerpt(stdout: str | bytes | None, stderr: str | bytes | None, *, max_len: int = 400) -> str:
+    return _build_priority_error_summary(stdout, stderr, max_len=max_len)
+
+
+def _vtt_lang_from_path(path: Path) -> str:
+    stem = path.stem
+    parts = stem.split(".")
+    return parts[-1].strip().lower() if len(parts) >= 2 else ""
+
+
+def _pick_best_vtt_file(vtt_files: list[Path], preferred_lang: str = "") -> Path:
+    pref = (preferred_lang or "").strip().lower()
+
+    def _score(p: Path) -> tuple[int, int, str]:
+        lang = _vtt_lang_from_path(p)
+        if pref and lang == pref:
+            return (0, 0, p.name)
+        if lang in _MANUAL_SUB_PRIORITY:
+            return (1, _MANUAL_SUB_PRIORITY.index(lang), p.name)
+        if lang.startswith("zh"):
+            return (2, 0, p.name)
+        if lang.startswith("en"):
+            return (3, 0, p.name)
+        if lang.startswith("ja"):
+            return (4, 0, p.name)
+        return (5, 0, p.name)
+
+    return sorted(vtt_files, key=_score)[0]
+
+
+def _select_single_auto_sub_lang(info: dict[str, Any]) -> tuple[str, bool]:
+    """Select a single best subtitle track from yt-dlp info.json, avoiding cross-language auto-translations."""
+    if not isinstance(info, dict):
+        return "", False
+
+    manual_raw = info.get("subtitles") or {}
+    if isinstance(manual_raw, dict):
+        manual_map = {
+            str(k).strip().lower(): str(k).strip()
+            for k, v in manual_raw.items()
+            if str(k).strip() and str(k).strip().lower() != "live_chat" and v
+        }
+        for pref in ("zh-hans", "zh-cn", "zh", "zh-hant", "zh-tw", "zh-hk", "zh-sg", "en", "en-us", "en-gb", "ja", "ja-jp"):
+            if pref in manual_map:
+                return manual_map[pref], True
+        for prefix in ("zh", "en", "ja"):
+            for low_k, orig_k in sorted(manual_map.items()):
+                if low_k.startswith(f"{prefix}-") and low_k not in (f"{prefix}-orig",):
+                    return orig_k, True
+
+    auto_raw = info.get("automatic_captions") or {}
+    if not isinstance(auto_raw, dict) or not auto_raw:
+        return "", False
+
+    # Keep only verified non-translated native tracks (reject composite keys AND URLs containing tlang=).
+    non_translated: dict[str, str] = {}
+    for k, v in auto_raw.items():
+        orig_k = str(k).strip()
+        low_k = orig_k.lower()
+        if not orig_k or not v or low_k == "live_chat":
+            continue
+        if not (low_k.endswith("-orig") or low_k in _ALLOWED_AUTO_REGIONAL):
+            continue
+        if not _is_non_translated_caption_entry(v):
+            continue
+        non_translated[low_k] = orig_k
+    if not non_translated:
+        return "", False
+
+    video_lang = str(info.get("language") or "").strip().lower()
+    base_lang = video_lang.split("-", 1)[0] if video_lang else ""
+    # Strictly prefer native *-orig tracks ahead of plain language codes.
+    if video_lang:
+        for cand in (f"{video_lang}-orig", f"{base_lang}-orig"):
+            if cand and cand in non_translated:
+                return non_translated[cand], False
+
+    for cand in ("zh-orig", "zh-hans-orig", "zh-hant-orig", "en-orig", "ja-orig"):
+        if cand in non_translated:
+            return non_translated[cand], False
+
+    for low_k, orig_k in sorted(non_translated.items()):
+        if low_k.endswith("-orig"):
+            return orig_k, False
+
+    if video_lang:
+        for cand in (video_lang, base_lang):
+            if cand and cand in non_translated:
+                return non_translated[cand], False
+
+    for cand in ("zh-hans", "zh-cn", "zh", "zh-hant", "zh-tw", "zh-hk", "zh-sg", "en", "en-us", "en-gb", "ja", "ja-jp"):
+        if cand in non_translated:
+            return non_translated[cand], False
+    return "", False
+
+
+def _cleanup_sub_temp_files(tmp_dir: Path) -> None:
+    for pattern in ("sub_*.vtt", "sub_*.info.json"):
+        for f in tmp_dir.glob(pattern):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def is_ytdlp_verification_error(
@@ -87,11 +403,7 @@ def format_ytdlp_error(
     out_text = _decode_ytdlp_stream(stdout).strip()
 
     def _is_trivial_stdout(text: str) -> bool:
-        if not text:
-            return True
-        if text.lower() in ("null", "{}", "[]", "none"):
-            return True
-        return False
+        return _is_trivial_ytdlp_stdout(text)
 
     parts: list[str] = []
     if err_text:
@@ -102,11 +414,7 @@ def format_ytdlp_error(
             parts.append(out_text)
 
     combined = "\n".join(parts).strip()
-    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-    priority = [ln for ln in lines if ln.upper().startswith(("ERROR:", "WARNING:")) or "error" in ln.lower()]
-    summary = " | ".join(priority if priority else lines)
-    if len(summary) > 450:
-        summary = summary[:447] + "..."
+    summary = _build_priority_error_summary(stdout, stderr, max_len=450)
 
     low = combined.lower()
     hint = ""
@@ -142,6 +450,8 @@ def format_ytdlp_error(
         )
     ):
         hint = "建议：YouTube JS 挑战求解组件未就绪。请确认随包内置的 JS 运行时与 yt-dlp-ejs 未被杀毒软件隔离，或重新解压/安装最新版后重试。"
+    elif any(k in low for k in ("cookies are no longer valid", "rotated in the browser")):
+        hint = "建议：本地 YouTube cookies 已被浏览器刷新轮换失效（系统已自动尝试免登回退）。请点击顶栏「YouTube」胶囊重新同步登录态后再试。"
     elif any(k in low for k in ("sign in to confirm", "not a bot", "confirm your age", "login required", "cookies")):
         hint = "建议：YouTube 触发了人机校验或登录验证。请点击顶栏「YouTube」胶囊打开隔离浏览器完成登录并同步（也可在高级选项手动导入 cookies.txt）后重试。"
     elif any(k in low for k in ("requested format is not available", "only images are available", "no video formats found")):
@@ -203,16 +513,23 @@ class YouTubeAdapter(PlatformAdapter):
     def parse_target(self, raw_input: str) -> ParsedTarget:
         return parse_youtube_target(raw_input)
 
-    def build_ytdlp_base_args(self) -> list[str]:
+    def build_ytdlp_base_args(
+        self,
+        *,
+        use_cookies: bool = True,
+        player_client: str | None = None,
+    ) -> list[str]:
         # Always disable implicit host runtimes (e.g. system deno) before explicitly registering bundled runtime.
         args: list[str] = ["--no-color", "--no-js-runtimes"]
         js_rt = resolve_js_runtime(app_dir=self.app_dir)
         if js_rt is not None:
             rt_name, rt_path = js_rt
             args.extend(["--js-runtimes", f"{rt_name}:{rt_path}"])
+        if player_client:
+            args.extend(["--extractor-args", f"youtube:player_client={player_client}"])
         if self.proxy_url:
             args.extend(["--proxy", self.proxy_url])
-        if self.cookies_path and self.cookies_path.is_file():
+        if use_cookies and self.cookies_path and self.cookies_path.is_file():
             args.extend(["--cookies", str(self.cookies_path)])
         return args
 
@@ -238,14 +555,36 @@ class YouTubeAdapter(PlatformAdapter):
             "message": "请打开「YouTube 连接与登录管理」弹窗，点击「打开浏览器登录 YouTube」完成登录并同步（也可展开高级选项导入 cookies.txt），完成后自动续跑或点击继续。",
         }
 
-    def _execute(self, cmd, timeout, cancel_event, stall=None, output=None):
+    def _execute_raw(self, cmd, timeout, cancel_event, stall=None, output=None):
         from corpus_factory.media.ffmpeg_tools import run_observed
 
-        snapshot = self.auth_store.snapshot() if self.auth_store else None
         sub_env = build_subprocess_env_with_bin(app_dir=self.app_dir)
-        proc = run_observed(self.proc_manager, cmd, timeout=timeout, stall_timeout=stall,
-                            output_path=output, cancel_event=cancel_event, use_suspended=self.use_suspended,
-                            env=sub_env)
+        return run_observed(
+            self.proc_manager,
+            cmd,
+            timeout=timeout,
+            stall_timeout=stall,
+            output_path=output,
+            cancel_event=cancel_event,
+            use_suspended=self.use_suspended,
+            env=sub_env,
+        )
+
+    def _has_active_cookies(self) -> bool:
+        if self.auth_store:
+            try:
+                if self.auth_store.snapshot().get("cookie_health") == "expired":
+                    return False
+            except OSError:
+                return False
+        try:
+            return bool(self.cookies_path and self.cookies_path.is_file() and self.cookies_path.stat().st_size > 0)
+        except OSError:
+            return False
+
+    def _execute(self, cmd, timeout, cancel_event, stall=None, output=None):
+        snapshot = self.auth_store.snapshot() if self.auth_store else None
+        proc = self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output)
         if proc.returncode:
             merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
             error = classify_error(merged, "youtube")
@@ -255,17 +594,175 @@ class YouTubeAdapter(PlatformAdapter):
                 self.auth_store.mark_bot_verification(snapshot)
         return proc
 
+    def _run_with_cookie_snapshot(self, cmd: list[str], *, use_cookies: bool, timeout: float, cancel_event=None, stall=None, output=None):
+        """Pass a disposable copy of cookies.txt to yt-dlp so Set-Cookie writeback never corrupts auth state hash."""
+        import shutil
+        import tempfile
+
+        if not use_cookies or not self.cookies_path:
+            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output)
+        ck_str = str(self.cookies_path)
+        if "--cookies" not in cmd:
+            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output)
+        with tempfile.TemporaryDirectory(prefix="cf_yt_ck_") as td:
+            ck_copy = Path(td) / "yt_cookies.txt"
+            try:
+                shutil.copyfile(self.cookies_path, ck_copy)
+            except OSError as exc:
+                raise StructuredPlatformError(
+                    f"YT_COOKIE_SNAPSHOT_FAILED: 无法创建 cookies 隔离副本，已拒绝直传原文件以防 SHA-256 污染：{type(exc).__name__}",
+                    error_code="YT_COOKIE_SNAPSHOT_FAILED",
+                    error_class=ErrorClass.SYSTEM_FATAL.value,
+                ) from exc
+            if ck_copy.resolve() == self.cookies_path.resolve():
+                raise StructuredPlatformError(
+                    "YT_COOKIE_SNAPSHOT_FAILED: cookies 临时副本路径与正式凭证重叠，已中止执行。",
+                    error_code="YT_COOKIE_SNAPSHOT_FAILED",
+                    error_class=ErrorClass.SYSTEM_FATAL.value,
+                )
+            patched_cmd = list(cmd)
+            for idx in range(len(patched_cmd) - 1):
+                if patched_cmd[idx] == "--cookies" and patched_cmd[idx + 1] == ck_str:
+                    patched_cmd[idx + 1] = str(ck_copy)
+            return self._execute_raw(patched_cmd, timeout, cancel_event, stall=stall, output=output)
+
+    def _execute_with_cookie_fallback(
+        self,
+        build_cmd_fn: Callable[[bool, str | None], list[str]],
+        *,
+        timeout: float,
+        cancel_event=None,
+        stall: float | None = None,
+        output: Path | None = None,
+        has_output_fn: Callable[[Any], bool] | None = None,
+        inspect_success_for_auth: bool = False,
+        stderr_only_auth: bool = False,
+    ):
+        """Run yt-dlp with cookies (via disposable copy); on rotated/expired/bot errors retry once with no-cookie fallback clients."""
+        import subprocess as _sp
+
+        snapshot = self.auth_store.snapshot() if self.auth_store else None
+        used_cookies = self._has_active_cookies()
+        cmd1 = build_cmd_fn(used_cookies, None)
+        proc1 = self._run_with_cookie_snapshot(
+            cmd1, use_cookies=used_cookies, timeout=timeout, cancel_event=cancel_event, stall=stall, output=output
+        )
+
+        err_only1 = _decode_ytdlp_stream(proc1.stderr).strip()
+        auth_hit1, auth_code1 = _has_auth_signal(
+            err_only1 if (stderr_only_auth or (has_output_fn is not None and has_output_fn(proc1))) else "\n".join(p for p in (err_only1, _decode_ytdlp_stream(proc1.stdout).strip()) if p)
+        )
+        if used_cookies and auth_code1 == "YT_COOKIES_EXPIRED" and snapshot:
+            self.auth_store.mark_expired(snapshot)
+
+        if has_output_fn is not None and has_output_fn(proc1):
+            return proc1
+
+        merged1 = err_only1 if stderr_only_auth else "\n".join(
+            p for p in (err_only1, _decode_ytdlp_stream(proc1.stdout)) if p
+        ).strip()
+        err1 = classify_error(merged1, "youtube")
+        eff_code1 = auth_code1 if auth_hit1 else err1.error_code
+        soft_auth_hit = (
+            inspect_success_for_auth
+            and proc1.returncode == 0
+            and (auth_hit1 or err1.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED)
+        )
+
+        should_fallback = (
+            (proc1.returncode != 0 or soft_auth_hit)
+            and (
+                (used_cookies and eff_code1 in ("YT_COOKIES_EXPIRED", "YT_BOT_OR_LOGIN", "YT_FORMAT_UNAVAILABLE"))
+                or (not used_cookies and eff_code1 == "YT_BOT_OR_LOGIN")
+            )
+        )
+        if not should_fallback:
+            if (proc1.returncode != 0 or soft_auth_hit) and snapshot and eff_code1 == "YT_BOT_OR_LOGIN":
+                self.auth_store.mark_bot_verification(snapshot)
+            return proc1
+
+        cmd2 = build_cmd_fn(False, _NO_COOKIE_FALLBACK_CLIENTS)
+        proc2 = self._execute_raw(cmd2, timeout, cancel_event, stall=stall, output=output)
+        if has_output_fn is not None and has_output_fn(proc2):
+            return proc2
+
+        err_only2 = _decode_ytdlp_stream(proc2.stderr).strip()
+        merged2 = err_only2 if stderr_only_auth else "\n".join(
+            p for p in (err_only2, _decode_ytdlp_stream(proc2.stdout)) if p
+        ).strip()
+        auth_hit2, auth_code2 = _has_auth_signal(merged2)
+        err2 = classify_error(merged2, "youtube")
+        eff_code2 = auth_code2 if auth_hit2 else err2.error_code
+        soft_auth_hit2 = (
+            inspect_success_for_auth
+            and proc2.returncode == 0
+            and (auth_hit2 or err2.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED)
+        )
+        if proc2.returncode == 0 and not soft_auth_hit2:
+            return proc2
+
+        if snapshot:
+            if eff_code2 == "YT_COOKIES_EXPIRED":
+                self.auth_store.mark_expired(snapshot)
+            elif eff_code2 == "YT_BOT_OR_LOGIN":
+                self.auth_store.mark_bot_verification(snapshot)
+
+        # Preserve rotated-cookie diagnostic context alongside anonymous fallback failure.
+        if used_cookies and eff_code1 == "YT_COOKIES_EXPIRED":
+            combined_err = "\n".join(
+                p for p in (err_only1, err_only2) if p
+            )
+            return _sp.CompletedProcess(
+                proc2.args,
+                proc2.returncode if proc2.returncode != 0 else (proc1.returncode or 1),
+                proc2.stdout,
+                combined_err,
+            )
+        return proc2
+
     def _run_ytdlp_json(self, args: list[str], *, cancel_event=None) -> dict[str, Any]:
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
-        cmd = [str(ytdlp_bin), *self.build_ytdlp_base_args(), *args]
         paged = "--dump-json" in args
-        proc = self._execute(cmd, 90 if paged else 60, cancel_event, 45 if paged else None)
+
+        def _build_cmd(use_cookies: bool, player_client: str | None) -> list[str]:
+            return [str(ytdlp_bin), *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client), *args]
+
+        def _has_usable_meta(proc) -> bool:
+            if proc.returncode != 0:
+                return False
+            out_txt = _decode_ytdlp_stream(proc.stdout).strip()
+            if not out_txt or _is_trivial_ytdlp_stdout(out_txt):
+                return False
+            if paged:
+                return True
+            try:
+                parsed = json.loads(out_txt)
+            except ValueError:
+                return True
+            if not isinstance(parsed, dict):
+                return True
+            return bool(
+                _has_real_media_format(parsed.get("formats"))
+                or parsed.get("subtitles")
+                or parsed.get("automatic_captions")
+            )
+
+        proc = self._execute_with_cookie_fallback(
+            _build_cmd,
+            timeout=90 if paged else 60,
+            cancel_event=cancel_event,
+            stall=45 if paged else None,
+            has_output_fn=_has_usable_meta,
+            inspect_success_for_auth=True,
+            stderr_only_auth=paged,
+        )
         if proc.returncode != 0:
             merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            auth_hit, _ = _has_auth_signal(merged)
             cls_err = classify_error(merged, "youtube")
             excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="获取视频信息失败")
-            if cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+            if auth_hit or cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
                 raise VerificationRequiredError(msg)
             raise StructuredPlatformError(
                 msg,
@@ -274,8 +771,46 @@ class YouTubeAdapter(PlatformAdapter):
                 raw_excerpt=excerpt,
             )
         if not paged:
-            return json.loads(proc.stdout or "{}")
+            info = json.loads(proc.stdout or "{}")
+            if (
+                isinstance(info, dict)
+                and not _has_real_media_format(info.get("formats"))
+                and not info.get("subtitles")
+                and not info.get("automatic_captions")
+            ):
+                warn_txt = _decode_ytdlp_stream(proc.stderr).strip()
+                if warn_txt:
+                    auth_hit, _ = _has_auth_signal(warn_txt)
+                    warn_cls = classify_error(warn_txt, "youtube")
+                    if auth_hit or warn_cls.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+                        raise VerificationRequiredError(
+                            format_ytdlp_error(0, "", proc.stderr, action="获取视频信息失败")
+                        )
+                    if warn_cls.error_class == ErrorClass.PERMANENT_UNAVAILABLE:
+                        raise StructuredPlatformError(
+                            format_ytdlp_error(0, "", proc.stderr, action="获取视频信息失败"),
+                            error_code=warn_cls.error_code,
+                            error_class=warn_cls.error_class.value,
+                            raw_excerpt=_extract_error_excerpt("", proc.stderr, max_len=400),
+                        )
+            return info
         data = _decode_ytdlp_stream(proc.stdout)
+        if not data.strip():
+            warn_txt = _decode_ytdlp_stream(proc.stderr).strip()
+            if warn_txt:
+                auth_hit, _ = _has_auth_signal(warn_txt)
+                warn_cls = classify_error(warn_txt, "youtube")
+                if auth_hit or warn_cls.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+                    raise VerificationRequiredError(
+                        format_ytdlp_error(0, "", proc.stderr, action="获取频道列表失败")
+                    )
+                if warn_cls.error_class in (ErrorClass.PERMANENT_UNAVAILABLE, ErrorClass.SYSTEM_FATAL):
+                    raise StructuredPlatformError(
+                        format_ytdlp_error(0, "", proc.stderr, action="获取频道列表失败"),
+                        error_code=warn_cls.error_code,
+                        error_class=warn_cls.error_class.value,
+                        raw_excerpt=_extract_error_excerpt("", proc.stderr, max_len=400),
+                    )
         entries = []
         for line in data.splitlines():
             try:
@@ -402,49 +937,196 @@ class YouTubeAdapter(PlatformAdapter):
                    "tracker": tracker.to_state_dict()},
         )
 
-    def fetch_subtitles_via_ytdlp(self, canonical_url: str, tmp_dir: Path, *, cancel_event=None) -> SubtitleFetchResult:
-        """Download manual or auto VTT subtitles via yt-dlp and clean overlapping cues (M05)."""
+    def _read_and_clean_vtt(self, tmp_dir: Path, preferred_lang: str = "") -> SubtitleFetchResult | None:
+        vtt_files = [p for p in tmp_dir.glob("sub_*.vtt") if p.is_file() and p.stat().st_size > 0]
+        if not vtt_files:
+            return None
+        ordered: list[Path] = []
+        remaining = list(vtt_files)
+        while remaining:
+            best = _pick_best_vtt_file(remaining, preferred_lang=preferred_lang)
+            ordered.append(best)
+            remaining.remove(best)
+        for chosen in ordered:
+            raw_vtt = chosen.read_text(encoding="utf-8", errors="replace")
+            segments = clean_overlapping_subtitles(raw_vtt)
+            if segments:
+                return SubtitleFetchResult("ok", segments)
+        return SubtitleFetchResult("parse_failed", error_code="MEDIA_CORRUPT_FINAL")
+
+    def _classify_subtitle_failure(self, proc) -> SubtitleFetchResult | None:
+        merged = "\n".join(
+            p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p
+        ).strip()
+        if not merged and proc.returncode == 0:
+            return None
+        auth_hit, auth_code = _has_auth_signal(merged)
+        error = classify_error(merged, "youtube")
+        excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
+        if auth_hit:
+            return SubtitleFetchResult("auth_required", [], auth_code, excerpt)
+        if proc.returncode != 0:
+            status = {
+                ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "auth_required",
+                ErrorClass.PERMANENT_UNAVAILABLE: "permanent_unavailable",
+            }.get(error.error_class, "network_failed")
+            return SubtitleFetchResult(status, [], error.error_code, excerpt)
+        # --ignore-no-formats-error can yield rc=0 even when YouTube served a bot check, fatal error, or video is unavailable.
+        if error.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+            return SubtitleFetchResult("auth_required", [], error.error_code, excerpt)
+        if error.error_class == ErrorClass.PERMANENT_UNAVAILABLE:
+            return SubtitleFetchResult("permanent_unavailable", [], error.error_code, excerpt)
+        if error.error_class == ErrorClass.SYSTEM_FATAL and error.error_code != "UNCLASSIFIED_ERROR":
+            return SubtitleFetchResult("network_failed", [], error.error_code, excerpt)
+        return None
+
+    def fetch_subtitles_via_ytdlp(
+        self,
+        canonical_url: str,
+        tmp_dir: Path,
+        *,
+        cancel_event=None,
+        sub_info: dict[str, Any] | None = None,
+    ) -> SubtitleFetchResult:
+        """Two-pass subtitle fetch: manual subs first, then single native auto-caption without mass translations."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        for old in tmp_dir.glob("sub_*.vtt"):
-            old.unlink()
+        _cleanup_sub_temp_files(tmp_dir)
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
         out_tmpl = str(tmp_dir / "sub_%(id)s.%(ext)s")
-        cmd = [
-            str(ytdlp_bin),
-            *self.build_ytdlp_base_args(),
-            "--ignore-no-formats-error",
-            "--skip-download",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-langs",
-            "zh.*,en.*,ja.*",
-            "--sub-format",
-            "vtt",
-            "-o",
-            out_tmpl,
-            canonical_url,
-        ]
+
+        def _has_vtt(_proc=None) -> bool:
+            return any(p.is_file() and p.stat().st_size > 0 for p in tmp_dir.glob("sub_*.vtt"))
+
         try:
-            proc = self._execute(cmd, 60, cancel_event, 30, tmp_dir)
+            # Fast single-request path when caller already fetched info.json / -J metadata.
+            if sub_info is not None:
+                lang_key, is_manual = _select_single_auto_sub_lang(sub_info)
+                if not lang_key:
+                    return SubtitleFetchResult("no_tracks")
+                sub_flag = "--write-subs" if is_manual else "--write-auto-subs"
+
+                def _build_direct(use_cookies: bool, player_client: str | None) -> list[str]:
+                    return [
+                        str(ytdlp_bin),
+                        *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client),
+                        "--ignore-no-formats-error",
+                        "--skip-download",
+                        sub_flag,
+                        "--sub-langs",
+                        lang_key,
+                        "--sub-format",
+                        "vtt",
+                        "-o",
+                        out_tmpl,
+                        canonical_url,
+                    ]
+
+                proc = self._execute_with_cookie_fallback(
+                    _build_direct,
+                    timeout=60,
+                    cancel_event=cancel_event,
+                    stall=30,
+                    output=tmp_dir,
+                    has_output_fn=_has_vtt,
+                    inspect_success_for_auth=True,
+                )
+                vtt_res = self._read_and_clean_vtt(tmp_dir, preferred_lang=lang_key)
+                if vtt_res is not None:
+                    return vtt_res
+                fail_res = self._classify_subtitle_failure(proc)
+                return fail_res if fail_res is not None else SubtitleFetchResult("no_tracks")
+
+            # Pass 1: Fetch manual subtitles only + write info.json (avoids auto-translation HTTP 429 storms).
+            def _build_pass1(use_cookies: bool, player_client: str | None) -> list[str]:
+                return [
+                    str(ytdlp_bin),
+                    *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client),
+                    "--ignore-no-formats-error",
+                    "--skip-download",
+                    "--write-subs",
+                    "--sub-langs",
+                    _MANUAL_SUB_LANG_QUERY,
+                    "--sub-format",
+                    "vtt",
+                    "--write-info-json",
+                    "-o",
+                    out_tmpl,
+                    canonical_url,
+                ]
+
+            proc1 = self._execute_with_cookie_fallback(
+                _build_pass1,
+                timeout=60,
+                cancel_event=cancel_event,
+                stall=30,
+                output=tmp_dir,
+                has_output_fn=_has_vtt,
+                inspect_success_for_auth=True,
+            )
+            vtt_res1 = self._read_and_clean_vtt(tmp_dir)
+            if vtt_res1 is not None:
+                return vtt_res1
+
+            fail_res1 = self._classify_subtitle_failure(proc1)
+            if fail_res1 is not None:
+                return fail_res1
+
+            # Pass 2: Read info.json and fetch at most one native auto-caption track (never cross-lang translations).
+            info_files = sorted(tmp_dir.glob("sub_*.info.json"))
+            if not info_files:
+                return SubtitleFetchResult("no_tracks")
+            try:
+                info_data = json.loads(info_files[0].read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError) as exc:
+                return SubtitleFetchResult(
+                    "parse_failed",
+                    error_code="MEDIA_CORRUPT_FINAL",
+                    raw_excerpt=scrub_sensitive_text(f"info.json 解析失败：{type(exc).__name__}: {exc}")[:400],
+                )
+            lang_key, is_manual = _select_single_auto_sub_lang(info_data)
+            if not lang_key:
+                return SubtitleFetchResult("no_tracks")
+            sub_flag = "--write-subs" if is_manual else "--write-auto-subs"
+
+            def _build_pass2(use_cookies: bool, player_client: str | None) -> list[str]:
+                return [
+                    str(ytdlp_bin),
+                    *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client),
+                    "--ignore-no-formats-error",
+                    "--skip-download",
+                    sub_flag,
+                    "--sub-langs",
+                    lang_key,
+                    "--sub-format",
+                    "vtt",
+                    "-o",
+                    out_tmpl,
+                    canonical_url,
+                ]
+
+            proc2 = self._execute_with_cookie_fallback(
+                _build_pass2,
+                timeout=60,
+                cancel_event=cancel_event,
+                stall=30,
+                output=tmp_dir,
+                has_output_fn=_has_vtt,
+                inspect_success_for_auth=True,
+            )
+            vtt_res2 = self._read_and_clean_vtt(tmp_dir, preferred_lang=lang_key)
+            if vtt_res2 is not None:
+                return vtt_res2
+            fail_res2 = self._classify_subtitle_failure(proc2)
+            return fail_res2 if fail_res2 is not None else SubtitleFetchResult("no_tracks")
         except TimeoutError as exc:
             err_info = classify_error(exc, "youtube")
-            return SubtitleFetchResult("network_failed", error_code=err_info.error_code, raw_excerpt=scrub_sensitive_text(str(exc))[:400])
-        if proc.returncode != 0:
-            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
-            error = classify_error(merged, "youtube")
-            status = {ErrorClass.AUTH_OR_VERIFICATION_REQUIRED: "auth_required",
-                      ErrorClass.PERMANENT_UNAVAILABLE: "permanent_unavailable"}.get(error.error_class, "network_failed")
-            excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
-            return SubtitleFetchResult(status, [], error.error_code, excerpt)
-        vtt_files = sorted(tmp_dir.glob("sub_*.vtt"))
-        if not vtt_files:
-            return SubtitleFetchResult("no_tracks")
-        raw_vtt = vtt_files[0].read_text(encoding="utf-8", errors="replace")
-        for f in vtt_files:
-            f.unlink()
-        segments = clean_overlapping_subtitles(raw_vtt)
-        return (SubtitleFetchResult("ok", segments) if segments else
-                SubtitleFetchResult("parse_failed", error_code="MEDIA_CORRUPT_FINAL"))
+            return SubtitleFetchResult(
+                "network_failed",
+                error_code=err_info.error_code,
+                raw_excerpt=scrub_sensitive_text(str(exc))[:400],
+            )
+        finally:
+            _cleanup_sub_temp_files(tmp_dir)
 
     def resolve_single(
         self,
@@ -464,14 +1146,22 @@ class YouTubeAdapter(PlatformAdapter):
                 resolved.creator_slug = creator_slug
             return resolved
         options = {"cancel_event": cancel_event} if cancel_event else {}
-        info = _call_compatible(self._run_ytdlp_json, ["-J", "--skip-download", target.canonical_url], **options)
+        info = _call_compatible(
+            self._run_ytdlp_json,
+            ["-J", "--ignore-no-formats-error", "--skip-download", target.canonical_url],
+            **options,
+        )
         work = self._info_to_work(info, domain=domain, creator_slug=creator_slug)
         if not work.subtitles:
             import tempfile
 
             with tempfile.TemporaryDirectory(prefix="cf_yt_sub_") as td:
+                sub_opts = dict(options)
+                sub_params = inspect.signature(self.fetch_subtitles_via_ytdlp).parameters
+                if "sub_info" in sub_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sub_params.values()):
+                    sub_opts["sub_info"] = info
                 result = _normalize_subtitle_fetch_result(
-                    _call_compatible(self.fetch_subtitles_via_ytdlp, target.canonical_url, Path(td), **options))
+                    _call_compatible(self.fetch_subtitles_via_ytdlp, target.canonical_url, Path(td), **sub_opts))
                 if result.status == "auth_required":
                     detail = f"{result.error_code}: {result.raw_excerpt}" if result.raw_excerpt else result.error_code
                     raise VerificationRequiredError(detail)
@@ -487,27 +1177,51 @@ class YouTubeAdapter(PlatformAdapter):
                 work.subtitles = result.segments
         return work
 
-    def download_media(self, canonical_url: str, dest_dir: Path, *, item_id: str, cancel_event=None) -> Path:
-        """Download video into dest_dir using yt-dlp under ProcessTreeManager."""
+    def download_media(
+        self,
+        canonical_url: str,
+        dest_dir: Path,
+        *,
+        item_id: str,
+        audio_only: bool = False,
+        cancel_event=None,
+    ) -> Path:
+        """Download audio-only or merged video into dest_dir using yt-dlp under ProcessTreeManager."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
         out_tmpl = str(dest_dir / f"{item_id}.%(ext)s")
-        cmd = [
-            str(ytdlp_bin),
-            *self.build_ytdlp_base_args(),
-            "-f",
-            "mp4/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
-            "-o",
-            out_tmpl,
-            canonical_url,
-        ]
-        proc = self._execute(cmd, 420, cancel_event, 45, dest_dir)
+        fmt_args = (
+            ["-f", "ba[ext=m4a]/ba/b"]
+            if audio_only
+            else ["-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b", "--merge-output-format", "mp4"]
+        )
+
+        def _build_dl(use_cookies: bool, player_client: str | None) -> list[str]:
+            return [
+                str(ytdlp_bin),
+                *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client),
+                *fmt_args,
+                "-o",
+                out_tmpl,
+                canonical_url,
+            ]
+
+        proc = self._execute_with_cookie_fallback(
+            _build_dl,
+            timeout=420,
+            cancel_event=cancel_event,
+            stall=45,
+            output=dest_dir,
+            has_output_fn=lambda p: p.returncode == 0 and _find_downloaded_media(dest_dir, item_id, audio_only=audio_only) is not None,
+            inspect_success_for_auth=True,
+        )
         if proc.returncode != 0:
             merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            auth_hit, _ = _has_auth_signal(merged)
             cls_err = classify_error(merged, "youtube")
             excerpt = _extract_error_excerpt(proc.stdout, proc.stderr, max_len=400)
             msg = format_ytdlp_error(proc.returncode, proc.stdout, proc.stderr, action="下载视频失败")
-            if cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+            if auth_hit or cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
                 raise VerificationRequiredError(msg, cursor={"canonical_url": canonical_url})
             raise StructuredPlatformError(
                 msg,
@@ -515,11 +1229,24 @@ class YouTubeAdapter(PlatformAdapter):
                 error_class=cls_err.error_class.value,
                 raw_excerpt=excerpt,
             )
-        matches = sorted(dest_dir.glob(f"{item_id}.*"))
-        media_files = [m for m in matches if m.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")]
-        if not media_files:
+        found = _find_downloaded_media(dest_dir, item_id, audio_only=audio_only)
+        if found is None:
+            merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()
+            if merged:
+                auth_hit, _ = _has_auth_signal(merged)
+                cls_err = classify_error(merged, "youtube")
+                msg = format_ytdlp_error(0, proc.stdout, proc.stderr, action="下载视频失败")
+                if auth_hit or cls_err.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED:
+                    raise VerificationRequiredError(msg, cursor={"canonical_url": canonical_url})
+                if cls_err.error_class in (ErrorClass.PERMANENT_UNAVAILABLE, ErrorClass.ITEM_RETRYABLE, ErrorClass.SYSTEM_FATAL):
+                    raise StructuredPlatformError(
+                        msg,
+                        error_code=cls_err.error_code,
+                        error_class=cls_err.error_class.value,
+                        raw_excerpt=_extract_error_excerpt(proc.stdout, proc.stderr, max_len=400),
+                    )
             raise FileNotFoundError(f"yt-dlp 执行完成但未在 {dest_dir} 找到媒体文件。")
-        return media_files[0]
+        return found
 
     def parse_subtitle_text(self, raw_vtt: str) -> list[SubtitleSegment]:
         return clean_overlapping_subtitles(raw_vtt)

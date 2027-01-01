@@ -58,7 +58,7 @@ its own upstream license.
 ## Complete Locked Python Dependency Inventory (57 Packages)
 
 The table below matches `scripts/portable_build_lock.json` (`schema_version: 2`,
-`app_version: "1.1.3"`) and `app/BUILD_MANIFEST.json` inside the Windows
+`app_version: "1.1.4"`) and `app/BUILD_MANIFEST.json` inside the Windows
 portable release archive 1:1.
 
 | # | Package | Locked Version | License |

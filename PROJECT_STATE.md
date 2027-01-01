@@ -1,15 +1,15 @@
-# PROJECT_STATE · YB-Distill (`v1.1.3` 正式发布基线)
+# PROJECT_STATE · YB-Distill (`v1.1.4` 正式发布基线)
 
 - **项目名称**：`YB-Distill`（元宝视频知识蒸馏工坊）
 - **出品方**：`D² Lab` (`328608614+D2-Lab7@users.noreply.github.com`)
-- **当前正式发布基线**：`v1.1.3`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`main` 分支，`Latest` Release）
-- **正式便携包（`v1.1.3`）**：`dist/YB-Distill-v1.1.3-win64-portable.zip`
-  - **体积**：`397.88 MB`（`417,206,930 bytes`，低于 `500 MB` 硬上限）
-  - **SHA-256**：`ff9f853c9d50f2f18876ef8c5fa40ade900751c49672e0ddb20c8600825732d7`
+- **当前正式发布基线**：`v1.1.4`（公开仓库 `D2-Lab7/YB-Distill`，`visibility: PUBLIC`，`main` 分支，`Latest` Release）
+- **正式便携包（`v1.1.4`）**：`dist/YB-Distill-v1.1.4-win64-portable.zip`
+  - **体积**：`397.89 MB`（`417,216,251 bytes`，低于 `500 MB` 硬上限）
+  - **SHA-256**：`cdd66e10a7ea6264aec0914ba58938aa2346f008399b4d88920282c437a29fcc`
   - **增强内存扫描**：零 `.pyc/.pyo/__pycache__`、零 `user_data/` 残留、零宿主机绝对路径/用户名、零密钥残留（`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS`, `third_party_build_refs=54`）
-- **正式标准安装包（`v1.1.3`；Inno Setup 6.7.4）**：`dist/YB-Distill-v1.1.3-win64-setup.exe`
-  - **体积**：`347.88 MB`（`364,780,350 bytes`，低于 `500 MB` 硬上限）
-  - **SHA-256**：`c9d0ff2caf667af3d603dec399e9b690eaff6c2bf74e575f1f2207c56cde18de`
+- **正式标准安装包（`v1.1.4`；Inno Setup 6.7.4）**：`dist/YB-Distill-v1.1.4-win64-setup.exe`
+  - **体积**：`347.89 MB`（`364,789,409 bytes`，低于 `500 MB` 硬上限）
+  - **SHA-256**：`09a401e85b6bb86df5ee418bd8c0609ad4d6fcb8e8ed55a78018d7f1cf48f92a`
   - **编译链**：官方签名版 `Inno Setup 6.7.4`（免提权便携提取至 `.tools/InnoSetup6/ISCC.exe`，`PrivilegesRequired=lowest`，`AppId={{8D27B110-D207-4B7A-9E11-D2LAB7YBDIST}`）
 - **本地启动入口**：仓库根目录 `本地热测启动.bat` / `run_dev.bat`（默认独立桌面窗口；支持 `--restart` 三要素核验平滑重启与 `--headless-server`）
 - **许可证**：`MIT License` + `Anti-Anthropic / No-Claude-Training Exclusion Clause`（见根目录 `LICENSE`、`ai.txt` 与 `THIRD_PARTY_NOTICES.md`；随包附带 `app/licenses/DENO_LICENSE.txt`）
@@ -28,14 +28,16 @@
 
 ---
 
-## 2. `v1.1.3` 核心交付摘要（正式发布态）
+## 2. `v1.1.4` 核心交付摘要（正式发布态）
 
-1. **YouTube EJS 挑战求解与内置 JS 运行时（`deno.exe v2.9.10` + `yt-dlp-ejs==0.9.0`）**：前置含中文与空格路径真机基准对比 `QuickJS-ng v0.19.0`（纯求解 `6.332s`，超 3s 阈值）与 `Deno v2.9.10`（纯求解 `0.747s`，零警告零截断、结果逐字符一致），最终锁定 `Deno v2.9.10` 并随包交付 `app/licenses/DENO_LICENSE.txt`。`paths.py` 提供 `resolve_js_runtime()` 与单键 canonical `PATH` 注入；`YouTubeAdapter` 始终显式传 `--no-js-runtimes` 并按需挂载 `--js-runtimes`，字幕直通附带 `--ignore-no-formats-error`。
-2. **修复三处吞错链、持久化脱敏日志与单条错误防误熔断**：`security.py` 新增不破坏 `%s` 模板及 `LogRecord` 的 `ScrubbingFormatter` 与 `RotatingFileHandler`（`user_data/logs/app_runtime.log`，`5 MB x 3`），对象层递归脱敏确保 JSON/YAML 结构合法；新增 `StructuredPlatformError` 与 `ErrorClass.ITEM_RETRYABLE`（`YT_FORMAT_UNAVAILABLE` 与单条 `n challenge` 警告不误停同批次后续 `pending` 视频，且清零瞬态连续计数）；`job_engine.py` 在 `subtitle_fetch` / `media_download` / `asr_transcribe` / `visual_extract` 阶段同步回写 `capture_job_items.last_stage` 并写脱敏异常栈；前端战报明细与最近记录优先渲染中英本地化说明与简短脱敏摘要。
-3. **脱敏诊断包原生另存为 + 内存直返零残留 + 诊断内容增强**：`DesktopBridge.save_export_file("diagnostics")` 接入 Windows `SaveFileDialog`（取消静默不弹成功 Toast，不依赖语料库目录在线），HTTP `/api/diagnostics/export` 改为内存 `Response` 直返（零 `tmp` 泄漏，允许恢复态带鉴权导出），启动恢复清理遗留 `diagnostics_redacted_*.zip`，诊断包纳入脱敏 `app_runtime.log` 与只读 `recent_failures.json`。
-4. **顶栏显卡短型号直观展示与 `auto` 模式缺 CUDA 动态库自动降级 CPU**：`hardware.py` 与 `whisper_engine.py` 统一覆盖 `cublas(Lt)64_12`、`cudnn_*64_[89]`、`cudart64_12`、`nvrtc64_12` 分库缺失探测与运行时异常捕获，支持 `CUDA_PATH` 可信目录与 `cuda_compute_type` 一致性，`auto` 模式平滑降级 `cpu (int8)` 并记录短期降级状态，强制 `cuda` 模式 Fail-Loud 报 `CUDA_RUNTIME_MISSING`；顶栏 `#chipGpu` 限宽防折行，`tokens.css` 严格 `0 diff`。
+1. **YouTube 两阶段精准单轨字幕提取（根治 `HTTP 429` 自动翻译风暴）**：Pass 1 仅拉取人工字幕并落盘 `info.json`（同调用副语种 `429` 仍保留并按优先级逐个解析有效主 VTT）；Pass 2 剔除复合翻译键及含 `tlang=` URL 的翻译轨，仅拉取唯一原生 `*-orig` 自动字幕（`info.json` 损坏按 Fail-Loud 返回 `parse_failed`）。
+2. **失效/轮换 Cookie 隔离副本防篡改与 `web_embedded` 无感免登回退**：`yt-dlp` 仅接收一次性临时副本（复制失败报 `YT_COOKIE_SNAPSHOT_FAILED` Fail-Loud，绝不直传原文件）；健康状态仅检查可信 `stderr`，检出轮换失效立即标记 `expired` 并跳过后续失效凭证，同时自动以无 Cookie + `youtube:player_client=web_embedded,android_vr,ios,mweb,tv` 回退重试 1 次；独立检测 `rc=0` 软认证警告（含与 JS 警告混合、分页空响应及媒体零产物），禁止盲进 `download_media`。
+3. **错误摘要 `ERROR:` 优先与媒体分流升级**：重构 `_build_priority_error_summary()` 独立分层显式 `ERROR:`、认证警告与普通警告并保留头部原因；`security.py` 增补 URL `pot`/`sig` 及 JSON 复数 `"cookies"` 脱敏；`download_media` 按需切换 `audio_only` 与合并视频流并过滤 `.f137.mp4` 中间轨，纯音轨遇低人声 `visual_only` 时抛出 `VisualOnlyNeedsVideoError` 由引擎补下视频流提取关键帧并归档原片。
+4. **Whisper 下载超时预算与实时阶段透传**：未缓存模型增加 `600s` 下载预算并按目标模型缓存目录增长动态续期，下载期停滞检测独立于音频时长，CUDA 运行时回退 CPU 自动延展推理预算；`ActiveWorkRegistry`、`/api/system/status` 与 `/api/jobs/{job_id}` 排除 `dispatch:` 占位项并透传 `active_item_stage`/`active_model_id`，`i18n.js` 完整对称补充子阶段文案，`tokens.css` 严格 `0 diff`。
 
-### `v1.1.2` / `v1.1.1` / `v1.1.0` 已发布基线摘要
+### `v1.1.3` / `v1.1.2` / `v1.1.1` / `v1.1.0` 已发布基线摘要
+
+- **`v1.1.3`**：YouTube EJS 挑战求解（内置 `deno.exe v2.9.10` + `yt-dlp-ejs==0.9.0`）、持久化脱敏日志（`app_runtime.log`）、脱敏诊断包桌面原生另存为 + 内存直返、顶栏显卡短型号与 `auto` 缺 CUDA 动态库自动降级 CPU。
 
 - **`v1.1.2`**：YouTube 双通道登录引导闭环（方式一弹窗登录 + Passkey/`g.co/sc` 动态分流条，方式二浏览器插件直达 + 五级 `cookies.txt` 校验 + 冻结上下文自动续跑）、全仓零 Emoji 门禁与 Gate 5 隔离沙盒验收。
 
@@ -44,20 +46,21 @@
 
 ---
 
-## 3. `v1.1.3` 正式发布验证与审计汇总
+## 3. `v1.1.4` 正式发布验证与审计汇总
 
 | 门禁项 | 实测结果 |
 | --- | --- |
-| `v1.1.3` 静态门禁（`tokens.css` `0 diff`、`node --check`、版本 `1.1.3`、57 锁定包 + Deno `2.9.10`、全仓零 Emoji、隐私扫描、PS AST） | `PASS` |
-| `v1.1.3` 宿主机全量 `pytest -q`（含 `test_v113_ejs_logging_diag_cuda.py` 与 Playwright 端到端断言） | **`463 passed` (`184.03s`, `FINAL_PYTEST_RC=0`, `PYC_COUNT=0`)** |
-| `v1.1.3` Codex 独立只读审计（Standard 1x，`high`） | 检出 **0 P0 / 4 P1 / 11 P2 / 4 P3** -> 全部 P1/P2/关键 P3 当轮修净并补齐确定性回归测试，全量 `pytest` 463 项全绿（`codex_v113_rc_audit.md`） |
-| `v1.1.3` 便携包构建与增强内存扫描（`build_portable.ps1`） | `417,206,930 bytes`（`397.88 MB`），`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS`, `third_party_build_refs=54` |
-| `v1.1.3` 标准安装包构建（`build_installer.ps1`） | `364,780,350 bytes`（`347.88 MB`），Inno Setup 6.7.4，`BUILD_INSTALLER_OK`（57 包、3 桥接 DLL、FFmpeg/FFprobe、`deno.exe`、`DENO_LICENSE.txt`、FTS5） |
-| Gate 4 桌面模式净室 + EJS/Deno + C26 真 `v1.0.2 -> v1.1.3` 升级 | **`ALL_PASS`**（报告 `20270101T134542Z`，`deno-2.9.10`、`yt_dlp_ejs=0.9.0`、`jsc_provider_available=true`、`uv=2`、`integrity_check=ok`） |
-| Gate 4 无头模式净室 + EJS/Deno + C26 真 `v1.0.2 -> v1.1.3` 升级 | **`ALL_PASS`**（报告 `20270101T134628Z`，`deno-2.9.10`、`yt_dlp_ejs=0.9.0`、`jsc_provider_available=true`、`uv=2`、`integrity_check=ok`） |
-| Gate 5 标准安装包六步全生命周期与真 `v1.1.2 -> v1.1.3` 跨版升级净室 | **`ALL_PASS`**（隔离沙盒 `AppId` 孪生模式 `GATE5TEST113`，报告 `2027-01-01T13:51:17Z`：Step 1–6 全通过，宿主机真实生产安装 `v1.1.2` 原封未动，沙盒注册表零残留） |
+| `v1.1.4` 静态门禁（`tokens.css` `0 diff`、`node --check`、版本 `1.1.4`、57 锁定包 + Deno `2.9.10`、全仓零 Emoji、`i18n` 对称、隐私扫描） | `PASS` |
+| `v1.1.4` 打包版实网端到端真抓（Gate A 单条字幕 `G0KyXGaFbXY` + Gate B 零字幕 `wwIt5ZvROrs` + Gate C 主页 `@NicoGrowthz` 3 条 + 真人声 `jNQXAC9IVRw` Whisper） | **`ALL_PASS`**（5/5 真实落盘 `.md`，零失败零挂起；Post-Codex 终版包复验 `G0KyXGaFbXY` `28,679 bytes`、`sha_unchanged=True`） |
+| `v1.1.4` 宿主机全量 `pytest -q`（含 `test_v114_youtube_resilience.py` 与 Playwright 断言） | **`474 passed` (`186.14s`, `rc=0`, `PYC_COUNT=0`)** |
+| `v1.1.4` Codex 独立只读审计（Standard 1x，`high`） | 检出 **0 P0 / 4 P1 / 8 P2 / 2 P3** -> 全部 P1/P2 与 `THIRD_PARTY_NOTICES.md` 版本同步当轮修净并补齐确定性回归测试，全量 `pytest` 474 项全绿（`codex_v114_rc_audit.md`） |
+| `v1.1.4` 便携包构建与增强内存扫描（`build_portable.ps1`） | `417,216,251 bytes`（`397.89 MB`），`ZIP_CLEAN_ZERO_PYC_ZERO_PATHS_ZERO_SECRETS`, `third_party_build_refs=54` |
+| `v1.1.4` 标准安装包构建（`build_installer.ps1`） | `364,789,409 bytes`（`347.89 MB`），Inno Setup 6.7.4，`BUILD_INSTALLER_OK` |
+| Gate 4 桌面模式净室 + EJS/Deno + C26 真 `v1.0.2 -> v1.1.4` 升级 | **`ALL_PASS`**（报告 `20270101T232224Z`） |
+| Gate 4 无头模式净室 + EJS/Deno + C26 真 `v1.0.2 -> v1.1.4` 升级 | **`ALL_PASS`**（报告 `20270101T232310Z`） |
+| Gate 5 标准安装包六步全生命周期与真 `v1.1.3 -> v1.1.4` 跨版升级净室 | **`ALL_PASS`**（隔离沙盒 `AppId` `GATE5TEST114`：Step 1–6 全通过，零残留沙盒键） |
 | 临时沙盒、注册表与测试进程清理 | 零残留沙盒键、零残留目录、零残留测试进程、零 `.pyc` |
-| 原自用对照仓只读隔离 | 未触碰（仅只读核验时间戳） |
+| 原自用对照仓只读隔离 | 未触碰 |
 
 ---
 

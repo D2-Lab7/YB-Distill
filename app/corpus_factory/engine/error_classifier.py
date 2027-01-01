@@ -82,7 +82,7 @@ _RULES = (
         "DY_ITEM_PRIVATE": r"私密作品|作品.*私密",
     }),
     (ErrorClass.AUTH_OR_VERIFICATION_REQUIRED, {
-        "YT_COOKIES_EXPIRED": r"cookies?.{0,55}(?:expired|no longer valid|已失效|过期)|invalid cookies",
+        "YT_COOKIES_EXPIRED": r"cookies?.{0,80}(?:expired|no longer valid|rotated(?: in the browser)?|已失效|过期)|invalid cookies",
         "DY_LINK_EXPIRED_403": r"直链已失效|HTML 验证页",
         "YT_BOT_OR_LOGIN": r"sign in|not a bot|login required|use --cookies|人机校验",
         "DY_CAPTCHA_OR_LOGIN": r"captcha|滑块|需人工验证|请登录",

@@ -51,6 +51,8 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"""(?i)(webSocketDebuggerUrl["']?\s*[:=]\s*["']?)[^"'\s,}]+"""), r"\1****"),
     (re.compile(r"(?i)(--remote-debugging-port=)\d+"), r"\1****"),
     (re.compile(r"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n]+)"), r"\1****"),
+    (re.compile(r"""(?i)("cookies"\s*:\s*)(\[[^\]]*\]|\{[^}]*\}|"[^"]*")"""), r"\1****"),
+    (re.compile(r"""(?i)([?&](?:pot|sig|lsig|signature|auth|token|api[_-]?key|access_token)=)[^&\s"'<>]+"""), r"\1****"),
     (
         re.compile(
             r"""((?:SAPISID|__Secure-[13]PAPISID|__Secure-[13]PSID(?:TS|CC)?|LOGIN_INFO|HSID|SSID|APISID|(?<![A-Za-z0-9_])SID)["']?\s*[:=\t]\s*["']?)([^"'\s,;}\r\n]+)""",

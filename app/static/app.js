@@ -1454,13 +1454,28 @@
       $("creatorProgressStats").textContent = `${done} / ${tot}`;
       cFill.classList.remove("indeterminate");
       cFill.style.width = `${pct}%`;
-      $("creatorProgressDetail").textContent = t("batch.progress_running", {
+      let detailLine = t("batch.progress_running", {
         done,
         tot,
         ok: okN,
         skip: skipEx + skipPerm,
         fail: failRet + Number(job.failed_fatal_count || 0),
       });
+      if (st === "running") {
+        const runningItem = (state.activeJobItems || []).find((it) => it && it.status === "running" && it.last_stage);
+        const liveStage = String(job.active_item_stage || (runningItem ? runningItem.last_stage : "") || "");
+        if (liveStage) {
+          const stKey = `stage.${liveStage}`;
+          const dict = (window.YB_I18N && window.YB_I18N[state.lang]) || {};
+          if (dict[stKey]) {
+            const curModel = String(job.active_model_id || (state.settings && state.settings.compute && state.settings.compute.whisper_model) || "");
+            detailLine += ` · ${t(stKey, { model: curModel })}`;
+          }
+          const dlAlert = $("creatorWhisperDlAlert");
+          if (dlAlert) dlAlert.classList.toggle("hidden", liveStage !== "whisper_downloading");
+        }
+      }
+      $("creatorProgressDetail").textContent = detailLine;
     } else if (TERMINAL_JOB_STATUSES.has(st)) {
       $("creatorProgressStats").textContent = `${done} / 0`;
       cFill.classList.remove("indeterminate");
