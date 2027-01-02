@@ -32,14 +32,14 @@ _VALID_SEED_COOKIES = (
 
 def test_v112_version_authority_and_lockfile_unchanged() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "1.1.4"
+    assert __version__ == "1.1.5"
     pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.4"' in pyproj
+    assert 'version = "1.1.5"' in pyproj
     index_html = (repo_root / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert index_html.count("?v=1.1.4") == 4
-    assert "?v=1.1.3" not in index_html
+    assert index_html.count("?v=1.1.5") == 4
+    assert "?v=1.1.4" not in index_html
     lock = json.loads((repo_root / "scripts" / "portable_build_lock.json").read_text(encoding="utf-8"))
-    assert lock["app_version"] == "1.1.4"
+    assert lock["app_version"] == "1.1.5"
     assert len(lock["packages"]) == 57
 
 

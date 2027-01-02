@@ -497,12 +497,13 @@ class Win32SuspendedProcess:
     mode = "win32_job"
     unsettled = _UNSETTLED
 
-    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None):
+    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None, chunk_callback=None):
         if sys.platform != "win32" or ct.sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) != 144:
             raise OSError("需要 Win64 Job Object 支持")
         self.cmd = list(cmd)
         self.tmp_dir = tmp_dir
         self.progress_callback = progress_callback
+        self.chunk_callback = chunk_callback
         self.hJob = self.hProcess = self.hThread = self.out_r = self.err_r = None
         self.pid = self.returncode = None
         self.stdout_spill_path = None
@@ -632,6 +633,11 @@ class Win32SuspendedProcess:
                         self._stdout.extend(chunk)
                 if self.progress_callback:
                     self.progress_callback(channel, len(chunk))
+                if self.chunk_callback:
+                    try:
+                        self.chunk_callback(channel, chunk)
+                    except Exception:
+                        pass
             self._eof.add(channel)
         except Exception as exc:
             self._errors.append(f"{channel}: {exc!r}")
@@ -782,10 +788,11 @@ class DegradedManagedProcess:
 
     mode = "degraded_psutil_taskkill"
 
-    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None):
+    def __init__(self, cmd, *, cwd=None, env=None, tmp_dir=None, progress_callback=None, chunk_callback=None):
         self.cmd = list(cmd)
         self.tmp_dir = tmp_dir
         self.progress_callback = progress_callback
+        self.chunk_callback = chunk_callback
         self.hProcess = None
         self.hJob = None
         self.stdout_spill_path = None
@@ -837,6 +844,11 @@ class DegradedManagedProcess:
                         self._stdout.extend(chunk)
                 if self.progress_callback:
                     self.progress_callback(channel, len(chunk))
+                if self.chunk_callback:
+                    try:
+                        self.chunk_callback(channel, chunk)
+                    except Exception:
+                        pass
             self._eof.add(channel)
         except Exception as exc:
             self._errors.append(f"{channel}: {exc!r}")

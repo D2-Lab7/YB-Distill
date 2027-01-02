@@ -58,6 +58,14 @@ class RuntimePaths:
         return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
     @property
+    def cuda_runtime_dir(self) -> Path:
+        return self.cache_dir / "cuda12_runtime"
+
+    @property
+    def cuda_runtime_bin_dir(self) -> Path:
+        return self.cuda_runtime_dir / "bin"
+
+    @property
     def backups_dir(self) -> Path:
         return self.user_data_dir / "backups"
 
@@ -161,6 +169,22 @@ def apply_cache_env(paths: RuntimePaths, *, model_cache_dir: Path | None = None)
     for key, value in mapping.items():
         Path(value).mkdir(parents=True, exist_ok=True)
         os.environ[key] = value
+    from corpus_factory.hardware import activate_cuda_runtime_path
+
+    if paths.cuda_runtime_bin_dir.is_dir() and (paths.cuda_runtime_dir / "manifest.json").is_file():
+        activate_cuda_runtime_path(
+            paths.cuda_runtime_bin_dir,
+            base_dir=paths.user_data_dir,
+            force_invalidate=False,
+            require_manifest=True,
+        )
+    else:
+        activate_cuda_runtime_path(
+            paths.cuda_runtime_bin_dir,
+            base_dir=paths.user_data_dir,
+            force_invalidate=False,
+            require_manifest=False,
+        )
     return mapping
 
 

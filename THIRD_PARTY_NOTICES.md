@@ -44,6 +44,13 @@ its own upstream license.
 - **Deno (`app/bin/deno.exe`, `v2.9.10`)**: The full upstream MIT License text is
   bundled at `app/licenses/DENO_LICENSE.txt` inside every Windows release
   package (matching upstream `https://github.com/denoland/deno/blob/v2.9.10/LICENSE.md`).
+- **Optional NVIDIA CUDA 12 Runtime (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12`)**:
+  These proprietary NVIDIA runtime libraries are **not** bundled inside the
+  base YB-Distill installer or portable archive. They are downloaded on demand
+  only when the user explicitly triggers GPU acceleration in Settings, verified
+  via SHA-256 against PyPI/mirror metadata, and stored locally under
+  `user_data/cache/cuda12_runtime/` together with their upstream NVIDIA license
+  files (retained across upgrades).
 - **FFmpeg / FFprobe (`app/bin/ffmpeg.exe`, `app/bin/ffprobe.exe`)**: Prebuilt
   standalone static binaries compiled with `--enable-gpl --enable-version3`
   (without `--enable-nonfree`). The exact upstream banner (`N-130592-g2f9b44c128-20261223`),
@@ -58,7 +65,7 @@ its own upstream license.
 ## Complete Locked Python Dependency Inventory (57 Packages)
 
 The table below matches `scripts/portable_build_lock.json` (`schema_version: 2`,
-`app_version: "1.1.4"`) and `app/BUILD_MANIFEST.json` inside the Windows
+`app_version: "1.1.5"`) and `app/BUILD_MANIFEST.json` inside the Windows
 portable release archive 1:1.
 
 | # | Package | Locked Version | License |

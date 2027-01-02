@@ -666,6 +666,9 @@
       updateApiConnStatusBar();
       loadDistillOverview().catch(() => {});
     }
+    if (tabKey === "settings") {
+      refreshCudaRuntimeStatus().catch(() => {});
+    }
   }
 
   function syncDomainSelectElements() {
@@ -759,6 +762,125 @@
     return stripped.length > 18 ? stripped.slice(0, 17).trimEnd() + "…" : stripped;
   }
 
+  function updateCpuLargeModelHint() {
+    const hint = $("cpuLargeModelHint");
+    const sel = $("setWhisperModel");
+    if (!hint || !sel) return;
+    const hw = state._lastHardware || {};
+    const isCpuOnly = hw.gpu_present === false;
+    const modelVal = String(sel.value || "").trim().toLowerCase();
+    hint.classList.toggle("hidden", !(isCpuOnly && modelVal === "large-v3-turbo"));
+  }
+
+  function renderCudaInstallState(st) {
+    const box = $("cudaInstallProgressBox");
+    const fill = $("cudaInstallProgressFill");
+    const stats = $("cudaInstallProgressStats");
+    const detail = $("cudaInstallProgressDetail");
+    const btn = $("btnInstallCudaRuntime");
+    if (!box || !fill || !stats || !detail || !st) return;
+    const status = String(st.status || "idle");
+    const active = ["resolving", "downloading", "extracting", "verifying"].includes(status);
+    const pct = Math.max(0, Math.min(100, Number(st.progress_pct || 0)));
+    if (btn) {
+      btn.disabled = active;
+      btn.textContent = active ? t("settings.cuda_btn_installing") : t("settings.cuda_btn_install");
+    }
+    if (active || status === "error") {
+      box.classList.remove("hidden");
+      fill.classList.remove("indeterminate");
+      fill.classList.toggle("danger", status === "error");
+      fill.style.width = `${active ? Math.max(2, pct) : pct}%`;
+      stats.textContent = `${pct}%`;
+      detail.textContent = String(st.detail || st.error || "");
+    } else if (status === "ready") {
+      box.classList.add("hidden");
+      fill.classList.remove("danger");
+      fill.style.width = "100%";
+    } else {
+      box.classList.add("hidden");
+    }
+  }
+
+  function renderCudaComputeBanner(hw) {
+    const banner = $("cudaAccelBanner");
+    const txt = $("cudaAccelText");
+    const btn = $("btnInstallCudaRuntime");
+    if (!banner || !txt || !btn || !hw) return;
+    const missing = Boolean(
+      hw.gpu_present && !hw.cuda_ready && (hw.cuda_runtime_missing || /cublas|cudnn|CUDA 12/i.test(String(hw.cuda_detail || hw.warning || "")))
+    );
+    if (hw.gpu_present && hw.effective_device === "cuda" && hw.cuda_ready) {
+      const shortModel = String(hw.gpu_short_name || "").trim() || formatGpuShortModel(hw.gpu_name);
+      banner.classList.remove("hidden");
+      banner.classList.add("is-ready");
+      txt.textContent = t("settings.cuda_ready_banner", { model: shortModel || "GPU" });
+      btn.classList.add("hidden");
+      const box = $("cudaInstallProgressBox");
+      if (box && !state._cudaInstallActive) box.classList.add("hidden");
+    } else if (missing) {
+      banner.classList.remove("hidden", "is-ready");
+      txt.textContent = t("settings.cuda_need_install", { name: hw.gpu_name || "NVIDIA GPU" });
+      btn.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+      btn.classList.add("hidden");
+    }
+    updateCpuLargeModelHint();
+  }
+
+  function jumpToComputeSettings() {
+    switchTab("settings");
+    const card = $("settingsComputeCard");
+    if (card && typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    refreshCudaRuntimeStatus().catch(() => {});
+  }
+
+  function stopCudaInstallPolling() {
+    if (state._cudaPollTimer) {
+      clearTimeout(state._cudaPollTimer);
+      state._cudaPollTimer = null;
+    }
+  }
+
+  async function refreshCudaRuntimeStatus() {
+    const data = await (await apiFetch("/api/system/cuda-runtime/status")).json();
+    if (data.hardware) renderGpuChip(data.hardware);
+    const st = data.state || {};
+    state._cudaInstallActive = ["resolving", "downloading", "extracting", "verifying"].includes(String(st.status || ""));
+    renderCudaInstallState(st);
+    return data;
+  }
+
+  function startCudaInstallPolling() {
+    stopCudaInstallPolling();
+    const tick = async () => {
+      try {
+        const data = await refreshCudaRuntimeStatus();
+        const st = data.state || {};
+        const status = String(st.status || "idle");
+        if (["resolving", "downloading", "extracting", "verifying"].includes(status)) {
+          state._cudaPollTimer = setTimeout(tick, 500);
+          return;
+        }
+        state._cudaInstallActive = false;
+        if (status === "ready") {
+          const shortModel = (data.hardware && (data.hardware.gpu_short_name || formatGpuShortModel(data.hardware.gpu_name))) || "CUDA";
+          showToast(t("settings.cuda_install_ok", { model: shortModel }));
+          await refreshStatus().catch(() => {});
+        } else if (status === "error") {
+          showToast(t("settings.cuda_install_failed", { msg: st.error || st.detail || "unknown" }), true);
+        }
+      } catch (err) {
+        state._cudaInstallActive = false;
+        showToast(formatErr(err), true);
+      }
+    };
+    state._cudaPollTimer = setTimeout(tick, 400);
+  }
+
   function renderGpuChip(hw) {
     state._lastHardware = hw;
     const gpuChip = $("chipGpu");
@@ -772,19 +894,26 @@
         total: hw.vram_total_mb || 0,
       });
       gpuChip.className = "chip chip-ok";
+      gpuChip.removeAttribute("role");
+      gpuChip.removeAttribute("tabindex");
+    } else if (hw.gpu_present && (hw.cuda_runtime_missing || /cublas|CUDA 12/i.test(String(hw.cuda_detail || hw.warning || "")))) {
+      gpuChip.textContent = t("topbar.gpu_cpu_upgradable");
+      gpuChip.title = t("topbar.gpu_tooltip_cpu_fallback", {
+        name: hw.gpu_name || "NVIDIA GPU",
+      });
+      gpuChip.className = "chip chip-warn chip-upgradable";
+      gpuChip.setAttribute("role", "button");
+      gpuChip.setAttribute("tabindex", "0");
     } else {
       gpuChip.textContent = t("topbar.gpu_cpu");
-      if (hw.gpu_present && (hw.cuda_runtime_missing || /cublas|CUDA 12/i.test(String(hw.cuda_detail || hw.warning || "")))) {
-        gpuChip.title = t("topbar.gpu_tooltip_cpu_fallback", {
-          name: hw.gpu_name || "NVIDIA GPU",
-        });
-      } else {
-        gpuChip.title = t("topbar.gpu_tooltip_cpu", {
-          detail: hw.cuda_detail || hw.gpu_name || "CPU",
-        });
-      }
+      gpuChip.title = t("topbar.gpu_tooltip_cpu", {
+        detail: hw.cuda_detail || hw.gpu_name || "CPU",
+      });
       gpuChip.className = "chip";
+      gpuChip.removeAttribute("role");
+      gpuChip.removeAttribute("tabindex");
     }
+    renderCudaComputeBanner(hw);
   }
 
   function updateDouyinCapsuleUi(data) {
@@ -1170,19 +1299,25 @@
 
     if (running && task.task_kind === "single_capture") {
       sBox.classList.remove("hidden");
+      const activePct = Math.max(0, Math.min(99, Number(task.active_item_progress_pct || 0)));
       const tot = Number(task.total || 0);
       const cur = Math.max(0, Number(task.current || 0));
       const fill = $("singleProgressFill");
-      if (tot > 0 && cur > 0) {
-        $("singleProgressStats").textContent = `${Math.min(tot, cur)} / ${tot}`;
+      if (activePct > 0) {
+        $("singleProgressStats").textContent = `${activePct}%`;
         fill.classList.remove("indeterminate");
-        fill.style.width = `${Math.min(100, Math.round((Math.min(tot, cur) / tot) * 100))}%`;
+        fill.style.width = `${activePct}%`;
+      } else if (tot > 0 && cur > 0) {
+        const pct = Math.min(99, Math.round((Math.min(tot, cur) / tot) * 100));
+        $("singleProgressStats").textContent = `${Math.min(tot, cur)} / ${tot} (${pct}%)`;
+        fill.classList.remove("indeterminate");
+        fill.style.width = `${pct}%`;
       } else {
         $("singleProgressStats").textContent = "...";
         fill.style.width = "";
         fill.classList.add("indeterminate");
       }
-      $("singleProgressDetail").textContent = localMsg;
+      $("singleProgressDetail").textContent = String(task.active_item_detail || localMsg);
       $("singleWhisperDlAlert").classList.toggle("hidden", !isWhisperDl);
     } else if (!running && task.task_kind !== "single_capture") {
       $("singleWhisperDlAlert").classList.add("hidden");
@@ -1192,18 +1327,21 @@
       cBox.classList.remove("hidden");
       const tot = Number(task.total || 0);
       const cur = Number(task.current || 0);
+      const activePct = Math.max(0, Math.min(99, Number(task.active_item_progress_pct || 0)));
       const fill = $("creatorProgressFill");
       if (tot > 0) {
-        $("creatorProgressStats").textContent = `${Math.min(tot, cur)} / ${tot}`;
+        const smoothPct = Math.min(99, Math.round(((cur + activePct / 100) / tot) * 100));
+        $("creatorProgressStats").textContent = `${Math.min(tot, cur)} / ${tot} (${smoothPct}%)`;
         fill.classList.remove("indeterminate");
-        fill.style.width = `${Math.min(100, Math.round((cur / tot) * 100))}%`;
+        fill.style.width = `${smoothPct}%`;
       } else {
         $("creatorProgressStats").textContent = "...";
         fill.style.width = "";
         fill.classList.add("indeterminate");
       }
+      const liveDetail = String(task.active_item_detail || "");
       const detailSuffix = (state.lang !== "en" && task.detail) ? ` · ${task.detail}` : "";
-      $("creatorProgressDetail").textContent = `${localMsg}${detailSuffix}`;
+      $("creatorProgressDetail").textContent = liveDetail ? `${localMsg} · ${liveDetail}` : `${localMsg}${detailSuffix}`;
       $("creatorWhisperDlAlert").classList.toggle("hidden", !isWhisperDl);
     } else if (!running) {
       $("creatorWhisperDlAlert").classList.add("hidden");
@@ -1439,7 +1577,33 @@
     $("kpiSkippedPermanent").textContent = String(skipPerm);
     $("kpiFailedRetryable").textContent = String(failRet);
 
+    const harvestStatusEl = $("creatorHarvestStatus");
+    if (harvestStatusEl) {
+      if (st === "queued" || st === "discovering") {
+        harvestStatusEl.textContent = t("capture.harvest_scanning");
+      } else if (st === "running") {
+        harvestStatusEl.textContent = tot > 0
+          ? t("capture.harvest_consuming", { cur: Math.min(tot, done + 1), tot })
+          : t("batch.status_running");
+      } else if (st === "completed") {
+        harvestStatusEl.textContent = t("capture.harvest_done", { n: okN });
+      } else if (st === "completed_with_issues") {
+        harvestStatusEl.textContent = t("capture.harvest_done_issues", {
+          ok: okN,
+          fail: failRet + Number(job.failed_fatal_count || 0),
+        });
+      } else if (st === "cancelled") {
+        harvestStatusEl.textContent = t("capture.harvest_cancelled");
+      } else if (st === "failed_fatal") {
+        harvestStatusEl.textContent = t("capture.harvest_fatal");
+      } else if (["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted", "pausing"].includes(st)) {
+        harvestStatusEl.textContent = t("capture.harvest_paused", { msg: t(`batch.status_${st}`) });
+      }
+    }
+
     const cFill = $("creatorProgressFill");
+    const activeItemPct = Math.max(0, Math.min(99, Number(job.active_item_progress_pct || 0)));
+    const activeItemDetail = String(job.active_item_detail || "").trim();
     if (st === "discovering" || st === "queued") {
       $("creatorProgressStats").textContent = `${tot}`;
       cFill.style.width = "";
@@ -1450,8 +1614,10 @@
         dup: Number(job.page_duplicate_count || 0),
       });
     } else if (tot > 0) {
-      const pct = Math.min(100, Math.round((done / tot) * 100));
-      $("creatorProgressStats").textContent = `${done} / ${tot}`;
+      const pct = TERMINAL_JOB_STATUSES.has(st)
+        ? Math.min(100, Math.round((done / tot) * 100))
+        : Math.min(99, Math.round(((done + (st === "running" ? activeItemPct / 100 : 0)) / tot) * 100));
+      $("creatorProgressStats").textContent = `${done} / ${tot} (${pct}%)`;
       cFill.classList.remove("indeterminate");
       cFill.style.width = `${pct}%`;
       let detailLine = t("batch.progress_running", {
@@ -1464,16 +1630,21 @@
       if (st === "running") {
         const runningItem = (state.activeJobItems || []).find((it) => it && it.status === "running" && it.last_stage);
         const liveStage = String(job.active_item_stage || (runningItem ? runningItem.last_stage : "") || "");
-        if (liveStage) {
+        if (activeItemDetail) {
+          detailLine += ` · ${activeItemDetail}`;
+        } else if (liveStage) {
           const stKey = `stage.${liveStage}`;
           const dict = (window.YB_I18N && window.YB_I18N[state.lang]) || {};
           if (dict[stKey]) {
             const curModel = String(job.active_model_id || (state.settings && state.settings.compute && state.settings.compute.whisper_model) || "");
             detailLine += ` · ${t(stKey, { model: curModel })}`;
           }
-          const dlAlert = $("creatorWhisperDlAlert");
-          if (dlAlert) dlAlert.classList.toggle("hidden", liveStage !== "whisper_downloading");
         }
+        const dlAlert = $("creatorWhisperDlAlert");
+        if (dlAlert) dlAlert.classList.toggle("hidden", liveStage !== "whisper_downloading");
+      } else {
+        const dlAlert = $("creatorWhisperDlAlert");
+        if (dlAlert) dlAlert.classList.add("hidden");
       }
       $("creatorProgressDetail").textContent = detailLine;
     } else if (TERMINAL_JOB_STATUSES.has(st)) {
@@ -1696,6 +1867,15 @@
         await loadDistillOverview();
         if (job.status === "completed") {
           $("creatorHarvestStatus").textContent = t("capture.harvest_done", { n: job.succeeded_count || 0 });
+        } else if (job.status === "completed_with_issues") {
+          $("creatorHarvestStatus").textContent = t("capture.harvest_done_issues", {
+            ok: job.succeeded_count || 0,
+            fail: Number(job.failed_retryable_count || 0) + Number(job.failed_fatal_count || 0),
+          });
+        } else if (job.status === "cancelled") {
+          $("creatorHarvestStatus").textContent = t("capture.harvest_cancelled");
+        } else if (job.status === "failed_fatal") {
+          $("creatorHarvestStatus").textContent = t("capture.harvest_fatal");
         } else if (["paused_user", "paused_auth", "paused_circuit_breaker", "interrupted"].includes(job.status)) {
           $("creatorHarvestStatus").textContent = t("capture.harvest_paused", { msg: t(`batch.status_${job.status}`) });
         }
@@ -4026,6 +4206,44 @@
         showToast("OK");
       } catch (err) { showToast(formatErr(err), true); }
     });
+
+    if ($("chipGpu")) {
+      $("chipGpu").addEventListener("click", () => {
+        if ($("chipGpu").classList.contains("chip-upgradable")) {
+          jumpToComputeSettings();
+        }
+      });
+      $("chipGpu").addEventListener("keydown", (ev) => {
+        if ((ev.key === "Enter" || ev.key === " ") && $("chipGpu").classList.contains("chip-upgradable")) {
+          ev.preventDefault();
+          jumpToComputeSettings();
+        }
+      });
+    }
+    if ($("setWhisperModel")) {
+      $("setWhisperModel").addEventListener("change", updateCpuLargeModelHint);
+    }
+    if ($("btnInstallCudaRuntime")) {
+      $("btnInstallCudaRuntime").addEventListener("click", async () => {
+        try {
+          state._cudaInstallActive = true;
+          const resp = await apiFetch("/api/system/cuda-runtime/install", { method: "POST" });
+          const data = await resp.json();
+          if (data.hardware) renderGpuChip(data.hardware);
+          if (data.already_ready) {
+            state._cudaInstallActive = false;
+            const shortModel = (data.hardware && (data.hardware.gpu_short_name || formatGpuShortModel(data.hardware.gpu_name))) || "CUDA";
+            showToast(t("settings.cuda_install_ok", { model: shortModel }));
+            return;
+          }
+          renderCudaInstallState(data.state || { status: "resolving", progress_pct: 1 });
+          startCudaInstallPolling();
+        } catch (err) {
+          state._cudaInstallActive = false;
+          showToast(formatErr(err), true);
+        }
+      });
+    }
 
     $("btnSaveSettings").addEventListener("click", async () => {
       try {

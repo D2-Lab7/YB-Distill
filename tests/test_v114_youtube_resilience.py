@@ -46,14 +46,14 @@ This subtitle should survive.
 
 def test_v114_version_and_lockfile_consistency() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    assert __version__ == "1.1.4"
+    assert __version__ == "1.1.5"
     pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.1.4"' in pyproj
+    assert 'version = "1.1.5"' in pyproj
     index_html = (repo_root / "app" / "static" / "index.html").read_text(encoding="utf-8")
-    assert index_html.count("?v=1.1.4") == 4
-    assert "?v=1.1.3" not in index_html
+    assert index_html.count("?v=1.1.5") == 4
+    assert "?v=1.1.4" not in index_html
     lock = json.loads((repo_root / "scripts" / "portable_build_lock.json").read_text(encoding="utf-8"))
-    assert lock["app_version"] == "1.1.4"
+    assert lock["app_version"] == "1.1.5"
     assert len(lock["packages"]) == 57
 
 
@@ -346,7 +346,7 @@ def test_v114_download_media_selectors_and_reject_intermediate_tracks(
     def _fake_dl(pm, cmd, **kwargs):
         seen_cmds.append(list(cmd))
         out_dir = kwargs["output_path"]
-        if "ba[ext=m4a]/ba/b" in cmd:
+        if "ba[ext=m4a]/ba[ext=webm]/ba/w[acodec!=none]/b" in cmd:
             (out_dir / "abc12345678.m4a").write_bytes(b"FAKE_M4A")
         else:
             # P2-06: Intermediate split file must be ignored in favor of merged final mp4!
@@ -359,7 +359,7 @@ def test_v114_download_media_selectors_and_reject_intermediate_tracks(
 
     a_out = yt.download_media("https://www.youtube.com/watch?v=abc12345678", tmp_path / "aud", item_id="abc12345678", audio_only=True)
     assert a_out.name == "abc12345678.m4a"
-    assert "ba[ext=m4a]/ba/b" in seen_cmds[0]
+    assert "ba[ext=m4a]/ba[ext=webm]/ba/w[acodec!=none]/b" in seen_cmds[0]
 
     v_out = yt.download_media("https://www.youtube.com/watch?v=abc12345678", tmp_path / "vid", item_id="abc12345678", audio_only=False)
     assert v_out.name == "abc12345678.mp4"
