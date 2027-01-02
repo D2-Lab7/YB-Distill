@@ -59,11 +59,11 @@ def _pick_free_port() -> int:
 
 
 def test_version_authority_lockfile_and_ps_ast() -> None:
-    assert __version__ == "1.1.4"
+    assert __version__ == "1.1.5"
     pyproj = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{__version__}"' in pyproj
     lock = json.loads((REPO_ROOT / "scripts" / "portable_build_lock.json").read_text(encoding="utf-8"))
-    assert lock["app_version"] == "1.1.4"
+    assert lock["app_version"] == "1.1.5"
     assert len(lock["packages"]) == 57
     assert lock["packages"]["pywebview"] == "6.1"
     assert lock["packages"]["pythonnet"] == "3.2.1"
@@ -404,7 +404,7 @@ def test_c17_real_csharp_launcher_exit_codes_and_wakeup(tmp_path: Path) -> None:
     ud_hl_conf = tmp_path / "ud_headless_conflict"
     (ud_hl_conf / "tmp").mkdir(parents=True)
     (ud_hl_conf / "tmp" / "server_instance.json").write_text(
-        json.dumps({"app_id": APP_ID, "version": "1.1.4", "mode": "headless", "pid": os.getpid(), "url": "http://127.0.0.1:1"}),
+        json.dumps({"app_id": APP_ID, "version": "1.1.5", "mode": "headless", "pid": os.getpid(), "url": "http://127.0.0.1:1"}),
         encoding="utf-8",
     )
     r11_hl = subprocess.run(
@@ -432,7 +432,7 @@ def test_c17_real_csharp_launcher_exit_codes_and_wakeup(tmp_path: Path) -> None:
     wake_paths.instance_file_path.write_text(
         json.dumps({
             "app_id": APP_ID,
-            "version": "1.1.4",
+            "version": "1.1.5",
             "instance_id": wake_paths.instance_id,
             "mode": "desktop",
             "pid": os.getpid(),
@@ -742,7 +742,7 @@ def test_real_pywebview_webview2_window_smoke_and_profile_bytes(tmp_path: Path) 
         url = ready_info["url"].rstrip("/")
         wake_tok = wake_file.read_text(encoding="utf-8").strip()
         with httpx.Client(trust_env=False, timeout=5.0) as client:
-            assert client.get(f"{url}/api/health").json()["version"] == "1.1.4"
+            assert client.get(f"{url}/api/health").json()["version"] == "1.1.5"
             r_sd = client.post(f"{url}/api/desktop/shutdown", headers={"X-YB-Wake-Token": wake_tok})
             assert r_sd.status_code == 200 and r_sd.json()["ok"] is True
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import inspect
 import re
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -57,6 +59,7 @@ def _decode_ytdlp_stream(val: str | bytes | None) -> str:
 
 
 _NO_COOKIE_FALLBACK_CLIENTS = "web_embedded,android_vr,ios,mweb,tv"
+_FAST_NO_COOKIE_CLIENT = "web_embedded"
 
 _MANUAL_SUB_LANG_QUERY = "zh-Hans,zh-Hant,zh-CN,zh-TW,zh,zh-HK,en,en-US,en-GB,ja"
 _MANUAL_SUB_PRIORITY = (
@@ -82,14 +85,113 @@ _ALLOWED_AUTO_REGIONAL = frozenset({
     "zh-tw",
     "zh-hk",
     "zh-sg",
+    "zh-mo",
+    "zh-hans-cn",
+    "zh-hant-tw",
+    "zh-hant-hk",
     "en",
     "en-us",
     "en-gb",
     "en-au",
     "en-ca",
+    "en-in",
+    "en-ie",
+    "en-nz",
     "ja",
     "ja-jp",
+    "ko",
+    "ko-kr",
+    "pt-br",
+    "pt-pt",
+    "es-419",
+    "es-es",
+    "es-mx",
+    "fr-fr",
+    "fr-ca",
+    "de-de",
+    "de-at",
+    "de-ch",
 })
+_SINGLE_LANG_RE = re.compile(r"^[a-z]{2,3}$")
+_LANG_SCRIPT_OR_UN_RE = re.compile(r"^[a-z]{2,3}-(?:\d{3}|[a-z]{4})$")
+_VALID_CAPTION_EXTS = frozenset({"vtt", "srv3", "ttml", "json3"})
+_FALLBACK_CLIENT_TTL_SEC = 180.0
+_YTDLP_PROGRESS_RE = re.compile(
+    r"\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+~?\s*(?P<total>[0-9.]+\s*[KMGT]?i?B)"
+    r"(?:\s+at\s+(?P<speed>[0-9.]+\s*[KMGT]?i?B/s))?",
+    re.IGNORECASE,
+)
+
+
+def parse_ytdlp_progress_line(line: str, *, audio_only: bool = True) -> dict[str, Any] | None:
+    """Parse yt-dlp --newline download progress line into structured percent & Chinese detail."""
+    if not line or "[download]" not in line:
+        return None
+    m = _YTDLP_PROGRESS_RE.search(line)
+    if not m:
+        return None
+    try:
+        pct_f = max(0.0, min(100.0, float(m.group("pct"))))
+    except ValueError:
+        return None
+    pct = int(round(pct_f))
+    total_str = re.sub(r"\s+", " ", m.group("total").strip())
+    speed_raw = (m.group("speed") or "").strip()
+    speed_str = re.sub(r"\s+", " ", speed_raw) if speed_raw else ""
+
+    def _to_bytes(label: str) -> float | None:
+        mm = re.match(r"^([0-9.]+)\s*([KMGT]?)(i?)B$", label, re.IGNORECASE)
+        if not mm:
+            return None
+        val = float(mm.group(1))
+        unit = mm.group(2).upper()
+        base = 1024.0 if mm.group(3).lower() == "i" else 1000.0
+        exp = {"": 0, "K": 1, "M": 2, "G": 3, "T": 4}.get(unit, 0)
+        return val * (base ** exp)
+
+    def _fmt_mb(n_bytes: float) -> str:
+        mb = n_bytes / (1024.0 * 1024.0)
+        if mb >= 1024.0:
+            return f"{mb / 1024.0:.2f} GB"
+        if mb >= 1.0:
+            return f"{mb:.1f} MB"
+        return f"{max(1, int(round(n_bytes / 1024.0)))} KB"
+
+    tot_b = _to_bytes(total_str)
+    # Ignore tiny playlist/manifest downloads (e.g. 1 KB m3u8) so they never prematurely pin progress at 100%.
+    if tot_b is not None and tot_b < 256 * 1024:
+        return None
+    if tot_b is not None and tot_b > 0:
+        cur_b = tot_b * (pct_f / 100.0)
+        size_part = f"{_fmt_mb(cur_b)} / {_fmt_mb(tot_b)}"
+    else:
+        size_part = total_str
+    kind_label = "正在下载音频流" if audio_only else "正在下载视频流"
+    meta_parts = [size_part]
+    if speed_str:
+        meta_parts.append(speed_str.replace("iB/s", "B/s"))
+    detail = f"{kind_label} {pct}% ({' · '.join(meta_parts)})"
+    return {"progress_pct": pct, "detail": detail, "speed": speed_str, "total": total_str}
+
+
+_BCP47_ORIG_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|\d{3}))?$")
+
+
+def _is_allowed_native_auto_key(low_k: str) -> bool:
+    """Allow single language codes, strict BCP-47 lang[-script][-region] tags, and *-orig; reject composite keys."""
+    if not low_k or low_k == "live_chat":
+        return False
+    is_orig = low_k.endswith("-orig")
+    base = low_k[:-5] if is_orig else low_k
+    if not base or base.endswith("-orig"):
+        return False
+    if is_orig:
+        return bool(base in _ALLOWED_AUTO_REGIONAL or _BCP47_ORIG_RE.match(base))
+    if base in _ALLOWED_AUTO_REGIONAL:
+        return True
+    if _SINGLE_LANG_RE.match(base) or _LANG_SCRIPT_OR_UN_RE.match(base):
+        return True
+    return False
 _AUDIO_MEDIA_EXTS = (".m4a", ".opus", ".webm", ".mp3", ".aac", ".ogg", ".flac", ".wav", ".mp4", ".mkv", ".mov")
 _VIDEO_MEDIA_EXTS = (".mp4", ".mkv", ".webm", ".mov")
 _INTERMEDIATE_TRACK_RE = re.compile(r"\.f\d+(?:[-_][A-Za-z0-9]+)?$", re.IGNORECASE)
@@ -145,22 +247,24 @@ def _has_auth_signal(text: str) -> tuple[bool, str]:
 
 
 def _is_non_translated_caption_entry(entry_list: Any) -> bool:
-    """Return True only when a caption format list contains at least one URL without a non-empty tlang param."""
+    """Return True only when valid caption format URLs (vtt/srv3/ttml/json3 or ext-less test fixtures) carry no tlang= param."""
     if not isinstance(entry_list, list) or not entry_list:
         return False
-    has_url = False
+    has_valid_url = False
     for fmt in entry_list:
         if not isinstance(fmt, dict):
+            continue
+        raw_ext = fmt.get("ext")
+        if raw_ext is not None and str(raw_ext).strip().lower() not in _VALID_CAPTION_EXTS:
             continue
         raw_url = str(fmt.get("url") or "").strip()
         if not raw_url:
             continue
-        has_url = True
-        qs = parse_qs(urlparse(raw_url).query)
-        tlang_vals = [v.strip() for v in qs.get("tlang", []) if v and v.strip()]
-        if tlang_vals:
+        has_valid_url = True
+        qs = parse_qs(urlparse(raw_url).query, keep_blank_values=True)
+        if "tlang" in qs:
             return False
-    return has_url
+    return has_valid_url
 
 
 def _has_real_media_format(formats: Any) -> bool:
@@ -338,7 +442,7 @@ def _select_single_auto_sub_lang(info: dict[str, Any]) -> tuple[str, bool]:
         low_k = orig_k.lower()
         if not orig_k or not v or low_k == "live_chat":
             continue
-        if not (low_k.endswith("-orig") or low_k in _ALLOWED_AUTO_REGIONAL):
+        if not _is_allowed_native_auto_key(low_k):
             continue
         if not _is_non_translated_caption_entry(v):
             continue
@@ -370,6 +474,10 @@ def _select_single_auto_sub_lang(info: dict[str, Any]) -> tuple[str, bool]:
     for cand in ("zh-hans", "zh-cn", "zh", "zh-hant", "zh-tw", "zh-hk", "zh-sg", "en", "en-us", "en-gb", "ja", "ja-jp"):
         if cand in non_translated:
             return non_translated[cand], False
+
+    # If video language is missing and no *-orig exists, accept the sole non-translated native track.
+    if not video_lang and len(non_translated) == 1:
+        return next(iter(non_translated.values())), False
     return "", False
 
 
@@ -505,6 +613,8 @@ class YouTubeAdapter(PlatformAdapter):
         self._resolver = resolver
         self.use_suspended = use_suspended
         self.auth_store = auth_store or (YouTubeAuthStateStore(cookies_path) if cookies_path else None)
+        self._prefer_fallback_clients_until = 0.0
+        self._fallback_cookies_gen = -1
 
     def can_handle(self, raw_input: str) -> bool:
         low = (raw_input or "").lower()
@@ -555,20 +665,26 @@ class YouTubeAdapter(PlatformAdapter):
             "message": "请打开「YouTube 连接与登录管理」弹窗，点击「打开浏览器登录 YouTube」完成登录并同步（也可展开高级选项导入 cookies.txt），完成后自动续跑或点击继续。",
         }
 
-    def _execute_raw(self, cmd, timeout, cancel_event, stall=None, output=None):
+    def _execute_raw(self, cmd, timeout, cancel_event, stall=None, output=None, on_output_line=None):
         from corpus_factory.media.ffmpeg_tools import run_observed
 
         sub_env = build_subprocess_env_with_bin(app_dir=self.app_dir)
-        return run_observed(
-            self.proc_manager,
-            cmd,
-            timeout=timeout,
-            stall_timeout=stall,
-            output_path=output,
-            cancel_event=cancel_event,
-            use_suspended=self.use_suspended,
-            env=sub_env,
-        )
+        ro_kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "stall_timeout": stall,
+            "output_path": output,
+            "cancel_event": cancel_event,
+            "use_suspended": self.use_suspended,
+            "env": sub_env,
+        }
+        if on_output_line is not None:
+            try:
+                sig_p = inspect.signature(run_observed).parameters
+                if "on_output_line" in sig_p or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_p.values()):
+                    ro_kwargs["on_output_line"] = on_output_line
+            except (TypeError, ValueError):
+                pass
+        return run_observed(self.proc_manager, cmd, **ro_kwargs)
 
     def _has_active_cookies(self) -> bool:
         if self.auth_store:
@@ -594,16 +710,16 @@ class YouTubeAdapter(PlatformAdapter):
                 self.auth_store.mark_bot_verification(snapshot)
         return proc
 
-    def _run_with_cookie_snapshot(self, cmd: list[str], *, use_cookies: bool, timeout: float, cancel_event=None, stall=None, output=None):
+    def _run_with_cookie_snapshot(self, cmd: list[str], *, use_cookies: bool, timeout: float, cancel_event=None, stall=None, output=None, on_output_line=None):
         """Pass a disposable copy of cookies.txt to yt-dlp so Set-Cookie writeback never corrupts auth state hash."""
         import shutil
         import tempfile
 
         if not use_cookies or not self.cookies_path:
-            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output)
+            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output, on_output_line=on_output_line)
         ck_str = str(self.cookies_path)
         if "--cookies" not in cmd:
-            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output)
+            return self._execute_raw(cmd, timeout, cancel_event, stall=stall, output=output, on_output_line=on_output_line)
         with tempfile.TemporaryDirectory(prefix="cf_yt_ck_") as td:
             ck_copy = Path(td) / "yt_cookies.txt"
             try:
@@ -624,7 +740,7 @@ class YouTubeAdapter(PlatformAdapter):
             for idx in range(len(patched_cmd) - 1):
                 if patched_cmd[idx] == "--cookies" and patched_cmd[idx + 1] == ck_str:
                     patched_cmd[idx + 1] = str(ck_copy)
-            return self._execute_raw(patched_cmd, timeout, cancel_event, stall=stall, output=output)
+            return self._execute_raw(patched_cmd, timeout, cancel_event, stall=stall, output=output, on_output_line=on_output_line)
 
     def _execute_with_cookie_fallback(
         self,
@@ -637,15 +753,22 @@ class YouTubeAdapter(PlatformAdapter):
         has_output_fn: Callable[[Any], bool] | None = None,
         inspect_success_for_auth: bool = False,
         stderr_only_auth: bool = False,
+        on_output_line=None,
     ):
         """Run yt-dlp with cookies (via disposable copy); on rotated/expired/bot errors retry once with no-cookie fallback clients."""
         import subprocess as _sp
 
         snapshot = self.auth_store.snapshot() if self.auth_store else None
+        cur_ck_gen = int(snapshot.get("cookies_generation", -1)) if snapshot else -1
+        if cur_ck_gen != self._fallback_cookies_gen:
+            self._prefer_fallback_clients_until = 0.0
+            self._fallback_cookies_gen = cur_ck_gen
         used_cookies = self._has_active_cookies()
-        cmd1 = build_cmd_fn(used_cookies, None)
+        prefer_fb = (not used_cookies) and (time.monotonic() < self._prefer_fallback_clients_until)
+        init_client = _FAST_NO_COOKIE_CLIENT if prefer_fb else None
+        cmd1 = build_cmd_fn(used_cookies, init_client)
         proc1 = self._run_with_cookie_snapshot(
-            cmd1, use_cookies=used_cookies, timeout=timeout, cancel_event=cancel_event, stall=stall, output=output
+            cmd1, use_cookies=used_cookies, timeout=timeout, cancel_event=cancel_event, stall=stall, output=output, on_output_line=on_output_line
         )
 
         err_only1 = _decode_ytdlp_stream(proc1.stderr).strip()
@@ -656,6 +779,8 @@ class YouTubeAdapter(PlatformAdapter):
             self.auth_store.mark_expired(snapshot)
 
         if has_output_fn is not None and has_output_fn(proc1):
+            if prefer_fb:
+                self._prefer_fallback_clients_until = time.monotonic() + _FALLBACK_CLIENT_TTL_SEC
             return proc1
 
         merged1 = err_only1 if stderr_only_auth else "\n".join(
@@ -669,21 +794,33 @@ class YouTubeAdapter(PlatformAdapter):
             and (auth_hit1 or err1.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED)
         )
 
-        should_fallback = (
-            (proc1.returncode != 0 or soft_auth_hit)
-            and (
-                (used_cookies and eff_code1 in ("YT_COOKIES_EXPIRED", "YT_BOT_OR_LOGIN", "YT_FORMAT_UNAVAILABLE"))
-                or (not used_cookies and eff_code1 == "YT_BOT_OR_LOGIN")
+        should_fallback = (proc1.returncode != 0 or soft_auth_hit) and (
+            (
+                prefer_fb
+                and init_client == _FAST_NO_COOKIE_CLIENT
+                and eff_code1 not in ("NET_TIMEOUT", "PROC_HARD_TIMEOUT", "PROC_STALL_TIMEOUT", "YT_PREMIERE_UPCOMING", "YT_MEMBERS_ONLY")
+            )
+            or (
+                (not prefer_fb)
+                and (
+                    (used_cookies and eff_code1 in ("YT_COOKIES_EXPIRED", "YT_BOT_OR_LOGIN", "YT_FORMAT_UNAVAILABLE"))
+                    or (not used_cookies and eff_code1 == "YT_BOT_OR_LOGIN")
+                )
             )
         )
         if not should_fallback:
+            if prefer_fb and proc1.returncode == 0 and not soft_auth_hit:
+                self._prefer_fallback_clients_until = time.monotonic() + _FALLBACK_CLIENT_TTL_SEC
             if (proc1.returncode != 0 or soft_auth_hit) and snapshot and eff_code1 == "YT_BOT_OR_LOGIN":
                 self.auth_store.mark_bot_verification(snapshot)
             return proc1
 
         cmd2 = build_cmd_fn(False, _NO_COOKIE_FALLBACK_CLIENTS)
-        proc2 = self._execute_raw(cmd2, timeout, cancel_event, stall=stall, output=output)
+        proc2 = self._execute_raw(cmd2, timeout, cancel_event, stall=stall, output=output, on_output_line=on_output_line)
         if has_output_fn is not None and has_output_fn(proc2):
+            if not used_cookies:
+                self._prefer_fallback_clients_until = time.monotonic() + _FALLBACK_CLIENT_TTL_SEC
+                self._fallback_cookies_gen = cur_ck_gen
             return proc2
 
         err_only2 = _decode_ytdlp_stream(proc2.stderr).strip()
@@ -699,6 +836,9 @@ class YouTubeAdapter(PlatformAdapter):
             and (auth_hit2 or err2.error_class == ErrorClass.AUTH_OR_VERIFICATION_REQUIRED)
         )
         if proc2.returncode == 0 and not soft_auth_hit2:
+            if not used_cookies:
+                self._prefer_fallback_clients_until = time.monotonic() + _FALLBACK_CLIENT_TTL_SEC
+                self._fallback_cookies_gen = cur_ck_gen
             return proc2
 
         if snapshot:
@@ -1185,21 +1325,59 @@ class YouTubeAdapter(PlatformAdapter):
         item_id: str,
         audio_only: bool = False,
         cancel_event=None,
+        progress_cb: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> Path:
         """Download audio-only or merged video into dest_dir using yt-dlp under ProcessTreeManager."""
         dest_dir.mkdir(parents=True, exist_ok=True)
         ytdlp_bin = resolve_binary("yt-dlp", app_dir=self.app_dir)
         out_tmpl = str(dest_dir / f"{item_id}.%(ext)s")
+        # Prefer direct audio-only streams; when SABR leaves only muxed streams, pick smallest stream with audio (w[acodec!=none]).
         fmt_args = (
-            ["-f", "ba[ext=m4a]/ba/b"]
+            ["-f", "ba[ext=m4a]/ba[ext=webm]/ba/w[acodec!=none]/b"]
             if audio_only
             else ["-f", "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b", "--merge-output-format", "mp4"]
         )
+        speed_args = [
+            "--newline",
+            "--concurrent-fragments", "8",
+            "--socket-timeout", "15",
+            "--retries", "3",
+            "--fragment-retries", "3",
+        ]
+
+        prog_lock = threading.Lock()
+        last_prog_ts = [0.0]
+        last_prog_pct = [-1]
+
+        def _on_line(channel: str, line: str) -> None:
+            if progress_cb is None or channel != "stdout":
+                return
+            parsed = parse_ytdlp_progress_line(line, audio_only=audio_only)
+            if not parsed:
+                return
+            with prog_lock:
+                now = time.monotonic()
+                pct = int(parsed["progress_pct"])
+                if pct < last_prog_pct[0]:
+                    return
+                if pct == last_prog_pct[0] and (now - last_prog_ts[0]) < 0.25:
+                    return
+                if pct < 100 and (now - last_prog_ts[0]) < 0.25 and pct - last_prog_pct[0] < 1:
+                    return
+                last_prog_ts[0] = now
+                last_prog_pct[0] = pct
+            try:
+                progress_cb("media_download", parsed)
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).warning("media_download 进度回调异常：%s", scrub_sensitive_text(str(exc))[:200])
 
         def _build_dl(use_cookies: bool, player_client: str | None) -> list[str]:
             return [
                 str(ytdlp_bin),
                 *self.build_ytdlp_base_args(use_cookies=use_cookies, player_client=player_client),
+                *speed_args,
                 *fmt_args,
                 "-o",
                 out_tmpl,
@@ -1214,6 +1392,7 @@ class YouTubeAdapter(PlatformAdapter):
             output=dest_dir,
             has_output_fn=lambda p: p.returncode == 0 and _find_downloaded_media(dest_dir, item_id, audio_only=audio_only) is not None,
             inspect_success_for_auth=True,
+            on_output_line=_on_line if progress_cb is not None else None,
         )
         if proc.returncode != 0:
             merged = "\n".join(p for p in (_decode_ytdlp_stream(proc.stderr), _decode_ytdlp_stream(proc.stdout)) if p).strip()

@@ -14,6 +14,18 @@ _VTT_TIME_RE = re.compile(
     r"(\d{1,2}:)?(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(\d{1,2}:)?(\d{2}):(\d{2})\.(\d{3})"
 )
 _TAG_RE = re.compile(r"<[^>]+>")
+_CJK_CLASS = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u309f\u30a0-\u30ff\u3001-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff60]"
+_CJK_INTER_SPACE_RE = re.compile(rf"(?<={_CJK_CLASS})[ \t]+(?={_CJK_CLASS})")
+
+
+def normalize_cjk_caption_spacing(text: str) -> str:
+    """Collapse spurious single spaces between adjacent CJK characters/fullwidth punctuation.
+
+    Preserves spaces at CJK<->ASCII/digit boundaries and within English words/numbers.
+    """
+    if not text:
+        return ""
+    return _CJK_INTER_SPACE_RE.sub("", text)
 
 
 def _to_seconds(hrs: str | None, mins: str, secs: str, ms: str) -> float:
@@ -165,6 +177,7 @@ def clean_overlapping_subtitles(raw_vtt: str) -> list[SubtitleSegment]:
             continue
         joined = " ".join(cue_lines).strip()
         joined = re.sub(r"\s+", " ", joined)
+        joined = normalize_cjk_caption_spacing(joined)
         if joined:
             raw_cues.append(SubtitleSegment(start_sec=start_sec, end_sec=end_sec, text=joined))
 

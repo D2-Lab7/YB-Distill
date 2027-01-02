@@ -150,6 +150,60 @@ code {
   border-color: var(--cf-status-warn-border);
 }
 
+.chip.chip-upgradable {
+  max-width: 224px;
+  cursor: pointer;
+  color: var(--cf-status-warn-bg);
+}
+
+.chip.chip-upgradable:hover {
+  background: var(--cf-bg-topbar-chip-hover);
+  border-color: var(--cf-status-warn);
+}
+
+.cuda-accel-banner {
+  margin-bottom: var(--cf-space-3);
+  padding: var(--cf-space-3) var(--cf-space-4);
+  border: 1px solid var(--cf-status-warn-border);
+  border-radius: var(--cf-radius-lg);
+  background: var(--cf-status-warn-bg);
+  color: var(--cf-text-primary);
+}
+
+.cuda-accel-banner.is-ready {
+  border-color: var(--cf-status-ok-border);
+  background: var(--cf-status-ok-bg);
+}
+
+.cuda-accel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cf-space-3);
+}
+
+.cuda-accel-text {
+  font-size: var(--cf-text-sm);
+  font-weight: 600;
+  color: var(--cf-text-primary);
+}
+
+.cuda-progress-box {
+  margin-top: var(--cf-space-3);
+}
+
+.cpu-model-hint {
+  margin-bottom: var(--cf-space-3);
+  padding: var(--cf-space-2) var(--cf-space-3);
+  border: 1px solid var(--cf-accent-primary-border);
+  border-radius: var(--cf-radius-sm);
+  background: var(--cf-accent-primary-soft);
+  color: var(--cf-accent-primary-ink);
+  font-size: var(--cf-text-xs);
+  font-weight: 600;
+}
+
 .topbar-capsule {
   display: inline-flex;
   align-items: center;

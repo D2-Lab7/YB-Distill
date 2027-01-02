@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title data-i18n="app.title">YB-Distill · 元宝视频知识蒸馏工坊</title>
   <link rel="icon" href="/static/assets/favicon.ico" type="image/x-icon" />
-  <link rel="stylesheet" href="/static/tokens.css?v=1.1.4" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.1.4" />
+  <link rel="stylesheet" href="/static/tokens.css?v=1.1.5" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.1.5" />
 </head>
 <body>
   <header class="topbar">
@@ -631,8 +631,25 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="settingsComputeCard">
         <h2 data-i18n="settings.c3_title">3. 语音识别与显卡加速</h2>
+        <div id="cudaAccelBanner" class="cuda-accel-banner hidden">
+          <div class="cuda-accel-head">
+            <span id="cudaAccelText" class="cuda-accel-text"></span>
+            <button class="btn btn-primary btn-sm hidden" id="btnInstallCudaRuntime" type="button" data-i18n="settings.cuda_btn_install">一键下载并启用 NVIDIA 显卡加速（仅需一次，升级保留）</button>
+          </div>
+          <div id="cudaInstallProgressBox" class="cuda-progress-box hidden">
+            <div class="card-head" style="margin-bottom: 4px;">
+              <strong id="cudaInstallProgressTitle" data-i18n="settings.cuda_progress_title">正在准备 NVIDIA 显卡加速组件</strong>
+              <span class="muted" id="cudaInstallProgressStats">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="cudaInstallProgressFill"></div>
+            </div>
+            <div id="cudaInstallProgressDetail" class="muted"></div>
+          </div>
+        </div>
+        <div id="cpuLargeModelHint" class="cpu-model-hint hidden" data-i18n="settings.cpu_large_model_hint">当前为纯 CPU 模式，large-v3-turbo 推理较慢，建议改选 small 模型以大幅提速。</div>
         <div class="grid-4">
           <label class="field" style="margin-bottom: 0;">
             <span data-i18n="settings.whisper_model">语音识别模型</span>
@@ -1056,7 +1073,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=1.1.4"></script>
-  <script src="/static/app.js?v=1.1.4"></script>
+  <script src="/static/i18n.js?v=1.1.5"></script>
+  <script src="/static/app.js?v=1.1.5"></script>
 </body>
 </html>

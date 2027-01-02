@@ -16,7 +16,8 @@ from corpus_factory.proc_guard import ProcessTreeManager
 
 
 def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
-                 output_path=None, use_suspended=None, env: dict[str, str] | None = None):
+                 output_path=None, use_suspended=None, env: dict[str, str] | None = None,
+                 on_output_line=None):
     """结构化 stdout 或产物增长计作进展，stderr 警告不续期。"""
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("任务已取消")
@@ -37,13 +38,50 @@ def run_observed(pm, cmd, *, timeout, cancel_event=None, stall_timeout=None,
     start = last = time.monotonic()
     done = Event()
     errors = []
+    line_bufs = {"stdout": bytearray(), "stderr": bytearray()}
+    line_lock = __import__("threading").Lock()
 
     def progress(channel, size):
         nonlocal last
         if channel == "stdout" and size:
             last = time.monotonic()
 
-    proc = (pm.spawn_suspended(cmd, progress_callback=progress, env=env) if native else
+    def _on_chunk(channel, chunk):
+        if on_output_line is None or not chunk:
+            return
+        lines_to_emit = []
+        with line_lock:
+            buf = line_bufs.get(channel)
+            if buf is None:
+                return
+            buf.extend(chunk)
+            # Split on both \r and \n to capture carriage-return progress updates reliably
+            while True:
+                idx_n = buf.find(b"\n")
+                idx_r = buf.find(b"\r")
+                if idx_n < 0 and idx_r < 0:
+                    if len(buf) > 16384:
+                        del buf[:-4096]
+                    break
+                idx = min(idx_n, idx_r) if (idx_n >= 0 and idx_r >= 0) else (idx_n if idx_n >= 0 else idx_r)
+                raw_line = bytes(buf[:idx])
+                del buf[: idx + 1]
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    lines_to_emit.append(text)
+            for text in lines_to_emit:
+                try:
+                    on_output_line(channel, text)
+                except Exception as cb_exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning("子进程输出回调异常（%s）：%s", channel, cb_exc)
+
+    spawn_kwargs: dict = {"progress_callback": progress, "env": env}
+    if on_output_line is not None:
+        spawn_kwargs["chunk_callback"] = _on_chunk
+
+    proc = (pm.spawn_suspended(cmd, **spawn_kwargs) if native else
             pm.spawn(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env))
 
     def watch():

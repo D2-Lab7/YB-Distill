@@ -2,6 +2,24 @@
 
 本文件记录 **YB-Distill（元宝视频知识蒸馏工坊 · D² Lab 出品）** 的重要版本改动。
 
+## [1.1.5] - 2027-01-02
+
+### YouTube 原生自动字幕秒提修复 + 持久化 CUDA 12 一键加速 + 实时百分比进度条闭环
+- **YouTube 原生自动字幕无 `tlang=` 精准放行与中文单字空格清洗（`adapters/youtube/adapter.py` / `parser.py`）**：
+  - 修复 `_select_single_auto_sub_lang()` 过度拒绝问题：在 `automatic_captions` 中过滤有效字幕格式（`vtt`/`srv3`/`ttml`/`json3`），严格拦截任何含 `tlang=` 参数的跨语种机器翻译轨与复合翻译键（`v1.1.4 P1-01` 法语防误译用例全部通过），同时按严格 BCP-47 标签精确放行 `zh-Hans`/`zh-Hant`/`zh-TW`/`en-GB`/`pt-BR`/`es-419` 及 `*-orig` 原生母语轨；即使视频 `language` 为空且无 `*-orig` 后缀，也能优先提取原生自动字幕直通免下原片；
+  - 新增 `normalize_cjk_caption_spacing()`，自动合并中日韩相邻汉字之间的冗余单空格（保留英文、数字与全角字符边界及时间轴），消除华语自动字幕字距乱象并显著节省 Token。
+- **持久化 `user_data/cache/cuda12_runtime/bin` 一键显卡加速（`cuda_runtime.py` / `hardware.py` / `whisper_engine.py` / `web/app.py`）**：
+  - 针对 Windows 下 `CTranslate2` 通过 Win32 `LoadLibrary()` 加载动态库的机制，在导入 `ctranslate2`/`faster_whisper` 之前（及在线安装完成后）对 `user_data/cache/cuda12_runtime/bin` 执行 `assert_no_reparse_point` 与清单校验，前置注入进程 `os.environ["PATH"]` 并调用 `os.add_dll_directory()`；
+  - 新增 `GET /api/system/cuda-runtime/status` 与 `POST /api/system/cuda-runtime/install`：从清华 PEP 691 Simple JSON / 阿里镜像（回退官方 `pypi.org`）按需获取 `nvidia-cublas-cu12`（`>= 12.0.0`）与 `nvidia-cudnn-cu12`（`>= 9.10.0`）官方 `win_amd64` wheel，**强制校验 SHA-256 与上游元数据一致**，仅提取 `.dll` 与 NVIDIA 许可文本并采用事务级原子切换与异常回滚落盘 `user_data/cache/cuda12_runtime/`（后续覆盖升级永久保留，基础安装包保持 57 个锁定依赖且 `< 400 MB`）；
+  - 安装任务纳入 `ActiveWorkRegistry`（扩展至 7 类作业），对外硬件状态字典移除绝对路径字段；顶栏 `#chipGpu` 在检测到 NVIDIA 显卡但未就绪运行库时提示 `CPU 模式（可开启显卡加速）` 并直跳设置页第 3 栏，就绪后即显示 `CUDA · RTX 4060 Ti` 等显卡短型号；纯 CPU 设备选择 `large-v3-turbo` 时温和提示可改用 `small` 提速。
+- **`yt-dlp` 最小音频流选流、并发分片与 `web_embedded` 快路径（`adapters/youtube/adapter.py`）**：
+  - `audio_only` 升级为 `ba[ext=m4a]/ba[ext=webm]/ba/w[acodec!=none]/b`，在 SABR 仅提供合并流时自动选中最小带音轨流（16 分钟视频下载体积由 542 MiB 降至约 19 MiB），叠加 `--newline --concurrent-fragments 8 --socket-timeout 15 --retries 3 --fragment-retries 3`；
+  - 在无 Cookie 免登回退 TTL（`180s`）有效期内优先直连 `web_embedded` 单客户端，失败时自动单次回退至完整 `web_embedded,android_vr,ios,mweb,tv` 列表，大幅缩短多条批量请求等待耗时（实测 4m43s 视频下载由 `69.73s` 降至 `22.34s`）。
+- **下载 / 模型 / 转写实时百分比进度条与清除残留扫描文案（`job_engine.py` / `whisper_engine.py` / `app.js` / `i18n.js`）**：
+  - 实时解析 `yt-dlp --newline` 下载进度（忽略 `< 256 KB` 的 `m3u8` 清单文件防提前跳变至 `100%`）、监控 `user_data/cache/models` 首次下载字节增长，并按 `faster-whisper` 逐段 `segment.end / duration` 刷新实时百分比与显卡标签；
+  - 内存级高频单调递增进度通过 `active_item_progress_pct` / `active_item_detail` 透传（SQLite 仅在阶段切换时写入），批次进度条按 `((已完成 + 当前百分比/100) / 总条数) * 100%` 平滑推进，并在主页扫描结束后立即清除残留的「正在扫描博主主页作品...」文案。
+- **审计与实测结论**：经 Codex 独立只读审计（0 P0 / 3 P1 / 7 P2 / 3 P3），全部 P1/P2 及 P3-01/P3-03 当轮修净并补齐确定性回归测试；宿主机全量 `pytest` `481 passed`（`PYC_COUNT=0`）；打包版剥离外部 `PATH` 实测识别 `CUDA · RTX 4060 Ti`（`float16`），`G0KyXGaFbXY` 原生字幕直通 `51.44s`（`15,216` 字，零单字空格乱象），`@Topbook` 连续 3 条（含 16m07s 长视频，免登 `web_embedded` 无字幕轨走 GPU Whisper）`198.11s` 全胜落盘（`3/3`、`0` 失败、`0` 挂起），热缓存单条 GPU `large-v3-turbo` 推理 4m43s 视频约 `11–13s`、6m49s 视频约 `6.4s`；Gate 4 双模式与 Gate 5 六步全生命周期（含 `v1.1.4 -> v1.1.5` 真跨版升级）均 `ALL_PASS`。
+
 ## [1.1.4] - 2027-01-01
 
 ### YouTube 两阶段字幕直通 + 失效 Cookie 无感免登回退 + 音视频分流与纯画面升级 + Whisper 阶段与超时韧性

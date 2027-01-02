@@ -71,6 +71,7 @@ from corpus_factory.distill.core_sop import (
     plan_creator_batches,
 )
 from corpus_factory.distill.mode_a import _compute_run_fingerprint
+from corpus_factory.cuda_runtime import CudaRuntimeInstaller
 from corpus_factory.hardware import invalidate_hardware_cache, probe_compute_environment
 from corpus_factory.library import (
     build_library_tree,
@@ -316,9 +317,12 @@ def _call_compatible(fn, *args, cancel_event, **kwargs):
 
 
 class _WebRegistry(ActiveWorkRegistry):
-    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage=""):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage="", model_id="", progress_pct=0, detail=""):
         # 工作线程接手前已急停时，将取消信号转交引擎签发的专属令牌。
-        if not super().try_register(op_id, op_kind, domain, cancel_event, thread_ref, token=token, stage=stage):
+        if not super().try_register(
+            op_id, op_kind, domain, cancel_event, thread_ref,
+            token=token, stage=stage, model_id=model_id, progress_pct=progress_pct, detail=detail,
+        ):
             return False
         if token:
             with self.active_work_registry_lock:
@@ -509,6 +513,8 @@ def create_app(
     app.state.suspended_store = suspended_store
 
     app.state.active_work_registry = registry
+    cuda_installer = CudaRuntimeInstaller(paths=paths, config_store=config_store, registry=registry)
+    app.state.cuda_runtime_installer = cuda_installer
     app.state.youtube_auth_store = auth
     yt_browser_auth = YouTubeBrowserAuthManager(
         profile_dir=paths.youtube_browser_profile_dir,
@@ -1028,6 +1034,8 @@ def create_app(
                 )
                 job_out["active_item_stage"] = str(reg_match.get("last_stage") or "") if reg_match else ""
                 job_out["active_model_id"] = str(reg_match.get("model_id") or "") if reg_match else ""
+                job_out["active_item_progress_pct"] = int(reg_match.get("progress_pct") or 0) if reg_match else 0
+                job_out["active_item_detail"] = str(reg_match.get("detail") or "") if reg_match else ""
             return dict(
                 ok=True, job=job_out, kpi=kpi, items=items,
                 offset=offset, limit=limit, total=job["total_discovered"],
@@ -1198,19 +1206,25 @@ def create_app(
             disk_info = {"free_gb": 0.0, "total_gb": 0.0, "min_free_disk_gb": min_gb, "low": True, "warning": str(exc)}
         # P2-02: Derive unified runtime task state from TaskRuntimeState + ActiveWorkRegistry + active jobs
         task_dict = task_state.to_dict()
-        reg_ops = registry.snapshot()
+        reg_ops = [op for op in registry.snapshot() if op.get("op_kind") != "cuda_runtime_install"]
         exec_ops = [op for op in reg_ops if not str(op.get("op_id") or "").startswith("dispatch:")]
         chosen_op = exec_ops[0] if exec_ops else (reg_ops[0] if reg_ops else None)
-        if task_dict.get("status") != "running":
-            if chosen_op is not None:
-                op_stage = str(chosen_op.get("last_stage") or "running")
-                task_dict["status"] = "running"
-                task_dict["task_kind"] = str(chosen_op.get("op_kind") or "capture_job")
+        if chosen_op is not None:
+            op_stage = str(chosen_op.get("last_stage") or "")
+            if op_stage:
                 task_dict["stage"] = op_stage
                 task_dict["whisper_downloading"] = (op_stage == "whisper_downloading")
-                task_dict["model_id"] = str(
-                    chosen_op.get("model_id") or (cfg.get("compute") or {}).get("whisper_model") or ""
-                )
+            op_model = str(chosen_op.get("model_id") or "")
+            if op_model:
+                task_dict["model_id"] = op_model
+            elif not task_dict.get("model_id"):
+                task_dict["model_id"] = str((cfg.get("compute") or {}).get("whisper_model") or "")
+            task_dict["active_item_progress_pct"] = int(chosen_op.get("progress_pct") or 0)
+            task_dict["active_item_detail"] = str(chosen_op.get("detail") or "")
+            if task_dict.get("status") != "running":
+                task_dict["status"] = "running"
+                task_dict["task_kind"] = str(chosen_op.get("op_kind") or "capture_job")
+                task_dict["stage"] = op_stage or "running"
                 task_dict["message"] = f"正在执行 {len(exec_ops) or len(reg_ops)} 项后台任务..."
                 raw_op_id = str(chosen_op.get("op_id") or "")
                 op_id = raw_op_id[len("dispatch:"):] if raw_op_id.startswith("dispatch:") else raw_op_id
@@ -1231,19 +1245,19 @@ def create_app(
                         )
                         task_dict["current"] = done_n
                         task_dict["total"] = int(op_job["total_discovered"] or 0)
-            else:
-                with db.transaction() as con:
-                    active_job = con.execute(
-                        "SELECT * FROM capture_jobs WHERE status IN ('queued','discovering','running','pausing') ORDER BY updated_at DESC LIMIT 1"
-                    ).fetchone()
-                if active_job:
-                    task_dict["status"] = "running"
-                    task_dict["task_kind"] = str(active_job["job_kind"] or "capture_job")
-                    task_dict["stage"] = str(active_job["status"])
-                    done_n = int(active_job["succeeded_count"] or 0) + int(active_job["skipped_existing_count"] or 0) + int(active_job["skipped_permanent_count"] or 0) + int(active_job["failed_retryable_count"] or 0) + int(active_job["failed_fatal_count"] or 0) + int(active_job["cancelled_count"] or 0)
-                    task_dict["current"] = done_n
-                    task_dict["total"] = int(active_job["total_discovered"] or 0)
-                    task_dict["message"] = f"异步任务运行中（{done_n}/{task_dict['total']}）"
+        elif task_dict.get("status") != "running":
+            with db.transaction() as con:
+                active_job = con.execute(
+                    "SELECT * FROM capture_jobs WHERE status IN ('queued','discovering','running','pausing') ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+            if active_job:
+                task_dict["status"] = "running"
+                task_dict["task_kind"] = str(active_job["job_kind"] or "capture_job")
+                task_dict["stage"] = str(active_job["status"])
+                done_n = int(active_job["succeeded_count"] or 0) + int(active_job["skipped_existing_count"] or 0) + int(active_job["skipped_permanent_count"] or 0) + int(active_job["failed_retryable_count"] or 0) + int(active_job["failed_fatal_count"] or 0) + int(active_job["cancelled_count"] or 0)
+                task_dict["current"] = done_n
+                task_dict["total"] = int(active_job["total_discovered"] or 0)
+                task_dict["message"] = f"异步任务运行中（{done_n}/{task_dict['total']}）"
         return {
             "hardware": hw,
             "disk": disk_info,
@@ -1267,6 +1281,53 @@ def create_app(
         from corpus_factory.network_proxy import detect_windows_system_proxy
 
         return detect_windows_system_proxy()
+
+    @app.get("/api/system/cuda-runtime/status")
+    def cuda_runtime_status() -> dict[str, Any]:
+        cfg = config_store.get_internal()
+        device_mode = str((cfg.get("compute") or {}).get("device_mode") or "auto")
+        hw = probe_compute_environment(device_mode)
+        return {
+            "ok": True,
+            "hardware": hw,
+            "state": cuda_installer.status_dict(),
+        }
+
+    @app.post("/api/system/cuda-runtime/install")
+    def cuda_runtime_install() -> JSONResponse:
+        cfg = config_store.get_internal()
+        device_mode = str((cfg.get("compute") or {}).get("device_mode") or "auto")
+        hw = probe_compute_environment(device_mode, use_cache=False)
+        if not hw.get("gpu_present"):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "未检测到 NVIDIA 独立显卡，纯 CPU 电脑无需安装 CUDA 12 加速组件（建议改选 small 模型提速）。",
+                },
+            )
+        if hw.get("cuda_ready") and not cuda_installer.is_running():
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "started": False,
+                    "already_ready": True,
+                    "hardware": hw,
+                    "state": cuda_installer.status_dict(),
+                },
+            )
+        started, st = cuda_installer.start_install()
+        return JSONResponse(
+            status_code=202 if not started else 200,
+            content={
+                "ok": True,
+                "started": started,
+                "already_ready": False,
+                "hardware": hw,
+                "state": st,
+            },
+        )
 
     @app.get("/api/auth/douyin/status")
     def douyin_auth_status() -> dict[str, Any]:
@@ -2141,6 +2202,7 @@ def create_app(
         budget_sec = float(getattr(app.state, "stop_budget_sec", 18.0))
         deadline = _time.monotonic() + max(0.05, budget_sec)
         registry.cancel_all()
+        cuda_installer.cancel()
         rem_proc = max(0.0, deadline - _time.monotonic())
         res = proc_manager.stop_all(timeout=rem_proc)
         reg = _build_registry()

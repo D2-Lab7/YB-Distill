@@ -80,29 +80,42 @@ class JobConflictError(RuntimeError):
 
 class ActiveWorkRegistry:
     kinds = frozenset(("capture_job", "single_capture", "redownload_media",
-                       "distill_single", "distill_batched", "distill_fusion"))
+                       "distill_single", "distill_batched", "distill_fusion",
+                       "cuda_runtime_install"))
 
     def __init__(self):
         self.active_work_registry_lock = threading.Lock()
         self._ops = {}
         self._accepting_new_work = True
 
-    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage="", model_id=""):
+    def try_register(self, op_id, op_kind, domain, cancel_event, thread_ref=None, *, token=None, stage="", model_id="", progress_pct=0, detail=""):
         if op_kind not in self.kinds:
             raise ValueError(op_kind)
         with self.active_work_registry_lock:
             if not self._accepting_new_work or op_id in self._ops:
                 return False
-            self._ops[op_id] = [op_kind, domain, cancel_event, thread_ref, token, time.monotonic(), str(stage or ""), str(model_id or "")]
+            self._ops[op_id] = [
+                op_kind, domain, cancel_event, thread_ref, token, time.monotonic(),
+                str(stage or ""), str(model_id or ""),
+                max(0, min(100, int(progress_pct or 0))), str(detail or ""),
+            ]
             return True
 
-    def update_stage(self, op_id, stage, *, model_id=None):
+    def update_stage(self, op_id, stage, *, model_id=None, progress_pct=None, detail=None):
         with self.active_work_registry_lock:
             entry = self._ops.get(op_id)
             if entry is not None:
                 entry[6] = str(stage or "")
                 if model_id is not None:
                     entry[7] = str(model_id or "")
+                if progress_pct is not None:
+                    if len(entry) < 10:
+                        entry.extend([0, ""])
+                    entry[8] = max(0, min(100, int(progress_pct)))
+                if detail is not None:
+                    if len(entry) < 10:
+                        entry.extend([0, ""])
+                    entry[9] = str(detail)
 
     def unregister(self, op_id):
         with self.active_work_registry_lock:
@@ -128,6 +141,8 @@ class ActiveWorkRegistry:
                 elapsed_sec=round(max(0.0, now - v[5]), 2),
                 last_stage=v[6],
                 model_id=v[7] if len(v) > 7 else "",
+                progress_pct=v[8] if len(v) > 8 else 0,
+                detail=v[9] if len(v) > 9 else "",
             )
             for k, v in self._ops.items()
         ]
@@ -791,11 +806,13 @@ class CaptureJobEngine:
             return validate_markdown_identity(md, uid) and old["status"] == "completed"
         return False
 
-    def _set_item_stage(self, token, row, stage: str, *, model_id: str | None = None) -> None:
+    def _set_item_stage(self, token, row, stage: str, *, model_id: str | None = None,
+                        progress_pct: int | None = None, detail: str | None = None) -> None:
         clean = str(stage or "").strip()
         if not clean:
             return
-        self.registry.update_stage(token.job_id, clean, model_id=model_id)
+        self.registry.update_stage(token.job_id, clean, model_id=model_id,
+                                   progress_pct=progress_pct, detail=detail)
         if row.get("last_stage") == clean:
             return
         try:
@@ -808,17 +825,61 @@ class CaptureJobEngine:
             _logger.warning("回写条目阶段失败 job=%s item=%s stage=%s err=%s", token.job_id, row.get("item_id"), clean, exc)
 
     def _make_stage_progress_cb(self, token, row):
+        cb_lock = threading.Lock()
+        max_pct = [0]
+        max_rank = [0]
+        did_dl_model = [False]
+        _RANK = {
+            "resolving": 10,
+            "subtitle_fetch": 20,
+            "media_download": 30,
+            "whisper_downloading": 40,
+            "whisper_loading": 50,
+            "asr_transcribe": 60,
+            "visual_extract": 70,
+            "publishing": 80,
+        }
+
         def _stage_progress_cb(stage_name: str, info: dict | None = None) -> None:
+            meta = info or {}
             st = str(stage_name or "").lower()
-            model_id = str((info or {}).get("model_id") or "") or None
-            if st == "whisper_downloading":
-                self._set_item_stage(token, row, "whisper_downloading", model_id=model_id)
-            elif st == "whisper_loading":
-                self._set_item_stage(token, row, "whisper_loading", model_id=model_id)
-            elif st in ("whisper_transcribing", "whisper_segment", "whisper_window", "asr_transcribe"):
-                self._set_item_stage(token, row, "asr_transcribe", model_id=model_id)
-            elif st in ("keyframes", "visual_extract", "ocr") or st.startswith("ocr"):
-                self._set_item_stage(token, row, "visual_extract")
+            model_id = str(meta.get("model_id") or "") or None
+            detail = str(meta.get("detail") or meta.get("message") or "").strip() or None
+            raw_sub_pct = meta.get("progress_pct")
+            sub_pct = max(0, min(100, int(round(float(raw_sub_pct))))) if isinstance(raw_sub_pct, (int, float)) else None
+
+            with cb_lock:
+                if st == "media_download":
+                    target_stage = "media_download"
+                    raw_pct = 10 + round((sub_pct or 0) * 0.30)
+                elif st == "whisper_downloading":
+                    did_dl_model[0] = True
+                    target_stage = "whisper_downloading"
+                    raw_pct = 40 + round((sub_pct or 0) * 0.15)
+                elif st == "whisper_loading":
+                    target_stage = "whisper_loading"
+                    raw_pct = 55 if did_dl_model[0] else 42
+                elif st in ("whisper_transcribing", "whisper_segment", "whisper_window", "asr_transcribe"):
+                    target_stage = "asr_transcribe"
+                    raw_pct = 45 + round((sub_pct or 0) * 0.50)
+                elif st in ("keyframes", "visual_extract", "ocr") or st.startswith("ocr"):
+                    target_stage = "visual_extract"
+                    raw_pct = 85
+                else:
+                    return
+
+                rank = _RANK.get(target_stage, 0)
+                clamped = max(0, min(99, int(raw_pct)))
+                # Drop late events from an earlier stage or lower percentage so stage/detail never regress.
+                if rank < max_rank[0] or (rank == max_rank[0] and clamped < max_pct[0]):
+                    return
+                if rank > max_rank[0]:
+                    max_rank[0] = rank
+                if clamped > max_pct[0]:
+                    max_pct[0] = clamped
+                out_pct = max_pct[0]
+
+            self._set_item_stage(token, row, target_stage, model_id=model_id, progress_pct=out_pct, detail=detail)
         return _stage_progress_cb
 
     def _fail(self, token, row, exc, result):
@@ -896,7 +957,7 @@ class CaptureJobEngine:
                             output.setdefault("work", metadata(row))
                         output["execution_gen"] = token.execution_gen
                         self._existing(row, require_domain_dir=require_domain_dir)
-                        self.registry.update_stage(token.job_id, "publishing")
+                        self.registry.update_stage(token.job_id, "publishing", progress_pct=97, detail="正在校验并写入知识库...")
                         if artifacts:
                             self.publish_artifacts_with_journal(artifacts, output, journal_id=jid,
                                 job_id=token.job_id, execution_gen=token.execution_gen, work_uid=uid,
@@ -1263,11 +1324,13 @@ class CaptureJobEngine:
         video, images = None, []
         audio_only_used = False
         local_media_raw = str(opts.get("local_media_path") or "").strip()
+        _stage_progress_cb = self._make_stage_progress_cb(token, row)
+        self.registry.update_stage(token.job_id, "resolving", progress_pct=5, detail="")
         if local_media_raw and Path(local_media_raw).is_file():
             video = Path(local_media_raw)
         elif hasattr(adapter, "fetch_subtitles_via_ytdlp"):
             if not work.subtitles and not retain:
-                self._set_item_stage(token, row, "subtitle_fetch")
+                self._set_item_stage(token, row, "subtitle_fetch", progress_pct=10, detail="正在直通提取字幕...")
                 result = _normalize_subtitle_fetch_result(_call_compatible(
                     adapter.fetch_subtitles_via_ytdlp, work.canonical_url, tmp, cancel_event=event))
                 if result.status == "auth_required":
@@ -1291,18 +1354,18 @@ class CaptureJobEngine:
                 else:
                     work.subtitles = result.segments
             if not work.subtitles or retain or visual:
-                self._set_item_stage(token, row, "media_download")
+                self._set_item_stage(token, row, "media_download", progress_pct=10, detail="正在下载音视频媒体流...")
                 dl_kwargs: dict[str, Any] = {"item_id": work.item_id, "cancel_event": event}
-                if not retain and not visual:
-                    try:
-                        dl_params = inspect.signature(adapter.download_media).parameters
-                        if "audio_only" in dl_params or any(
-                            p.kind is inspect.Parameter.VAR_KEYWORD for p in dl_params.values()
-                        ):
-                            dl_kwargs["audio_only"] = True
-                            audio_only_used = True
-                    except (TypeError, ValueError):
-                        pass
+                try:
+                    dl_params = inspect.signature(adapter.download_media).parameters
+                    dl_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in dl_params.values())
+                    if not retain and not visual and ("audio_only" in dl_params or dl_var_kw):
+                        dl_kwargs["audio_only"] = True
+                        audio_only_used = True
+                    if "progress_cb" in dl_params or dl_var_kw:
+                        dl_kwargs["progress_cb"] = _stage_progress_cb
+                except (TypeError, ValueError):
+                    pass
                 video = _call_compatible(adapter.download_media, work.canonical_url, tmp, **dl_kwargs)
         else:
             self._set_item_stage(token, row, "media_download")
@@ -1328,8 +1391,6 @@ class CaptureJobEngine:
         token.check()
         init_proc_stage = "visual_extract" if (images and not video) else ("asr_transcribe" if (video and not work.subtitles) else "media_process")
         self._set_item_stage(token, row, init_proc_stage)
-
-        _stage_progress_cb = self._make_stage_progress_cb(token, row)
 
         proc_kwargs = dict(
             raw_dir=base / "raw", keyframes_dir=base / "keyframes" / work.item_id,

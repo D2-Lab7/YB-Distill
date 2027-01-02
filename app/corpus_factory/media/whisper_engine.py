@@ -16,12 +16,48 @@ from typing import Any, Callable
 import numpy as np
 
 from corpus_factory.engine.error_classifier import is_cuda_runtime_dll_error as _is_cuda_runtime_dll_error
-from corpus_factory.hardware import invalidate_hardware_cache, probe_compute_environment, record_cuda_runtime_fallback
+from corpus_factory.hardware import (
+    ensure_cuda_runtime_loaded,
+    invalidate_hardware_cache,
+    probe_compute_environment,
+    record_cuda_runtime_fallback,
+)
 from corpus_factory.media.base import TranscriptionResult
 from corpus_factory.models import SubtitleSegment
 
 LOW_VAD_SPEECH_RATIO_THRESHOLD = 0.08
 LOW_TEXT_CHAR_THRESHOLD = 15
+
+_WHISPER_EXPECTED_MODEL_BYTES: dict[str, int] = {
+    "tiny": 78 * 1024 * 1024,
+    "tiny.en": 78 * 1024 * 1024,
+    "base": 148 * 1024 * 1024,
+    "base.en": 148 * 1024 * 1024,
+    "small": 488 * 1024 * 1024,
+    "small.en": 488 * 1024 * 1024,
+    "medium": 1530 * 1024 * 1024,
+    "medium.en": 1530 * 1024 * 1024,
+    "large-v1": 3090 * 1024 * 1024,
+    "large-v2": 3090 * 1024 * 1024,
+    "large-v3": 3090 * 1024 * 1024,
+    "large-v3-turbo": 1620 * 1024 * 1024,
+}
+
+
+def _fmt_size_human(num_bytes: int) -> str:
+    mb = max(0.0, float(num_bytes)) / (1024.0 * 1024.0)
+    if mb >= 1024.0:
+        return f"{mb / 1024.0:.2f} GB"
+    if mb >= 1.0:
+        return f"{mb:.0f} MB"
+    return f"{max(0, int(round(num_bytes / 1024.0)))} KB"
+
+
+def _fmt_mmss(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h, rem = divmod(s, 3600)
+    m, ss = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{ss:02d}" if h > 0 else f"{m:02d}:{ss:02d}"
 
 ZH_ANTI_HALLUCINATION_PARAMS: dict[str, Any] = {
     "language": "zh",
@@ -408,12 +444,28 @@ def transcribe_wav_with_vad(
                 if current - cpu >= 0.02:
                     last = now
                     cpu = current
-                if current_stage[0] == "whisper_downloading" and now - last_cache_check >= 2.0:
+                if current_stage[0] == "whisper_downloading" and now - last_cache_check >= 1.0:
                     last_cache_check = now
                     cur_bytes = _dir_size_bytes(watch_cache_dir)
+                    expected_bytes = _WHISPER_EXPECTED_MODEL_BYTES.get(str(model_id or "").strip(), 1550 * 1024 * 1024)
+                    dl_pct = min(99, int(round((cur_bytes / max(expected_bytes, 1)) * 100))) if cur_bytes > 0 else 0
                     if cur_bytes > last_cache_bytes:
                         last_cache_bytes = cur_bytes
                         last = now
+                    _emit_progress(
+                        progress_cb,
+                        "whisper_downloading",
+                        {
+                            "model_id": model_id,
+                            "progress_pct": dl_pct,
+                            "downloaded_bytes": cur_bytes,
+                            "expected_bytes": expected_bytes,
+                            "detail": (
+                                f"首次下载语音模型 {model_id}：{dl_pct}% "
+                                f"({_fmt_size_human(cur_bytes)} / {_fmt_size_human(expected_bytes)})"
+                            ),
+                        },
+                    )
                 if (duration > 600 or current_stage[0] == "whisper_downloading") and now - last > stall_timeout:
                     raise TimeoutError("PROC_STALL_TIMEOUT")
             check()
@@ -445,10 +497,17 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
 
     kwargs = build_whisper_transcribe_kwargs(asr_language)
 
-    def windows(runner):
+    def windows(runner, *, device_used: str = "", device_label: str = ""):
         step = sr * 300 if duration_sec > 600 else len(audio_f32)
         segments = []
         language = None
+        last_emit_ts = 0.0
+        last_emit_pct = -1
+        is_cpu_large = (
+            device_used == "cpu"
+            and str(model_id or "").strip().lower() in ("large-v3-turbo", "large-v3", "large-v2", "large-v1")
+        )
+        lbl = device_label or ("CPU" if device_used == "cpu" else device_used.upper())
         for offset in range(0, len(audio_f32), step):
             check()
             start = offset / sr
@@ -460,10 +519,46 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
                     a, b = segment.start_sec, segment.end_sec
                 else:
                     a, b = segment.start, segment.end
+                seg_end = min(duration_sec, start + b) if duration_sec > 0 else (start + b)
                 if (segment.text or "").strip():
                     segments.append(SubtitleSegment(start + a, start + b, segment.text.strip()))
-                progress_cb("whisper_segment", {"end_sec": start + b})
-            progress_cb("whisper_window", {"end_sec": min(duration_sec, start + step / sr)})
+                seg_pct = min(99, max(1, int(round((seg_end / duration_sec) * 100)))) if duration_sec > 0 else 0
+                now_t = time.monotonic()
+                if seg_pct != last_emit_pct or (now_t - last_emit_ts) >= 0.25:
+                    last_emit_pct = seg_pct
+                    last_emit_ts = now_t
+                    detail = (
+                        f"正在语音转写（{lbl}）：{_fmt_mmss(seg_end)} / {_fmt_mmss(duration_sec)} ({seg_pct}%)"
+                        if duration_sec > 0 and lbl
+                        else f"正在语音转写（{model_id}）..."
+                    )
+                    if is_cpu_large:
+                        detail += "（纯 CPU 较慢，可在设置改选 small）"
+                    progress_cb(
+                        "whisper_segment",
+                        {
+                            "model_id": model_id,
+                            "device_used": device_used,
+                            "device_label": lbl,
+                            "end_sec": seg_end,
+                            "duration_sec": duration_sec,
+                            "progress_pct": seg_pct,
+                            "detail": detail,
+                        },
+                    )
+            win_end = min(duration_sec, start + step / sr) if duration_sec > 0 else (start + step / sr)
+            win_pct = min(99, max(1, int(round((win_end / duration_sec) * 100)))) if duration_sec > 0 else 0
+            progress_cb(
+                "whisper_window",
+                {
+                    "model_id": model_id,
+                    "device_used": device_used,
+                    "device_label": lbl,
+                    "end_sec": win_end,
+                    "duration_sec": duration_sec,
+                    "progress_pct": win_pct,
+                },
+            )
         return segments, language
 
     if whisper_runner is not None:
@@ -494,6 +589,7 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
         )
 
     # Real faster-whisper execution with explicit Fail-Loud diagnostics (never downgrade to visual_only)
+    ensure_cuda_runtime_loaded(model_cache_dir)
     mode_norm = (device_mode or "auto").strip().lower()
     hw = probe_compute_environment(mode_norm)
     eff_device = hw["effective_device"]
@@ -539,14 +635,21 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
             },
         )
 
+    gpu_short = str(hw.get("gpu_short_name") or "").strip()
+
     def _run_on_device(dev: str, ctype: str):
+        dev_label = (f"CUDA · {gpu_short}" if gpu_short else "CUDA") if dev == "cuda" else "CPU"
         m = WhisperModel(model_id, device=dev, compute_type=ctype, download_root=dl_root)
         _emit_progress(
             progress_cb,
             "whisper_transcribing",
             {
                 "model_id": model_id,
-                "message": f"正在执行本地语音转写（{model_id}）...",
+                "device_used": dev,
+                "device_label": dev_label,
+                "progress_pct": 0,
+                "detail": f"正在语音转写（{dev_label}）：00:00 / {_fmt_mmss(duration_sec)} (0%)",
+                "message": f"正在执行本地语音转写（{model_id} · {dev_label}）...",
             },
         )
 
@@ -554,7 +657,7 @@ def _transcribe(wav_path, asr_language, model_id, device_mode, model_cache_dir,
             stream, info = m.transcribe(audio, **params)
             return stream, getattr(info, "language", None)
 
-        return windows(_inner)
+        return windows(_inner, device_used=dev, device_label=dev_label)
 
     used_device = eff_device
     try:

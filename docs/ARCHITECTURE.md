@@ -1,4 +1,4 @@
-# YB-Distill 系统架构与扩展契约（v1.1.3 · D² Lab）
+# YB-Distill 系统架构与扩展契约（v1.1.5 · D² Lab）
 
 本文档定义 YB-Distill 的独立桌面程序壳（`pywebview==6.1` + WebView2）、三层物理隔离拓扑、异步两层批量采集与原子数据层、四大核心扩展接口契约以及双档 AI Agent 知识包导出契约。所有示例路径均为相对仓库根目录路径（`./app/`、`./user_data/`、`./Corpus_Library/`）。
 
@@ -14,6 +14,7 @@
 6. **YouTube 原生隔离浏览器登录与链接防呆（`v1.1.1`）**：新增 `YouTubeBrowserAuthManager`（`app/corpus_factory/adapters/youtube/browser_auth.py`），以纯标准库直连回环 `127.0.0.1` CDP（零 Playwright、零 `--enable-automation`、强制绕过系统代理），使用隔离目录 `user_data/.local_profile/youtube_browser` 并按 `MozillaCookieJar`/`YoutubeDLCookieJar` 双兼容规范原子落盘，同步后立即发送 `Browser.close` 自动收起登录窗；双平台解析器支持中文编码 `@频道名` 安全解码与 `TARGET_KIND_MISMATCH` 结构化防呆切页。
 7. **YouTube 双通道登录引导闭环与五级 `cookies.txt` 校验（`v1.1.2`）**：在 `browser_auth.py` 中收敛共享校验/导入函数 `validate_youtube_cookies_bytes()` 与 `import_verified_youtube_cookies_bytes()`（HTTP 与 `DesktopBridge.pick_youtube_cookies_file` 共用），按 `COOKIES_EMPTY_FILE` -> `COOKIES_TOO_LARGE` -> `COOKIES_JSON_FORMAT` -> `COOKIES_INVALID_NETSCAPE` -> `COOKIES_NO_YOUTUBE_DOMAIN` -> `COOKIES_MISSING_LOGIN_SESSION` 分级 Fail-Loud 拦截且严禁覆盖既有有效文件，校验通过后走 `save_verified_cookies()` 原子刷新 `cookie_health="valid"` 与 `platform_verification_state="clear"`；前端取消 `<details>` 折叠隐藏，改为方式一（弹窗登录 + Passkey/`g.co/sc` 动态防卡死分流条）与方式二（日常浏览器插件直达/复制 + 导入即续跑冻结 `job_id`/`execution_gen`）并列可见闭环。
 8. **YouTube EJS 求解运行时、持久化脱敏日志、原生诊断包与 CUDA 自动降级（`v1.1.3`）**：随包内置 `yt-dlp-ejs==0.9.0` 与官方 `Deno v2.9.10`（`./app/bin/deno.exe` + `./app/licenses/DENO_LICENSE.txt`），`paths.py` 提供 `resolve_js_runtime()` 与单键 canonical `PATH` 注入，`YouTubeAdapter` 始终显式传 `--no-js-runtimes` 并按需挂载 `--js-runtimes`，字幕直通附带 `--ignore-no-formats-error`；`security.py` 通过 `ScrubbingFormatter` + `RotatingFileHandler` 输出 `user_data/logs/app_runtime.log`，并以内存直返方式支持 `/api/diagnostics/export`（含脱敏 `recent_failures.json` 与 `app_runtime.log`）及 `DesktopBridge.save_export_file("diagnostics")` 原生另存为；`StructuredPlatformError` 与 `ErrorClass.ITEM_RETRYABLE` 确保单条格式不可用或单条 JS 挑战警告不误停整批任务，`hardware.py` / `whisper_engine.py` 实现顶栏短型号展示及 `cublas`/`cudnn` 缺失时 `auto` 平滑降级 CPU、`cuda` 强选 Fail-Loud 报 `CUDA_RUNTIME_MISSING`。
+9. **两阶段原生字幕直通、持久化 CUDA 12 加速槽与细粒度进度透传（`v1.1.4`–`v1.1.5`）**：`YouTubeAdapter` 采用两阶段字幕直通并精确剔除含 `tlang=` 参数与复合翻译键的机器翻译轨，放行合法 BCP-47 原生自动字幕轨并在 `parser.py` 合并华语单字冗余空格；`download_media` 升级最小带音轨选流（`ba[ext=m4a]/ba[ext=webm]/ba/w[acodec!=none]/b`）、`--concurrent-fragments 8` 与 `web_embedded` TTL 快路径回退；新增 `cuda_runtime.py` 提供 SHA-256 校验与事务级原子回滚的按需 CUDA 12 DLL 安装器（落盘 `user_data/cache/cuda12_runtime/`，并在 `import ctranslate2` 前经 `assert_no_reparse_point` 校验后前置注入 `PATH` + `os.add_dll_directory()`）；`ActiveWorkRegistry` 扩展至 7 类作业（含 `cuda_runtime_install`），下载/模型/转写实时百分比以内存态单调递增透传至 `/api/jobs/{job_id}` 与 `/api/system/status`。
 
 ---
 
@@ -37,7 +38,7 @@ flowchart TB
         DB["state.db (SQLite WAL)\n含永久 canonical_url 与水位线"]
         PROF[".local_profile/\ndouyin / webview2 / youtube_browser & cookies"]
         ARCH["media_archive/\n无损原视频 .mp4 与高清原图"]
-        CACHE["cache/models/\nHF / ModelScope / Torch 模型缓存"]
+        CACHE["cache/models/\nHF / ModelScope / Torch 模型缓存\ncache/cuda12_runtime/\n可选 SHA-256 校验 CUDA 12 DLL"]
         TMP["tmp/checkpoints/\n断点续传中间批结果\n& suspended_task.json 挂起上下文"]
     end
 
